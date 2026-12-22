@@ -7,10 +7,10 @@ use zalo_rust::chat::{ChatMessage, Thread};
 use zalo_rust::citilap_bridge::{
     build_fetch_messages_query_with_mode, build_threads_query_params,
     collect_live_zalo_push_messages, mark_known_zalo_messages, merge_desk_threads,
-    parse_sse_frames, DeskBootstrap, DeskCapabilities, DeskDeliveryUpdate, DeskMessage,
-    DeskMessagesFetchMode, DeskSafetyState, DeskSseAction, DeskThread, DeskThreadDetailResponse,
-    DeskThreadsResponse, DeskWhoCounts, DeskZaloDedupCache, MessagesLoadedEffect, ThreadQuery,
-    DEFAULT_DELTA_OVERLAP,
+    parse_sse_frames, sort_public_addrs_ipv4_first, DeskBootstrap, DeskCapabilities,
+    DeskDeliveryUpdate, DeskMessage, DeskMessagesFetchMode, DeskSafetyState, DeskSseAction,
+    DeskThread, DeskThreadDetailResponse, DeskThreadsResponse, DeskWhoCounts, DeskZaloDedupCache,
+    MessagesLoadedEffect, ThreadQuery, DEFAULT_DELTA_OVERLAP,
 };
 use zalo_rust::message_model::{MessageKind, WireMessageRef};
 
@@ -501,4 +501,43 @@ fn p2_sse_parsing_missed_sequence_resync_reconnect_and_connected_false() {
         DeskSseAction::ResyncAll
     );
     assert_eq!(state.last_seen_seq(), Some(2));
+}
+
+#[test]
+fn sort_public_addrs_ipv4_first_and_desk_thread_avatar_url_defaults() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let v6_a = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)), 443);
+    let v4_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+    let v6_b = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)), 443);
+    let v4_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443);
+    let v4_c = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(104, 16, 1, 1)), 443);
+
+    assert_eq!(
+        sort_public_addrs_ipv4_first(vec![v6_a, v4_a, v6_b, v4_b, v4_c]),
+        vec![v4_a, v4_b, v4_c, v6_a, v6_b]
+    );
+    assert!(sort_public_addrs_ipv4_first(Vec::new()).is_empty());
+    assert_eq!(sort_public_addrs_ipv4_first(vec![v4_b, v4_a]), vec![v4_b, v4_a]);
+    assert_eq!(sort_public_addrs_ipv4_first(vec![v6_b, v6_a]), vec![v6_b, v6_a]);
+
+    let with_av: DeskThread = serde_json::from_value(json!({
+        "id": "conv_av_1",
+        "avatar_url": "https://s120-ava-talk.zadn.vn/a/b.jpg"
+    }))
+    .expect("deserialize avatar_url");
+    assert_eq!(with_av.avatar_url, "https://s120-ava-talk.zadn.vn/a/b.jpg");
+
+    let null_av: DeskThread = serde_json::from_value(json!({
+        "id": "conv_av_2",
+        "avatar_url": null
+    }))
+    .expect("deserialize null avatar_url");
+    assert_eq!(null_av.avatar_url, "");
+
+    let missing_av: DeskThread = serde_json::from_value(json!({
+        "id": "conv_av_3"
+    }))
+    .expect("deserialize missing avatar_url");
+    assert_eq!(missing_av.avatar_url, "");
 }

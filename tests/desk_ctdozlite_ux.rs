@@ -1,15 +1,18 @@
 use eframe::egui;
 use serde_json::json;
 use zalo_rust::citilap_bridge::{
+    build_native_zalo_thread_and_messages, build_unified_threads,
     decode_bounded_image_with_generation, is_desk_document_previewable, is_safe_https_external_url,
-    parse_desk_document_preview, parse_desk_document_preview_if_current,
-    parse_post_delivery_outcome, read_bounded_stream_cancellable, resolve_desk_file_name,
-    resolve_desk_quote_target_index, resolve_document_fetch_target, sanitize_desk_image_filename,
-    DeskBootstrap, DeskBoundedLru, DeskBoundedReadError, DeskCapabilities, DeskEvent,
+    is_video_thumbnail_url, make_native_zalo_conv_id, parse_desk_document_preview,
+    parse_desk_document_preview_if_current, parse_post_delivery_outcome,
+    read_bounded_stream_cancellable, resolve_desk_file_name, resolve_desk_quote_target_index,
+    resolve_document_fetch_target, sanitize_desk_image_filename, DeskAccount, DeskBootstrap,
+    DeskBoundedLru, DeskBoundedReadError, DeskCapabilities, DeskConnectionInfo, DeskEvent,
     DeskImageFetchTarget, DeskImageViewerState, DeskMessage, DeskSafetyState, DeskSendBlockReason,
-    DeskThread, DeskThreadDetailResponse, MessagesLoadedEffect, OutboundActionKind,
-    DESK_QUICK_EMOJIS, MAX_FETCH_DOCUMENT_BYTES, MAX_IMAGE_CACHE_ENTRIES,
-    MAX_IMAGE_CACHE_RAW_BYTES,
+    DeskThread, DeskThreadDetailResponse, MessagesLoadedEffect, NativeZaloSnapshot,
+    OutboundActionKind, ThreadQuery, DESK_QUICK_EMOJIS, MAX_AVATAR_CACHE_ENTRIES,
+    MAX_FETCH_DOCUMENT_BYTES, MAX_IMAGE_CACHE_ENTRIES, MAX_IMAGE_CACHE_RAW_BYTES,
+    NATIVE_ZALO_READY_HANDOFF_LABEL,
 };
 use zalo_rust::gui::{
     image_viewer_wheel_zoom, render_desk_for_test, DeskNativeZaloTestHarness,
@@ -736,4 +739,252 @@ fn sanitize_filename_neutralizes_first_dot_windows_reserved_device_names() {
         sanitize_desk_image_filename("console.png", Some(&png)),
         "console.png"
     );
+}
+
+#[test]
+fn avatars_propagate_persist_across_thread_switch_render_circular_and_video_thumbs_render() {
+    use std::collections::{HashMap, HashSet};
+    use zalo_rust::chat::{ChatMessage, Thread};
+    use zalo_rust::message_model::MessageKind;
+
+    assert_eq!(MAX_AVATAR_CACHE_ENTRIES, 128);
+    let mut avatar_lru: DeskBoundedLru<usize> = DeskBoundedLru::new(MAX_AVATAR_CACHE_ENTRIES);
+    for i in 0..140 {
+        avatar_lru.insert(format!("av_{i}"), i);
+        assert!(avatar_lru.len() <= MAX_AVATAR_CACHE_ENTRIES);
+    }
+    assert_eq!(avatar_lru.len(), 128);
+    assert!(!avatar_lru.contains_key("av_0"));
+    assert!(avatar_lru.contains_key("av_139"));
+
+    assert!(is_video_thumbnail_url("https://photo-stal-zpg.zdn.vn/thumb_1.jpg"));
+    assert!(is_video_thumbnail_url("https://photo-stal-zpg.zdn.vn/1234/abc"));
+    assert!(!is_video_thumbnail_url("https://video.zdn.vn/clip.mp4"));
+    assert!(!is_video_thumbnail_url("https://example.com/page"));
+
+    let av_native = "https://s120-ava-talk.zadn.vn/native/user.jpg";
+    let av_bridge_fill = "https://s120-ava-talk.zadn.vn/bridge/fill.jpg";
+    let av_existing = "https://s120-ava-talk.zadn.vn/bridge/keep.jpg";
+    let thumb_url = "https://photo-stal-zpg.zdn.vn/video_thumb_1.jpg";
+    let video_url = "https://video.zdn.vn/demo/laptop_test.mp4";
+
+    let snap = NativeZaloSnapshot {
+        logged_in: true,
+        user_uin: "777001".into(),
+        user_name: "Sale Zalo".into(),
+        threads: vec![
+            Thread {
+                id: "501".into(),
+                name: "Khach Native Ready".into(),
+                avatar: Some(av_native.replace("https://", "http://")),
+                messages: vec![
+                    ChatMessage {
+                        id: "vm1".into(),
+                        kind: MessageKind::Video,
+                        text: "Video test máy".into(),
+                        ts: 1_735_689_600_000,
+                        link_thumb: Some(thumb_url.into()),
+                        link_url: Some(video_url.into()),
+                        ..Default::default()
+                    },
+                    ChatMessage {
+                        id: "vm2".into(),
+                        kind: MessageKind::Video,
+                        text: "Video thumb http".into(),
+                        ts: 1_735_689_610_000,
+                        link_thumb: Some("http://photo-stal-zpg.zdn.vn/video_thumb_http.jpg".into()),
+                        link_url: Some(video_url.into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            Thread {
+                id: "502".into(),
+                name: "Khach Bridge Empty Av".into(),
+                avatar: Some(av_bridge_fill.into()),
+                ..Default::default()
+            },
+            Thread {
+                id: "503".into(),
+                name: "Khach Bridge Keep Av".into(),
+                avatar: Some("multi:3;A|https://example.com/a.jpg".into()),
+                ..Default::default()
+            },
+        ],
+        pinned_ids: Vec::new(),
+        hidden_ids: HashSet::new(),
+        unread_counts: HashMap::new(),
+    };
+    let conns = vec![DeskConnectionInfo {
+        id: "conn_z7".into(),
+        connector_type: "zalo_ctdozlite".into(),
+        label: "Zalo 7".into(),
+        account_id: Some("acc_z7".into()),
+        external_id: Some("777001".into()),
+        perm_level: "full".into(),
+        enabled: true,
+        status: "CONNECTED".into(),
+    }];
+    let accounts = vec![DeskAccount {
+        id: "acc_z7".into(),
+        name: "Zalo 7".into(),
+        status: "ACTIVE".into(),
+        stop_flag: false,
+    }];
+    let bridge_threads = vec![
+        DeskThread {
+            id: "br_502".into(),
+            customer_name: "Khach Bridge Empty Av".into(),
+            external_thread_id: "zalo:conn_z7:502".into(),
+            channel_type: "ZALO".into(),
+            channel_short: "Zalo".into(),
+            account_id: "acc_z7".into(),
+            avatar_url: String::new(),
+            ..Default::default()
+        },
+        DeskThread {
+            id: "br_503".into(),
+            customer_name: "Khach Bridge Keep Av".into(),
+            external_thread_id: "zalo:conn_z7:503".into(),
+            channel_type: "ZALO".into(),
+            channel_short: "Zalo".into(),
+            account_id: "acc_z7".into(),
+            avatar_url: av_existing.into(),
+            ..Default::default()
+        },
+    ];
+
+    let unified = build_unified_threads(
+        &bridge_threads,
+        &snap,
+        &conns,
+        &accounts,
+        false,
+        &ThreadQuery::default(),
+    );
+    let native_id = make_native_zalo_conv_id("777001", "501");
+    let t_501 = unified.iter().find(|t| t.id == native_id).expect("native 501");
+    assert_eq!(t_501.avatar_url, av_native);
+    assert_eq!(t_501.handoff_label, NATIVE_ZALO_READY_HANDOFF_LABEL);
+    let t_502 = unified.iter().find(|t| t.id == "br_502").expect("bridge 502");
+    assert_eq!(t_502.avatar_url, av_bridge_fill);
+    let t_503 = unified.iter().find(|t| t.id == "br_503").expect("bridge 503");
+    assert_eq!(t_503.avatar_url, av_existing);
+
+    let (_, native_msgs) = build_native_zalo_thread_and_messages(&snap, "501", &conns, &accounts, false)
+        .expect("native 501 messages");
+    assert_eq!(native_msgs[0].content_kind, "VIDEO");
+    assert_eq!(native_msgs[0].media_urls, vec![thumb_url, video_url]);
+    assert_eq!(native_msgs[1].content_kind, "VIDEO");
+    assert_eq!(
+        native_msgs[1].media_urls,
+        vec!["https://photo-stal-zpg.zdn.vn/video_thumb_http.jpg", video_url]
+    );
+    assert!(is_video_thumbnail_url(&native_msgs[1].media_urls[0]));
+
+    let ctx = egui::Context::default();
+    let mut harness = DeskNativeZaloTestHarness::new(bridge_threads, conns);
+    harness.set_accounts_and_stop_all(accounts, false);
+    harness.sync_native(snap);
+    let av_gen_before = harness.current_avatar_generation();
+    harness.seed_ready_avatar(&ctx, av_native, tiny_color_image());
+    harness.seed_ready_avatar(&ctx, av_bridge_fill, tiny_color_image());
+    harness.seed_ready_image(&ctx, thumb_url, tiny_color_image(), tiny_png_bytes());
+
+    harness.select_thread(&native_id);
+    assert_eq!(harness.current_avatar_generation(), av_gen_before);
+    harness.select_thread("br_502");
+    harness.select_thread(&native_id);
+    assert_eq!(harness.current_avatar_generation(), av_gen_before);
+    assert_eq!(harness.avatar_cache_len(), 2);
+
+    for width in [480.0_f32, 1280.0_f32] {
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 820.0));
+        let mut output = egui::FullOutput::default();
+        for _ in 0..2 {
+            output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    ..Default::default()
+                },
+                |ui| harness.render_full_desk(ui),
+            );
+            output.textures_delta.clear();
+        }
+        let labels = collect_text_labels(&output);
+        let video_text_pos = labels
+            .iter()
+            .position(|l| l == "Video test máy")
+            .expect("video message caption");
+        let open_video_pos = labels
+            .iter()
+            .position(|l| l == "Mở video")
+            .expect("missing 'Mở video'");
+        assert!(
+            video_text_pos < open_video_pos,
+            "expected 'Mở video' after caption at width {width}: {labels:?}"
+        );
+        assert!(
+            !labels[video_text_pos..=open_video_pos].iter().any(|l| l == "Ảnh"),
+            "video thumbnail must not render 'Ảnh' placeholder at width {width}: {labels:?}"
+        );
+        assert!(
+            labels[video_text_pos..open_video_pos].iter().any(|l| l == "▶"),
+            "missing play badge overlay on ready video thumbnail at width {width}: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|l| l == "Chỉ đọc"),
+            "ready-to-sync native thread must not render 'Chỉ đọc' pill at width {width}: {labels:?}"
+        );
+    }
+
+    let unseeded_url = "https://photo-stal-zpg.zdn.vn/video_thumb_loading.jpg";
+    harness.set_active_conv_and_messages(
+        DeskThread {
+            id: "vid_loading".into(),
+            customer_name: "Khách Video Loading".into(),
+            channel_type: "ZALO".into(),
+            channel_short: "Zalo".into(),
+            ..Default::default()
+        },
+        vec![DeskMessage {
+            id: "m_v_load".into(),
+            sender_origin: "CUSTOMER".into(),
+            content_kind: "VIDEO".into(),
+            media_urls: vec![unseeded_url.into(), video_url.into()],
+            ..Default::default()
+        }],
+    );
+    let mut out_load = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 820.0),
+            )),
+            ..Default::default()
+        },
+        |ui| harness.render_full_desk(ui),
+    );
+    out_load.textures_delta.clear();
+    let load_labels = collect_text_labels(&out_load);
+    let play_pos = load_labels
+        .iter()
+        .position(|l| l == "▶ Video")
+        .expect("missing '▶ Video'");
+    let open_pos = load_labels
+        .iter()
+        .position(|l| l == "Mở video")
+        .expect("missing 'Mở video'");
+    assert!(play_pos < open_pos);
+    assert!(!load_labels[play_pos..=open_pos].iter().any(|l| l == "Ảnh"));
+
+    harness.sync_native(NativeZaloSnapshot {
+        logged_in: true,
+        user_uin: "777002".into(),
+        user_name: "Sale Zalo 2".into(),
+        ..Default::default()
+    });
+    assert_eq!(harness.current_avatar_generation(), av_gen_before + 1);
+    assert_eq!(harness.avatar_cache_len(), 0);
 }

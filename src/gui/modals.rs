@@ -2829,6 +2829,12 @@ impl ZaloGuiApp {
             }
             self.search_query.clear();
             self.phone_modal_open = false;
+            if self.citilap_desk.mode == citilap_desk::DeskWorkspaceMode::Omnichannel {
+                self.last_native_zalo_sync_sig = None;
+                self.sync_citilap_desk_native_zalo();
+                self.citilap_desk
+                    .open_zalo_user_thread(&self.user_uin, &prof.user_id);
+            }
             self.show_toast(format!("Đã mở cuộc trò chuyện với {}", prof.display_name));
         }
 

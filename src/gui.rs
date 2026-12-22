@@ -10789,6 +10789,57 @@ impl ZaloGuiApp {
             }
         } else if self.citilap_desk.mode == citilap_desk::DeskWorkspaceMode::Omnichannel {
             self.citilap_desk.render_workspace(ui, &pal);
+            let pending_zalo_actions =
+                std::mem::take(&mut self.citilap_desk.pending_zalo_actions);
+            for action in pending_zalo_actions {
+                match action {
+                    citilap_desk::DeskNativeZaloAction::OpenPhoneLookup {
+                        initial_phone,
+                        auto_submit,
+                    } => {
+                        self.phone_modal_open = true;
+                        let trimmed = initial_phone.trim().to_string();
+                        if !trimmed.is_empty() {
+                            self.phone_modal_input = trimmed.clone();
+                        }
+                        if auto_submit && !self.phone_modal_input.trim().is_empty() {
+                            let phone_q = self.phone_modal_input.trim().to_string();
+                            self.phone_lookup_loading = true;
+                            self.phone_lookup_error = None;
+                            self.phone_lookup_result = None;
+                            if let Some(tx) = WORKER_TX.get() {
+                                let _ = tx.send(WorkerCmd::LookupPhone { phone: phone_q });
+                            }
+                        }
+                    }
+                    citilap_desk::DeskNativeZaloAction::OpenPhoneSync => {
+                        self.sync_popover_open = !self.sync_popover_open;
+                        if self.sync_popover_open {
+                            self.profile_menu_open = false;
+                        }
+                        ctx.request_repaint();
+                    }
+                    citilap_desk::DeskNativeZaloAction::StartCall {
+                        partner_id,
+                        partner_name,
+                        is_video,
+                    } => {
+                        let label = if is_video {
+                            "Đang gọi video…".to_string()
+                        } else {
+                            "Đang gọi thoại…".to_string()
+                        };
+                        self.start_outgoing_call(partner_id, partner_name, is_video, false, label);
+                    }
+                }
+            }
+            self.render_phone_lookup_modal(ctx, &pal);
+            self.render_sync_popover(ctx, &pal);
+            self.render_call_overlay(ctx, &pal);
+            self.render_app_lock_setup_modal(ctx, &pal);
+            self.render_logout_confirm(ctx, &pal);
+            #[cfg(windows)]
+            self.render_toast_overlay(ctx, &pal);
             if std::mem::take(&mut self.citilap_desk.new_unread)
                 && self.settings.enable_notifications
             {
@@ -10813,7 +10864,7 @@ impl ZaloGuiApp {
             #[cfg(windows)]
             self.render_toast_overlay(ctx, &pal);
         } else {
-            self.render_zalo_utility_screen(ui, &pal);
+            self.render_chat_workspace(ui, &pal);
         }
 
         // Auto-notification modal for new GitHub Releases (works on both Login & Chat screens)

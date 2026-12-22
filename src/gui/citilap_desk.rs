@@ -3,19 +3,23 @@
 
 use super::*;
 use crate::citilap_bridge::{
-    build_bridge_reconcile_action, build_native_zalo_thread_and_messages, build_unified_threads,
-    can_mutate_crm, collect_live_zalo_push_messages_filtered, count_unmatched_native_zalo_unread,
-    format_unresolved_task_summary, is_desk_document_previewable, is_native_zalo_conv_id,
-    is_safe_https_external_url, mark_known_zalo_messages, merge_desk_threads,
+    build_native_zalo_thread_and_messages, build_unified_threads,
+    can_mutate_crm, collect_live_zalo_push_messages_filtered, collect_recent_zalo_ensure_messages,
+    count_unmatched_native_zalo_unread, exact_bridge_zalo_match,
+    has_enabled_zalo_ctdozlite_connection, is_desk_document_previewable, is_native_zalo_conv_id,
+    is_safe_https_external_url, is_video_thumbnail_url, load_persisted_desk_settings,
+    make_native_zalo_conv_id, mark_known_zalo_messages, merge_desk_threads,
+    normalize_native_zalo_avatar_url,
     parse_desk_document_preview_if_current, parse_native_zalo_conv_id, resolve_desk_file_name,
     resolve_desk_quote_target_index, resolve_zalo_call_target, sanitize_desk_image_filename,
-    BridgeConfig, DeskAccount, DeskBootstrap, DeskBoundedLru, DeskBridgeHandle, DeskCatalogItem,
-    DeskCmd, DeskConnectionInfo, DeskEvent, DeskHealthResponse, DeskImageViewerState,
-    DeskMediaAsset, DeskMediaFolder, DeskMessagesFetchMode, DeskNote, DeskParsedDocument,
-    DeskSafetyState, DeskSendBlockReason, DeskSseAction, DeskTag, DeskThread, DeskWhoCounts,
-    DeskZaloCallBlockReason, DeskZaloCallContext, DeskZaloCallTarget, DeskZaloDedupCache,
-    MessagesLoadedEffect, NativeZaloSnapshot, SendResultEffect, ThreadQuery,
-    UncertainReconcileEffect, DEFAULT_DELTA_OVERLAP, DESK_QUICK_EMOJIS, MAX_IMAGE_CACHE_ENTRIES,
+    save_persisted_desk_settings, BridgeConfig, DeskAccount, DeskBootstrap, DeskBoundedLru,
+    DeskBridgeHandle, DeskCatalogItem, DeskCmd, DeskConnectionInfo, DeskEvent, DeskHealthResponse,
+    DeskImageViewerState, DeskMediaAsset, DeskMediaFolder, DeskMessagesFetchMode, DeskNote,
+    DeskParsedDocument, DeskSafetyState, DeskSendBlockReason, DeskSseAction, DeskTag, DeskThread,
+    DeskWhoCounts, DeskZaloCallBlockReason, DeskZaloCallContext, DeskZaloCallTarget,
+    DeskZaloDedupCache, MessagesLoadedEffect, NativeZaloSnapshot, SendResultEffect, ThreadQuery,
+    UncertainReconcileEffect, DEFAULT_DELTA_OVERLAP, DESK_QUICK_EMOJIS,
+    DESK_RUNTIME_AVATAR_CACHE_ENTRIES, MAX_AVATAR_CACHE_RAW_BYTES, MAX_IMAGE_CACHE_ENTRIES,
     MAX_IMAGE_CACHE_RAW_BYTES,
 };
 use crate::media_resources::RequestGeneration;
@@ -60,6 +64,7 @@ pub(super) struct CitiLapDeskState {
     health_error: String,
     who_counts: DeskWhoCounts,
     bridge_threads: Vec<DeskThread>,
+    bridge_thread_cache: HashMap<String, DeskThread>,
     threads: Vec<DeskThread>,
     native_zalo: NativeZaloSnapshot,
     show_more_filters: bool,
@@ -82,7 +87,16 @@ pub(super) struct CitiLapDeskState {
     show_health: bool,
     show_details: bool,
     media_gen: RequestGeneration,
+    avatar_gen: RequestGeneration,
+    ensure_zalo_gen: RequestGeneration,
     images: DeskBoundedLru<DeskImage>,
+    avatars: DeskBoundedLru<DeskImage>,
+    loading_avatars: HashMap<String, u64>,
+    pending_threads_refresh: bool,
+    pub(super) pending_zalo_actions: Vec<DeskNativeZaloAction>,
+    ensuring_native_zalo: HashSet<String>,
+    auto_bound_uins: HashSet<String>,
+    pending_send_after_ensure: Option<String>,
     image_viewer: Option<DeskImageViewerState>,
     expanded_albums: HashSet<String>,
     doc_viewer: Option<DeskDocViewerState>,
@@ -96,11 +110,14 @@ pub(super) struct CitiLapDeskState {
     status_banner_expires_at: Option<f64>,
     status_banner_pending_ttl: Option<f64>,
     status_is_error: bool,
+    text_paste_gate: messages::ClipboardPasteGate,
+    last_win32_os_paste_secs: Option<f64>,
 }
 
 struct DeskReadyImage {
     texture: egui::TextureHandle,
     raw_bytes: Arc<Vec<u8>>,
+    approx_bytes: usize,
 }
 
 enum DeskImage {
@@ -111,11 +128,26 @@ enum DeskImage {
 
 fn desk_image_raw_bytes(img: &DeskImage) -> usize {
     match img {
-        DeskImage::Ready(ready) => ready.raw_bytes.len(),
+        DeskImage::Ready(ready) => ready.approx_bytes,
         _ => 0,
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum DeskNativeZaloAction {
+    OpenPhoneLookup {
+        initial_phone: String,
+        auto_submit: bool,
+    },
+    OpenPhoneSync,
+    StartCall {
+        partner_id: String,
+        partner_name: String,
+        is_video: bool,
+    },
+}
+
+#[derive(Default)]
 struct DeskDocViewerState {
     url: String,
     filename: String,
@@ -300,10 +332,12 @@ impl DeskNativeZaloTestHarness {
         image: egui::ColorImage,
         raw_bytes: Vec<u8>,
     ) {
+        let approx_bytes = raw_bytes.len();
         let texture = ctx.load_texture("desk-image-test", image, egui::TextureOptions::LINEAR);
         let ready = DeskImage::Ready(DeskReadyImage {
             texture,
             raw_bytes: Arc::new(raw_bytes),
+            approx_bytes,
         });
         self.state.images.insert_with_limits(
             url.to_string(),
@@ -312,6 +346,141 @@ impl DeskNativeZaloTestHarness {
             |v| !matches!(v, DeskImage::Loading { .. }),
             desk_image_raw_bytes,
         );
+    }
+
+    pub fn set_accounts_and_stop_all(&mut self, accounts: Vec<DeskAccount>, stop_all: bool) {
+        self.state.accounts = accounts;
+        self.state.safety.stop_all = stop_all;
+        self.state.rebuild_unified_threads();
+    }
+
+    pub fn seed_ready_avatar(
+        &mut self,
+        ctx: &egui::Context,
+        url: &str,
+        image: egui::ColorImage,
+    ) {
+        let approx_bytes = image.pixels().len().saturating_mul(4);
+        let texture = ctx.load_texture("desk-avatar-test", image, egui::TextureOptions::LINEAR);
+        let ready = DeskImage::Ready(DeskReadyImage {
+            texture,
+            raw_bytes: Arc::new(Vec::new()),
+            approx_bytes,
+        });
+        self.state.avatars.insert_with_limits(
+            url.to_string(),
+            ready,
+            MAX_AVATAR_CACHE_RAW_BYTES,
+            |v| !matches!(v, DeskImage::Loading { .. }),
+            desk_image_raw_bytes,
+        );
+    }
+
+    pub fn avatar_cache_len(&self) -> usize {
+        self.state.avatars.len()
+    }
+
+    pub fn current_avatar_generation(&self) -> u64 {
+        self.state.avatar_gen.capture()
+    }
+
+    pub fn tags(&self) -> &[DeskTag] {
+        &self.state.tags
+    }
+
+    pub fn notes(&self) -> &[DeskNote] {
+        &self.state.notes
+    }
+
+    pub fn status_banner(&self) -> (&str, bool) {
+        (&self.state.status_banner, self.state.status_is_error)
+    }
+
+    pub fn set_draft_media_ids(&mut self, conv_id: &str, ids: Vec<String>) {
+        self.state.safety.draft_mut(conv_id).media_asset_ids = ids;
+    }
+
+    pub fn draft_media_ids(&self, conv_id: &str) -> Vec<String> {
+        self.state.safety.draft(conv_id).media_asset_ids
+    }
+
+    pub fn normalize_clipboard_text(raw: &str, max_bytes: usize) -> String {
+        normalize_and_cap_clipboard_text(raw, max_bytes)
+    }
+
+    pub fn run_clipboard_frame_with_stub(
+        &mut self,
+        ctx: &egui::Context,
+        raw_input: egui::RawInput,
+        win32_paste_down: Option<bool>,
+        stub_read_text: Option<&str>,
+    ) -> (egui::FullOutput, Vec<String>) {
+        let (output, _, writes) =
+            self.run_clipboard_frame_with_stub_counts(ctx, raw_input, win32_paste_down, stub_read_text);
+        (output, writes)
+    }
+
+    pub fn run_clipboard_frame_with_stub_counts(
+        &mut self,
+        ctx: &egui::Context,
+        raw_input: egui::RawInput,
+        win32_paste_down: Option<bool>,
+        stub_read_text: Option<&str>,
+    ) -> (egui::FullOutput, usize, Vec<String>) {
+        struct StubTextClipboard<'a> {
+            read_text: Option<&'a str>,
+            read_count: std::cell::Cell<usize>,
+            writes: std::cell::RefCell<Vec<String>>,
+        }
+        impl DeskTextClipboardBackend for StubTextClipboard<'_> {
+            fn read_text(&self) -> Option<String> {
+                self.read_count.set(self.read_count.get().saturating_add(1));
+                self.read_text.map(ToOwned::to_owned)
+            }
+            fn write_text(&self, text: &str) -> bool {
+                self.writes.borrow_mut().push(text.to_string());
+                true
+            }
+        }
+        let backend = StubTextClipboard {
+            read_text: stub_read_text,
+            read_count: std::cell::Cell::new(0),
+            writes: std::cell::RefCell::new(Vec::new()),
+        };
+        let pal = ThemePalette::dark();
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            let ui_ctx = ui.ctx().clone();
+            self.state
+                .sync_os_clipboard_paste_input_with(&ui_ctx, win32_paste_down, &backend);
+            self.state.render_mode_strip(ui, &pal, false, "");
+            self.state.render_panels(ui, &pal);
+            self.state.mirror_copy_text_output_with(&ui_ctx, &backend);
+        });
+        output.textures_delta.clear();
+        (output, backend.read_count.get(), backend.writes.into_inner())
+    }
+
+    pub fn attach_mock_cmd_channel(&mut self) -> Receiver<DeskCmd> {
+        let (cmd_tx, cmd_rx) = channel();
+        let (_evt_tx, evt_rx) = channel();
+        self.state.handle = Some(DeskBridgeHandle { cmd_tx, evt_rx });
+        cmd_rx
+    }
+
+    pub fn current_ensure_zalo_generation(&self) -> u64 {
+        self.state.ensure_zalo_gen.capture()
+    }
+
+    pub fn is_ensuring_native_zalo(&self, conv_id: &str) -> bool {
+        self.state.ensuring_native_zalo.contains(conv_id)
+    }
+
+    pub fn bridge_thread_ids(&self) -> Vec<String> {
+        self.state
+            .bridge_threads
+            .iter()
+            .map(|t| t.id.clone())
+            .collect()
     }
 
     pub fn image_cache_len(&self) -> usize {
@@ -387,7 +556,7 @@ pub fn render_desk_health_for_test(
 
 impl CitiLapDeskState {
     pub fn new() -> Self {
-        let cfg = BridgeConfig::default();
+        let (cfg, sender_name) = load_persisted_desk_settings();
         let (local_evt_tx, local_evt_rx) = channel();
         Self {
             mode: DeskWorkspaceMode::Omnichannel,
@@ -409,6 +578,7 @@ impl CitiLapDeskState {
             health_error: String::new(),
             who_counts: DeskWhoCounts::default(),
             bridge_threads: Vec::new(),
+            bridge_thread_cache: HashMap::new(),
             threads: Vec::new(),
             native_zalo: NativeZaloSnapshot::default(),
             show_more_filters: false,
@@ -416,7 +586,7 @@ impl CitiLapDeskState {
             notes: Vec::new(),
             preset_tags: Vec::new(),
             quick_replies: Vec::new(),
-            sender_name: "Sale".to_string(),
+            sender_name,
             note_input: String::new(),
             order_code_input: String::new(),
             right_tab: RightPanelTab::Crm,
@@ -430,7 +600,16 @@ impl CitiLapDeskState {
             show_health: false,
             show_details: false,
             media_gen: RequestGeneration::default(),
+            avatar_gen: RequestGeneration::default(),
+            ensure_zalo_gen: RequestGeneration::default(),
             images: DeskBoundedLru::new(MAX_IMAGE_CACHE_ENTRIES),
+            avatars: DeskBoundedLru::new(DESK_RUNTIME_AVATAR_CACHE_ENTRIES),
+            loading_avatars: HashMap::new(),
+            pending_threads_refresh: false,
+            pending_zalo_actions: Vec::new(),
+            ensuring_native_zalo: HashSet::new(),
+            auto_bound_uins: HashSet::new(),
+            pending_send_after_ensure: None,
             image_viewer: None,
             expanded_albums: HashSet::new(),
             doc_viewer: None,
@@ -444,6 +623,8 @@ impl CitiLapDeskState {
             status_banner_expires_at: None,
             status_banner_pending_ttl: None,
             status_is_error: false,
+            text_paste_gate: messages::ClipboardPasteGate::default(),
+            last_win32_os_paste_secs: None,
         }
     }
 
@@ -481,8 +662,146 @@ impl CitiLapDeskState {
 
     fn rebuild_unified_threads(&mut self) {
         let q = self.current_query(None);
-        self.threads =
-            build_unified_threads(&self.bridge_threads, &self.native_zalo, &self.connections, &q);
+        let mut combined: Vec<DeskThread> = self.bridge_threads.clone();
+        let mut seen: HashSet<String> = combined.iter().map(|t| t.id.clone()).collect();
+        for (id, cached) in &self.bridge_thread_cache {
+            if !seen.contains(id) {
+                seen.insert(id.clone());
+                combined.push(cached.clone());
+            }
+        }
+        self.threads = build_unified_threads(
+            &combined,
+            &self.native_zalo,
+            &self.connections,
+            &self.accounts,
+            self.safety.stop_all,
+            &q,
+        );
+    }
+
+    pub(super) fn open_zalo_user_thread(&mut self, uin: &str, thread_id: &str) {
+        let clean_uin = uin.trim();
+        let clean_tid = thread_id.trim();
+        if clean_uin.is_empty() || clean_tid.is_empty() {
+            return;
+        }
+        if !self.channel_filter.is_empty() && !self.channel_filter.eq_ignore_ascii_case("ZALO") {
+            self.channel_filter.clear();
+        }
+        self.search_query.clear();
+        self.rebuild_unified_threads();
+        let existing_bridge_id = self
+            .bridge_thread_cache
+            .values()
+            .chain(self.bridge_threads.iter())
+            .find(|bt| exact_bridge_zalo_match(bt, clean_uin, clean_tid, &self.connections))
+            .map(|bt| bt.id.clone());
+        let target_id =
+            existing_bridge_id.unwrap_or_else(|| make_native_zalo_conv_id(clean_uin, clean_tid));
+        self.select_thread(target_id);
+        self.dispatch_fetch_threads(true);
+    }
+
+    fn hydrate_avatar_from_native(&self, conv: &mut DeskThread) {
+        if !conv.avatar_url.trim().is_empty()
+            || !self.native_zalo.logged_in
+            || self.native_zalo.user_uin.trim().is_empty()
+        {
+            return;
+        }
+        let clean_uin = self.native_zalo.user_uin.trim();
+        for raw in &self.native_zalo.threads {
+            let tid = raw.id.trim();
+            if tid.is_empty()
+                || tid == "0"
+                || raw.presentation.hidden
+                || self.native_zalo.hidden_ids.contains(tid)
+            {
+                continue;
+            }
+            if exact_bridge_zalo_match(conv, clean_uin, tid, &self.connections) {
+                let av = normalize_native_zalo_avatar_url(raw.avatar.as_deref());
+                if !av.is_empty() {
+                    conv.avatar_url = av;
+                }
+                break;
+            }
+        }
+    }
+
+    fn maybe_dispatch_auto_bind_zalo(&mut self) {
+        if !self.safety.connected || !self.safety.bootstrap_loaded || !self.native_zalo.logged_in {
+            return;
+        }
+        let clean_uin = self.native_zalo.user_uin.trim().to_string();
+        if clean_uin.is_empty()
+            || has_enabled_zalo_ctdozlite_connection(&clean_uin, &self.connections)
+            || self.auto_bound_uins.contains(&clean_uin)
+        {
+            return;
+        }
+        let args: Vec<String> = std::env::args().collect();
+        let api_port = crate::data_dir::api_port(&args)
+            .filter(|p| (17890..=17909).contains(p))
+            .unwrap_or(17890);
+        if let Some(h) = &self.handle {
+            if h.cmd_tx
+                .send(DeskCmd::AutoBindZalo {
+                    uin: clean_uin.clone(),
+                    display_name: self.native_zalo.user_name.trim().to_string(),
+                    api_port,
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                })
+                .is_ok()
+            {
+                self.auto_bound_uins.insert(clean_uin);
+            }
+        }
+    }
+
+    fn maybe_dispatch_ensure_zalo_thread(&mut self, cid: &str) {
+        let Some((uin, tid)) = parse_native_zalo_conv_id(cid) else {
+            return;
+        };
+        if !has_enabled_zalo_ctdozlite_connection(uin, &self.connections) {
+            self.maybe_dispatch_auto_bind_zalo();
+        }
+        if !self.safety.connected
+            || !has_enabled_zalo_ctdozlite_connection(uin, &self.connections)
+            || self.ensuring_native_zalo.contains(cid)
+            || !self.native_zalo.logged_in
+            || self.native_zalo.user_uin.trim() != uin
+            || self.native_zalo.hidden_ids.contains(tid)
+        {
+            return;
+        }
+        let Some(raw_thread) = self
+            .native_zalo
+            .threads
+            .iter()
+            .find(|t| t.id.trim() == tid && !t.presentation.hidden)
+        else {
+            return;
+        };
+        let messages = collect_recent_zalo_ensure_messages(uin, raw_thread, 50);
+        if let Some(h) = &self.handle {
+            let generation = self.ensure_zalo_gen.capture();
+            if h.cmd_tx
+                .send(DeskCmd::EnsureZaloThread {
+                    native_conv_id: cid.to_string(),
+                    generation,
+                    uin: uin.to_string(),
+                    thread_id: tid.to_string(),
+                    thread_name: raw_thread.name.trim().to_string(),
+                    is_group: raw_thread.is_group,
+                    messages,
+                })
+                .is_ok()
+            {
+                self.ensuring_native_zalo.insert(cid.to_string());
+            }
+        }
     }
 
     pub fn sync_native_zalo_snapshot(&mut self, snapshot: NativeZaloSnapshot) {
@@ -492,6 +811,13 @@ impl CitiLapDeskState {
             !snapshot.logged_in || next_uin.is_empty() || (!prev_uin.is_empty() && prev_uin != next_uin);
         if logged_out_or_switched {
             self.zalo_dedup = DeskZaloDedupCache::new();
+            self.avatar_gen.cancel();
+            self.ensure_zalo_gen.cancel();
+            self.avatars.clear();
+            self.loading_avatars.clear();
+            self.ensuring_native_zalo.clear();
+            self.auto_bound_uins.clear();
+            self.pending_send_after_ensure = None;
             self.native_zalo = if snapshot.logged_in && !next_uin.is_empty() {
                 snapshot
             } else {
@@ -508,16 +834,22 @@ impl CitiLapDeskState {
                 self.safety.active_messages.clear();
             }
             self.rebuild_unified_threads();
+            self.maybe_dispatch_auto_bind_zalo();
             return;
         }
         self.native_zalo = snapshot;
         self.rebuild_unified_threads();
+        self.maybe_dispatch_auto_bind_zalo();
         if let Some(sel_id) = self.safety.selected_conv_id.clone() {
             if let Some((uin, tid)) = parse_native_zalo_conv_id(&sel_id) {
                 if self.native_zalo.logged_in && self.native_zalo.user_uin.trim() == uin {
-                    if let Some((conv, msgs)) =
-                        build_native_zalo_thread_and_messages(&self.native_zalo, tid)
-                    {
+                    if let Some((conv, msgs)) = build_native_zalo_thread_and_messages(
+                        &self.native_zalo,
+                        tid,
+                        &self.connections,
+                        &self.accounts,
+                        self.safety.stop_all,
+                    ) {
                         self.safety.active_conv = Some(conv);
                         self.safety.active_messages = msgs;
                     } else {
@@ -530,6 +862,9 @@ impl CitiLapDeskState {
                     self.safety.active_conv = None;
                     self.safety.active_messages.clear();
                 }
+            } else if let Some(mut active) = self.safety.active_conv.take() {
+                self.hydrate_avatar_from_native(&mut active);
+                self.safety.active_conv = Some(active);
             }
         }
     }
@@ -653,13 +988,18 @@ impl CitiLapDeskState {
         if let Some((uin, tid)) = parse_native_zalo_conv_id(&cid) {
             let _ = self.safety.select_thread(cid.clone());
             if self.native_zalo.logged_in && self.native_zalo.user_uin.trim() == uin {
-                if let Some((conv, msgs)) =
-                    build_native_zalo_thread_and_messages(&self.native_zalo, tid)
-                {
+                if let Some((conv, msgs)) = build_native_zalo_thread_and_messages(
+                    &self.native_zalo,
+                    tid,
+                    &self.connections,
+                    &self.accounts,
+                    self.safety.stop_all,
+                ) {
                     self.safety.active_conv = Some(conv);
                     self.safety.active_messages = msgs;
                 }
             }
+            self.maybe_dispatch_ensure_zalo_thread(&cid);
             return;
         }
         let request_seq = self.safety.select_thread(cid.clone());
@@ -676,10 +1016,11 @@ impl CitiLapDeskState {
 
     fn ensure_started(&mut self, ctx: &egui::Context) {
         if self.handle.is_none() {
-            let handle = DeskBridgeHandle::spawn_with_generation(
+            let handle = DeskBridgeHandle::spawn_with_generations(
                 self.cfg.clone(),
                 ctx.clone(),
                 self.media_gen.clone(),
+                self.avatar_gen.clone(),
             );
             let _ = handle.cmd_tx.send(DeskCmd::Bootstrap);
             let req_seq = self.safety.begin_fetch_threads(true);
@@ -814,14 +1155,18 @@ impl CitiLapDeskState {
                         return;
                     }
                     let next_entry = match (image, raw_bytes) {
-                        (Some(pixels), Some(bytes)) => DeskImage::Ready(DeskReadyImage {
-                            texture: ctx.load_texture(
-                                "desk-image",
-                                pixels,
-                                egui::TextureOptions::LINEAR,
-                            ),
-                            raw_bytes: bytes,
-                        }),
+                        (Some(pixels), Some(bytes)) => {
+                            let approx_bytes = bytes.len();
+                            DeskImage::Ready(DeskReadyImage {
+                                texture: ctx.load_texture(
+                                    "desk-image",
+                                    pixels,
+                                    egui::TextureOptions::LINEAR,
+                                ),
+                                raw_bytes: bytes,
+                                approx_bytes,
+                            })
+                        }
                         _ => DeskImage::Failed,
                     };
                     self.images.insert_with_limits(
@@ -831,6 +1176,134 @@ impl CitiLapDeskState {
                         |v| !matches!(v, DeskImage::Loading { .. }),
                         desk_image_raw_bytes,
                     );
+                }
+                DeskEvent::AvatarLoaded {
+                    url,
+                    generation,
+                    image,
+                } => {
+                    self.loading_avatars.remove(&url);
+                    if !self.avatar_gen.is_current(generation) {
+                        return;
+                    }
+                    let next_entry = match image {
+                        Some(pixels) => {
+                            let approx_bytes = pixels.pixels().len().saturating_mul(4);
+                            DeskImage::Ready(DeskReadyImage {
+                                texture: ctx.load_texture(
+                                    "desk-avatar",
+                                    pixels,
+                                    egui::TextureOptions::LINEAR,
+                                ),
+                                raw_bytes: Arc::new(Vec::new()),
+                                approx_bytes,
+                            })
+                        }
+                        None => DeskImage::Failed,
+                    };
+                    self.avatars.insert_with_limits(
+                        url,
+                        next_entry,
+                        MAX_AVATAR_CACHE_RAW_BYTES,
+                        |v| !matches!(v, DeskImage::Loading { .. }),
+                        desk_image_raw_bytes,
+                    );
+                }
+                DeskEvent::ZaloThreadEnsured {
+                    native_conv_id,
+                    generation,
+                    thread,
+                    messages,
+                    tags,
+                    notes,
+                } => {
+                    if !self.ensure_zalo_gen.is_current(generation) {
+                        return;
+                    }
+                    self.ensuring_native_zalo.remove(&native_conv_id);
+                    let mut thread = *thread;
+                    if thread.avatar_url.trim().is_empty() {
+                        if let Some((uin, tid)) = parse_native_zalo_conv_id(&native_conv_id) {
+                            if self.native_zalo.logged_in && self.native_zalo.user_uin.trim() == uin
+                            {
+                                if let Some(raw) = self
+                                    .native_zalo
+                                    .threads
+                                    .iter()
+                                    .find(|t| t.id.trim() == tid && !t.presentation.hidden)
+                                {
+                                    let av = normalize_native_zalo_avatar_url(raw.avatar.as_deref());
+                                    if !av.is_empty() {
+                                        thread.avatar_url = av;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.hydrate_avatar_from_native(&mut thread);
+                    self.bridge_thread_cache
+                        .insert(thread.id.clone(), thread.clone());
+                    merge_desk_threads(&mut self.bridge_threads, vec![thread.clone()], true);
+                    self.rebuild_unified_threads();
+                    if self.safety.apply_ensured_zalo_thread(
+                        &native_conv_id,
+                        thread.clone(),
+                        messages,
+                    ) {
+                        self.order_code_input = thread.order_code.clone();
+                        self.tags = tags;
+                        self.notes = notes;
+                        if self.pending_send_after_ensure.as_deref() == Some(native_conv_id.as_str())
+                        {
+                            self.pending_send_after_ensure = None;
+                            if let Ok(req) = self
+                                .safety
+                                .prepare_send_message(&thread.id, &self.sender_name)
+                            {
+                                if let Some(h) = &self.handle {
+                                    let _ = h.cmd_tx.send(DeskCmd::SendMessage(req));
+                                }
+                            }
+                        }
+                    }
+                }
+                DeskEvent::ZaloThreadEnsureFailed {
+                    native_conv_id,
+                    generation,
+                    error,
+                } => {
+                    if !self.ensure_zalo_gen.is_current(generation) {
+                        return;
+                    }
+                    self.ensuring_native_zalo.remove(&native_conv_id);
+                    if self.pending_send_after_ensure.as_deref() == Some(native_conv_id.as_str()) {
+                        self.pending_send_after_ensure = None;
+                    }
+                    let msg = if error.trim().is_empty() {
+                        "Không thể đồng bộ hội thoại Zalo với Bridge.".to_string()
+                    } else {
+                        error
+                    };
+                    self.set_error(msg);
+                }
+                DeskEvent::ZaloAutoBound { uin: _ } => {
+                    if let Some(h) = &self.handle {
+                        let _ = h.cmd_tx.send(DeskCmd::Bootstrap);
+                    }
+                    self.dispatch_fetch_threads(false);
+                }
+                DeskEvent::UncertainTaskResolved {
+                    conv_id,
+                    task_id: _,
+                } => {
+                    self.set_notice(
+                        "Đã bỏ lệnh kẹt trên Bridge — bạn có thể gửi tin nhắn mới ngay."
+                            .to_string(),
+                    );
+                    self.dispatch_fetch_threads(false);
+                    if self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str()) {
+                        self.dispatch_refresh_active_messages();
+                    }
                 }
                 DeskEvent::DocumentLoaded {
                     url,
@@ -901,7 +1374,17 @@ impl CitiLapDeskState {
                     self.finish_upload(&conv_id);
                     self.set_error(detail);
                 }
-                DeskEvent::Connected(ok) => self.safety.on_connected(ok),
+                DeskEvent::Connected(ok) => {
+                    self.safety.on_connected(ok);
+                    if !ok {
+                        self.ensuring_native_zalo.clear();
+                        self.ensure_zalo_gen.cancel();
+                    } else if let Some(sel_id) = self.safety.selected_conv_id.clone() {
+                        if is_native_zalo_conv_id(&sel_id) {
+                            self.maybe_dispatch_ensure_zalo_thread(&sel_id);
+                        }
+                    }
+                }
                 DeskEvent::SseConnected { seq } => {
                     if self.safety.on_sse_event(true, seq, "") == DeskSseAction::ResyncAll {
                         self.dispatch_full_resync();
@@ -909,7 +1392,10 @@ impl CitiLapDeskState {
                 }
                 DeskEvent::BootstrapLoaded(boot) => {
                     self.safety.on_bootstrap_loaded(&boot);
-                    if boot.ok {
+                    if !boot.ok {
+                        self.ensuring_native_zalo.clear();
+                        self.ensure_zalo_gen.cancel();
+                    } else {
                         let DeskBootstrap {
                             accounts,
                             connections,
@@ -922,6 +1408,25 @@ impl CitiLapDeskState {
                         self.preset_tags = preset_tags;
                         self.quick_replies = quick_replies;
                         self.rebuild_unified_threads();
+                        self.maybe_dispatch_auto_bind_zalo();
+                        if let Some(sel_id) = self.safety.selected_conv_id.clone() {
+                            if let Some((uin, tid)) = parse_native_zalo_conv_id(&sel_id) {
+                                if self.native_zalo.logged_in
+                                    && self.native_zalo.user_uin.trim() == uin
+                                {
+                                    if let Some((conv, _)) = build_native_zalo_thread_and_messages(
+                                        &self.native_zalo,
+                                        tid,
+                                        &self.connections,
+                                        &self.accounts,
+                                        self.safety.stop_all,
+                                    ) {
+                                        self.safety.active_conv = Some(conv);
+                                    }
+                                }
+                                self.maybe_dispatch_ensure_zalo_thread(&sel_id);
+                            }
+                        }
                     }
                 }
                 DeskEvent::HealthLoaded(h) => {
@@ -951,8 +1456,15 @@ impl CitiLapDeskState {
                             self.new_unread = true;
                         }
                         self.who_counts = response.who_counts;
+                        for th in &response.threads {
+                            self.bridge_thread_cache.insert(th.id.clone(), th.clone());
+                        }
                         merge_desk_threads(&mut self.bridge_threads, response.threads, append);
                         self.rebuild_unified_threads();
+                        if self.pending_threads_refresh {
+                            self.pending_threads_refresh = false;
+                            self.dispatch_fetch_threads(false);
+                        }
                     }
                 }
                 DeskEvent::ThreadsFetchFailed {
@@ -960,12 +1472,16 @@ impl CitiLapDeskState {
                     append,
                 } => {
                     self.safety.on_threads_fetch_failed(request_seq, append);
+                    if self.pending_threads_refresh {
+                        self.pending_threads_refresh = false;
+                    }
                 }
                 DeskEvent::MessagesLoaded {
                     request_seq,
                     mode,
-                    detail,
+                    mut detail,
                 } => {
+                    self.hydrate_avatar_from_native(&mut detail.conversation);
                     if let MessagesLoadedEffect::Applied {
                         detail,
                         mark_read,
@@ -1126,7 +1642,11 @@ impl CitiLapDeskState {
                             self.dispatch_full_resync();
                         }
                         DeskSseAction::RefreshTarget { conv_id } => {
-                            self.dispatch_fetch_threads(false);
+                            if self.safety.threads_loading_more {
+                                self.pending_threads_refresh = true;
+                            } else {
+                                self.dispatch_fetch_threads(false);
+                            }
                             if let Some(sel) = &self.safety.selected_conv_id {
                                 if conv_id.is_empty() || sel == &conv_id {
                                     self.dispatch_refresh_active_messages();
@@ -1303,30 +1823,64 @@ impl CitiLapDeskState {
                             let zalo_util_label = if width < 640.0 {
                                 "Zalo"
                             } else if zalo_logged_in {
-                                "QR / Gọi Zalo"
+                                "Zalo gốc"
                             } else {
                                 "Đăng nhập Zalo"
                             };
                             if toolbar_button(ui, zalo_util_label, false, pal)
-                                .on_hover_text("Mở giao diện Zalo gốc để quét QR hoặc gọi thoại")
+                                .on_hover_text("Mở đầy đủ giao diện Zalo gốc: Tìm SĐT, Kết bạn, Danh bạ, Cloud, Nhật ký, Đồng bộ ĐT")
                                 .clicked()
                             {
                                 self.mode = DeskWorkspaceMode::ZaloNative;
                             }
+                            if zalo_logged_in && width >= 940.0 {
+                                if toolbar_button(ui, "Đồng bộ ĐT", false, pal)
+                                    .on_hover_text("Đồng bộ lịch sử tin nhắn Zalo từ điện thoại")
+                                    .clicked()
+                                {
+                                    self.pending_zalo_actions
+                                        .push(DeskNativeZaloAction::OpenPhoneSync);
+                                }
+                                if toolbar_button(ui, "Tìm SĐT", false, pal)
+                                    .on_hover_text("Tìm kiếm số điện thoại Zalo & Kết bạn")
+                                    .clicked()
+                                {
+                                    self.pending_zalo_actions.push(
+                                        DeskNativeZaloAction::OpenPhoneLookup {
+                                            initial_phone: self.search_query.trim().to_string(),
+                                            auto_submit: looks_like_zalo_phone(&self.search_query),
+                                        },
+                                    );
+                                }
+                            }
                             let refresh_label = if compact { "Tải lại" } else { "Làm mới" };
                             if toolbar_button(ui, refresh_label, false, pal)
                                 .on_hover_text(
-                                    "Đồng bộ lại danh sách hội thoại và tin nhắn đang mở",
+                                    "Đồng bộ lại tin nhắn từ Fanpage, Zalo, Pancake và tải lại danh sách",
                                 )
                                 .clicked()
                             {
                                 self.ensure_started(&ctx);
                                 if let Some(h) = &self.handle {
+                                    let _ = h.cmd_tx.send(DeskCmd::TriggerSyncNow);
                                     let _ = h.cmd_tx.send(DeskCmd::Bootstrap);
                                 }
                                 self.dispatch_fetch_health();
                                 self.dispatch_fetch_threads(false);
                                 self.dispatch_refresh_active_messages();
+                            }
+                            if width >= 760.0 {
+                                if toolbar_button(ui, "Web Auto", false, pal)
+                                    .on_hover_text("Mở giao diện web chính CitiLap Auto trên trình duyệt")
+                                    .clicked()
+                                {
+                                    let target_url = self.cfg.base_url.trim();
+                                    if target_url.starts_with("http://")
+                                        || target_url.starts_with("https://")
+                                    {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(target_url));
+                                    }
+                                }
                             }
                         });
                     }
@@ -1526,9 +2080,102 @@ impl CitiLapDeskState {
         }
     }
 
+    fn sync_os_clipboard_paste_input_with(
+        &mut self,
+        ctx: &egui::Context,
+        win32_down: Option<bool>,
+        backend: &dyn DeskTextClipboardBackend,
+    ) {
+        let (focused, now_secs, already_has_paste, key_paste_triggered) = ctx.input(|i| {
+            let has_paste = i
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(_)));
+            let key_paste = i.events.iter().any(|e| match e {
+                egui::Event::Key {
+                    key: Key::V,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } => modifiers.command || modifiers.ctrl || modifiers.mac_cmd,
+                egui::Event::Key {
+                    key: Key::Insert,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } => modifiers.shift,
+                _ => false,
+            });
+            (i.focused, i.time, has_paste, key_paste)
+        });
+        let egui_paste = focused && (already_has_paste || key_paste_triggered);
+        let triggered =
+            self.text_paste_gate
+                .poll(focused, now_secs, egui_paste, win32_down);
+        if !focused {
+            self.last_win32_os_paste_secs = None;
+            return;
+        }
+        if !triggered {
+            if already_has_paste
+                && self
+                    .last_win32_os_paste_secs
+                    .is_some_and(|prev| now_secs >= prev && (now_secs - prev) < 0.25)
+            {
+                self.last_win32_os_paste_secs = None;
+                ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
+            }
+            return;
+        }
+        let Some(raw) = backend.read_text() else {
+            return;
+        };
+        let clean = normalize_and_cap_clipboard_text(&raw, MAX_CLIPBOARD_PASTE_BYTES);
+        if clean.is_empty() {
+            return;
+        }
+        if !already_has_paste && !key_paste_triggered && win32_down == Some(true) {
+            self.last_win32_os_paste_secs = Some(now_secs);
+        } else {
+            self.last_win32_os_paste_secs = None;
+        }
+        ctx.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
+            i.events.push(egui::Event::Paste(clean));
+        });
+    }
+
+    fn mirror_copy_text_output_with(
+        &self,
+        ctx: &egui::Context,
+        backend: &dyn DeskTextClipboardBackend,
+    ) {
+        let text_opt = ctx.output(|o| {
+            o.commands.iter().rev().find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) if !t.is_empty() => Some(t.clone()),
+                _ => None,
+            })
+        });
+        if let Some(text) = text_opt {
+            if backend.write_text(&text) {
+                ctx.output_mut(|o| {
+                    o.commands
+                        .retain(|c| !matches!(c, egui::OutputCommand::CopyText(_)));
+                });
+            }
+        }
+    }
+
     pub fn render_workspace(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         self.ensure_started(ui.ctx());
+        let ctx = ui.ctx().clone();
+        let backend = SystemTextClipboard;
+        let win32_down = win32_paste_chord_down(&ctx);
+        self.sync_os_clipboard_paste_input_with(&ctx, win32_down, &backend);
         self.render_panels(ui, pal);
+        self.mirror_copy_text_output_with(&ctx, &backend);
     }
 
     fn render_panels(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
@@ -2540,9 +3187,18 @@ impl CitiLapDeskState {
                             self.cfg.base_url =
                                 self.cfg.base_url.trim().trim_end_matches('/').to_string();
                             self.cfg.api_token = self.cfg.api_token.trim().to_string();
+                            let _ = save_persisted_desk_settings(&self.cfg, &self.sender_name);
+                            self.auto_bound_uins.clear();
+                            self.pending_send_after_ensure = None;
                             self.safety.on_reconfigure();
                             self.media_gen.cancel();
+                            self.avatar_gen.cancel();
+                            self.ensure_zalo_gen.cancel();
                             self.images.clear();
+                            self.avatars.clear();
+                            self.loading_avatars.clear();
+                            self.pending_threads_refresh = false;
+                            self.ensuring_native_zalo.clear();
                             self.image_viewer = None;
                             self.doc_viewer = None;
                             self.expanded_albums.clear();
@@ -2550,6 +3206,7 @@ impl CitiLapDeskState {
                             self.emoji_popover_open = false;
                             self.uploads.clear();
                             self.bridge_threads.clear();
+                            self.bridge_thread_cache.clear();
                             self.rebuild_unified_threads();
                             self.connections.clear();
                             self.health = None;
@@ -2639,23 +3296,34 @@ impl CitiLapDeskState {
 
         let mut query_changed = false;
 
+        let mut open_phone_lookup_query: Option<String> = None;
+        let query_phone_candidate = self.native_zalo.logged_in
+            && looks_like_zalo_phone(&self.search_query);
+        let search_phone_trim = self.search_query.trim().to_string();
+
         ui.horizontal(|ui| {
             let unread_w = 72.0;
+            let phone_btn_w = if self.native_zalo.logged_in && ui.available_width() >= 270.0 {
+                46.0
+            } else {
+                0.0
+            };
             let gap = 6.0;
-            let search_box_w = (ui.available_width() - unread_w - gap).max(120.0);
+            let extra_gap = if phone_btn_w > 0.0 { gap } else { 0.0 };
+            let search_box_w = (ui.available_width() - unread_w - phone_btn_w - gap - extra_gap).max(100.0);
             let search_resp = egui::Frame::NONE
                 .fill(pal.bg_input)
                 .stroke(Stroke::new(1.0_f32, pal.border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
-                    ui.set_width((search_box_w - 18.0).max(96.0));
+                    ui.set_width((search_box_w - 18.0).max(80.0));
                     ui.horizontal(|ui| {
                         let has_q = !self.search_query.is_empty();
                         let edit_w = if has_q {
-                            (ui.available_width() - 20.0).max(60.0)
+                            (ui.available_width() - 20.0).max(44.0)
                         } else {
-                            ui.available_width().max(60.0)
+                            ui.available_width().max(44.0)
                         };
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.search_query)
@@ -2687,14 +3355,53 @@ impl CitiLapDeskState {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 if filter_pill_button(ui, "Chưa đọc", self.unread_only, pal.primary, pal, None)
                     .clicked()
                 {
                     self.unread_only = !self.unread_only;
                     query_changed = true;
                 }
+                if phone_btn_w > 0.0
+                    && filter_pill_button(ui, "SĐT", false, pal.accent_online, pal, None)
+                        .on_hover_text("Tìm kiếm số điện thoại Zalo & Kết bạn")
+                        .clicked()
+                {
+                    open_phone_lookup_query = Some(search_phone_trim.clone());
+                }
             });
         });
+
+        if query_phone_candidate {
+            ui.add_space(5.0);
+            let btn_lbl = format!("🔍 Tra cứu SĐT Zalo & Kết bạn: {search_phone_trim}");
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(btn_lbl)
+                            .strong()
+                            .color(pal.accent_online)
+                            .size(11.3),
+                    )
+                    .fill(pal.soft_tint(pal.accent_online))
+                    .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.accent_online)))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(ui.available_width(), 26.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                open_phone_lookup_query = Some(search_phone_trim.clone());
+            }
+        }
+        if let Some(q_phone) = open_phone_lookup_query {
+            let auto = looks_like_zalo_phone(&q_phone);
+            self.pending_zalo_actions
+                .push(DeskNativeZaloAction::OpenPhoneLookup {
+                    initial_phone: q_phone,
+                    auto_submit: auto,
+                });
+        }
 
         ui.add_space(7.0);
 
@@ -3100,19 +3807,20 @@ impl CitiLapDeskState {
 
                     let avatar_center =
                         egui::pos2(row_rect.left() + 28.0, row_rect.top() + row_h * 0.5);
-                    painter.circle_filled(avatar_center, 19.0, ch_color.gamma_multiply(0.24));
-                    painter.circle_stroke(
-                        avatar_center,
-                        19.0,
-                        Stroke::new(1.0_f32, ch_color.gamma_multiply(0.65)),
-                    );
-                    let initials = theme::avatar_initials(&t.customer_name);
-                    painter.text(
-                        avatar_center,
-                        egui::Align2::CENTER_CENTER,
-                        initials,
-                        FontId::proportional(12.5),
+                    let avatar_rect = Rect::from_center_size(avatar_center, Vec2::splat(38.0));
+                    let mut avatar_ctx = DeskAvatarCtx {
+                        avatars: &mut self.avatars,
+                        loading_avatars: &mut self.loading_avatars,
+                        handle: self.handle.as_ref(),
+                        avatar_gen: &self.avatar_gen,
+                    };
+                    paint_desk_avatar_at(
+                        ui,
+                        avatar_rect,
+                        &t.avatar_url,
+                        &t.customer_name,
                         ch_color,
+                        &mut avatar_ctx,
                     );
                     let dot_center = avatar_center + Vec2::new(13.0, 13.0);
                     painter.circle_filled(dot_center, 5.5, bg);
@@ -3247,17 +3955,6 @@ impl CitiLapDeskState {
                         ch_color,
                         pal,
                     );
-                    if is_native_zalo_conv_id(&t.id) {
-                        bx = paint_inline_tag_badge(
-                            &painter,
-                            bx,
-                            line3_y,
-                            text_right,
-                            "Chỉ đọc",
-                            pal.text_muted,
-                            pal,
-                        );
-                    }
                     let peer = match t.peer_kind.as_str() {
                         "COMMENT" => "Bình luận · ", "GROUP" => "Nhóm · ", _ => "",
                     };
@@ -3431,186 +4128,39 @@ impl CitiLapDeskState {
             return;
         };
 
-        if self.safety.is_uncertain_blocked(&conv.id) {
+        if !conv.send_block_reason.trim().is_empty() {
             let mut do_refresh = false;
-            let mut do_unlock = false;
-            let mut open_reconcile_url: Option<String> = None;
-            let server_blocked = conv.has_unresolved_send
-                || conv.previous_send_uncertain
-                || conv.unresolved_send_task.is_some();
-            let local_only = !server_blocked && self.safety.uncertain_record(&conv.id).is_some();
-            let banner_msg = if conv.previous_send_uncertain {
-                "Có lệnh gửi UNCERTAIN trên Bridge — tạm khóa gửi để tránh gửi trùng. Hãy kiểm tra lịch sử và đối soát trong Hệ thống của Bridge."
-            } else if conv.has_unresolved_send {
-                "Có lệnh gửi đang xử lý hoặc bị cách ly trên Bridge — tạm khóa gửi để tránh gửi trùng."
-            } else {
-                "Phiên gửi vừa rồi chưa nhận được phản hồi (UNCERTAIN cục bộ) — bấm Làm mới kiểm tra biên nhận hoặc đối soát thủ công."
-            };
-            let task_summary = conv
-                .unresolved_send_task
-                .as_ref()
-                .map(format_unresolved_task_summary)
-                .unwrap_or_default();
-            let reconcile_action = if server_blocked {
-                build_bridge_reconcile_action(&self.cfg.base_url, conv.unresolved_send_task.as_ref())
-                    .ok()
-            } else {
-                None
-            };
             egui::Frame::NONE
                 .fill(pal.soft_tint(pal.warning))
                 .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.warning)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(12, 6))
                 .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(banner_msg)
-                                .color(pal.warning)
-                                .strong()
-                                .size(11.5),
-                        );
-                        if !task_summary.is_empty() {
-                            ui.label(
-                                RichText::new(task_summary)
-                                    .color(pal.text_secondary)
-                                    .size(11.0),
-                            );
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Làm mới kiểm tra")
-                                            .color(pal.text_primary)
-                                            .size(11.0),
-                                    )
-                                    .fill(pal.bg_elevated)
-                                    .stroke(Stroke::new(1.0_f32, pal.border))
-                                    .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                do_refresh = true;
-                            }
-                            if let Some((action_label, action_url)) = reconcile_action.as_ref() {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(*action_label)
-                                                .color(pal.primary_fg)
-                                                .size(11.0),
-                                        )
-                                        .fill(pal.primary)
-                                        .corner_radius(CornerRadius::same(6)),
-                                    )
-                                    .clicked()
-                                {
-                                    open_reconcile_url = Some(action_url.clone());
-                                }
-                            }
-                            if local_only
-                                && ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Đã kiểm tra, mở khóa")
-                                                .color(pal.primary_fg)
-                                                .size(11.0),
-                                        )
-                                        .fill(pal.primary)
-                                        .corner_radius(CornerRadius::same(6)),
-                                    )
-                                    .clicked()
-                            {
-                                do_unlock = true;
-                            }
-                        });
-                    });
-                });
-            if do_refresh {
-                self.dispatch_refresh_active_messages();
-            }
-            if let Some(url) = open_reconcile_url {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-            }
-            if do_unlock && self.safety.acknowledge_local_uncertain(&conv.id) {
-                self.set_notice("Đã mở khóa gửi sau khi xác nhận thủ công.".to_string());
-            }
-            ui.add_space(6.0);
-        }
-
-        if !conv.send_block_reason.trim().is_empty() && !self.safety.is_uncertain_blocked(&conv.id) {
-            let mut do_refresh = false;
-            let mut open_pending_url: Option<String> = None;
-            let pending_summary = conv
-                .unresolved_send_task
-                .as_ref()
-                .map(format_unresolved_task_summary)
-                .unwrap_or_default();
-            let pending_action = conv.unresolved_send_task.as_ref().and_then(|t| {
-                build_bridge_reconcile_action(&self.cfg.base_url, Some(t)).ok()
-            });
-            egui::Frame::NONE
-                .fill(pal.soft_tint(pal.warning))
-                .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.warning)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 6))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(conv.send_block_reason.trim())
                                 .color(pal.warning)
                                 .size(11.5),
                         );
-                        if !pending_summary.is_empty() {
-                            ui.label(
-                                RichText::new(pending_summary)
-                                    .color(pal.text_secondary)
-                                    .size(11.0),
-                            );
-                        }
-                        if conv.unresolved_send_task.is_some() {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Làm mới kiểm tra")
-                                                .color(pal.text_primary)
-                                                .size(11.0),
-                                        )
-                                        .fill(pal.bg_elevated)
-                                        .stroke(Stroke::new(1.0_f32, pal.border))
-                                        .corner_radius(CornerRadius::same(6)),
-                                    )
-                                    .clicked()
-                                {
-                                    do_refresh = true;
-                                }
-                                if let Some((action_label, action_url)) = pending_action.as_ref() {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(*action_label)
-                                                    .color(pal.primary_fg)
-                                                    .size(11.0),
-                                            )
-                                            .fill(pal.primary)
-                                            .corner_radius(CornerRadius::same(6)),
-                                        )
-                                        .clicked()
-                                    {
-                                        open_pending_url = Some(action_url.clone());
-                                    }
-                                }
-                            });
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Làm mới kiểm tra")
+                                        .color(pal.text_primary)
+                                        .size(11.0),
+                                )
+                                .fill(pal.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            do_refresh = true;
                         }
                     });
                 });
             if do_refresh {
                 self.dispatch_refresh_active_messages();
-            }
-            if let Some(url) = open_pending_url {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
             ui.add_space(6.0);
         }
@@ -3624,7 +4174,20 @@ impl CitiLapDeskState {
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    paint_avatar_circle(ui, &conv.customer_name, ch_color, 34.0);
+                    let mut avatar_ctx = DeskAvatarCtx {
+                        avatars: &mut self.avatars,
+                        loading_avatars: &mut self.loading_avatars,
+                        handle: self.handle.as_ref(),
+                        avatar_gen: &self.avatar_gen,
+                    };
+                    paint_avatar_circle(
+                        ui,
+                        &conv.avatar_url,
+                        &conv.customer_name,
+                        ch_color,
+                        34.0,
+                        &mut avatar_ctx,
+                    );
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(ui.available_width().max(110.0));
@@ -3650,9 +4213,72 @@ impl CitiLapDeskState {
                     });
                 });
                 ui.horizontal(|ui| {
+                    let zalo_call_partner = if self.native_zalo.logged_in
+                        && conv.channel_type == "ZALO"
+                        && conv.peer_kind != "GROUP"
+                    {
+                        resolve_zalo_header_call_partner(&conv)
+                    } else {
+                        None
+                    };
+                    if let Some((partner_id, partner_name)) = zalo_call_partner {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Gọi")
+                                        .color(pal.accent_online)
+                                        .strong()
+                                        .size(11.0),
+                                )
+                                .fill(pal.soft_tint(pal.accent_online))
+                                .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.accent_online)))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(44.0, 24.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Gọi thoại Zalo")
+                            .clicked()
+                        {
+                            self.pending_zalo_actions
+                                .push(DeskNativeZaloAction::StartCall {
+                                    partner_id: partner_id.clone(),
+                                    partner_name: partner_name.clone(),
+                                    is_video: false,
+                                });
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Video")
+                                        .color(pal.primary_hover)
+                                        .strong()
+                                        .size(11.0),
+                                )
+                                .fill(pal.soft_tint(pal.primary))
+                                .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.primary)))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(50.0, 24.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Gọi video Zalo")
+                            .clicked()
+                        {
+                            self.pending_zalo_actions
+                                .push(DeskNativeZaloAction::StartCall {
+                                    partner_id,
+                                    partner_name,
+                                    is_video: true,
+                                });
+                        }
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if is_native_zalo_conv_id(&conv.id) {
-                            paint_mini_badge(ui, "Zalo native · Chỉ đọc", pal.warning, pal);
+                            let badge = if conv.handoff_label.trim().is_empty() {
+                                "Zalo native · Chỉ đọc"
+                            } else {
+                                conv.handoff_label.trim()
+                            };
+                            paint_mini_badge(ui, badge, pal.warning, pal);
                             return;
                         }
                         egui::Frame::NONE
@@ -3894,12 +4520,14 @@ impl CitiLapDeskState {
                 }
 
                 let max_bubble_w = (ui.available_width() * 0.76).min(560.0);
+                let msg_slice = &self.safety.active_messages;
                 let mut last_day = None;
-                for m in &self.safety.active_messages {
+                for (msg_idx, m) in msg_slice.iter().enumerate() {
                     let day = chrono::DateTime::from_timestamp_millis(m.created_at_ms)
                         .filter(|_| m.created_at_ms > 0)
                         .and_then(|d| d.checked_add_signed(chrono::Duration::hours(7)))
                         .map(|d| d.date_naive());
+                    let prev_day = if msg_idx > 0 { last_day } else { None };
                     if day != last_day {
                         if let Some(d) = day {
                             ui.vertical_centered(|ui| {
@@ -3913,7 +4541,22 @@ impl CitiLapDeskState {
                         }
                         last_day = day;
                     }
+                    let clustered_with_prev = msg_idx > 0
+                        && day == prev_day
+                        && messages_cluster_together(&msg_slice[msg_idx - 1], m);
+                    let next_day = msg_slice.get(msg_idx + 1).and_then(|nm| {
+                        chrono::DateTime::from_timestamp_millis(nm.created_at_ms)
+                            .filter(|_| nm.created_at_ms > 0)
+                            .and_then(|d| d.checked_add_signed(chrono::Duration::hours(7)))
+                            .map(|d| d.date_naive())
+                    });
+                    let clustered_with_next = msg_slice
+                        .get(msg_idx + 1)
+                        .is_some_and(|nm| next_day == day && messages_cluster_together(m, nm));
                     let is_out = m.sender_origin != "CUSTOMER";
+                    let is_bare_sticker = is_sticker_message(m)
+                        && m.delivery_error.trim().is_empty()
+                        && m.reply_to.is_none();
                     let layout = if is_out {
                         Layout::right_to_left(Align::TOP)
                     } else {
@@ -3931,7 +4574,9 @@ impl CitiLapDeskState {
                         ui.ctx().request_repaint();
                     }
                     ui.with_layout(layout, |ui| {
-                        let bg = if is_out {
+                        let bg = if is_bare_sticker {
+                            Color32::TRANSPARENT
+                        } else if is_out {
                             pal.bubble_out_bg
                         } else {
                             pal.bubble_in_bg
@@ -3951,28 +4596,37 @@ impl CitiLapDeskState {
                                 2.2_f32,
                                 pal.primary_hover.gamma_multiply(fade_alpha.clamp(0.35, 1.0)),
                             )
+                        } else if is_bare_sticker {
+                            Stroke::NONE
                         } else if is_out {
                             Stroke::new(1.0_f32, pal.primary.gamma_multiply(0.25))
                         } else {
                             Stroke::new(1.0_f32, pal.bubble_in_border)
                         };
+                        let inner_margin = if is_bare_sticker {
+                            Margin::symmetric(2, 2)
+                        } else {
+                            Margin::symmetric(12, 8)
+                        };
                         let bubble_resp = egui::Frame::NONE
                             .fill(bg)
                             .stroke(stroke)
                             .corner_radius(CornerRadius::same(11))
-                            .inner_margin(Margin::symmetric(12, 8))
+                            .inner_margin(inner_margin)
                             .show(ui, |ui| {
                                 ui.set_max_width(max_bubble_w);
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} · {}",
-                                            m.sender_name, m.created_at_vn
-                                        ))
-                                        .color(meta)
-                                        .size(10.5),
-                                    );
+                                    if !clustered_with_prev {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {}",
+                                                m.sender_name, m.created_at_vn
+                                            ))
+                                            .color(meta)
+                                            .size(10.5),
+                                        );
+                                    }
                                     if let Some(reference) = &m.reply_to {
                                         let target_idx = resolve_desk_quote_target_index(
                                             &self.safety.active_messages,
@@ -4019,9 +4673,10 @@ impl CitiLapDeskState {
                                         &m.caption_text
                                     };
                                     if !text.trim().is_empty() {
+                                        let display_text = normalize_emoji_display_spacing(text);
                                         messages::render_chat_markdown_block_opts(
                                             ui,
-                                            text,
+                                            &display_text,
                                             fg,
                                             pal,
                                             true,
@@ -4107,6 +4762,53 @@ impl CitiLapDeskState {
                                             });
                                         }
                                         ui.spacing_mut().item_spacing = old_spacing;
+                                    } else if m.content_kind == "VIDEO" {
+                                        let thumb_url = m
+                                            .media_urls
+                                            .iter()
+                                            .find(|u| is_video_thumbnail_url(u))
+                                            .map(String::as_str);
+                                        let video_link = m
+                                            .media_urls
+                                            .iter()
+                                            .find(|u| {
+                                                !is_video_thumbnail_url(u)
+                                                    && is_safe_https_external_url(u)
+                                            })
+                                            .map(String::as_str)
+                                            .or_else(|| {
+                                                thumb_url.filter(|u| is_safe_https_external_url(u))
+                                            });
+                                        if let Some(t_url) = thumb_url {
+                                            match render_desk_video_thumb(
+                                                ui,
+                                                t_url,
+                                                max_bubble_w.min(280.0),
+                                                &mut self.images,
+                                                self.handle.as_ref(),
+                                                &self.media_gen,
+                                                pal,
+                                            ) {
+                                                DeskPictureAction::Open { url: u } => {
+                                                    open_album_req = Some((
+                                                        vec![u],
+                                                        0,
+                                                        m.sender_name.clone(),
+                                                        m.created_at_vn.clone(),
+                                                    ));
+                                                }
+                                                DeskPictureAction::Copy { url: u } => {
+                                                    copy_image_req = Some(u);
+                                                }
+                                                DeskPictureAction::Save { url: u } => {
+                                                    save_image_req = Some(u);
+                                                }
+                                                DeskPictureAction::None => {}
+                                            }
+                                        }
+                                        if let Some(v_url) = video_link {
+                                            ui.hyperlink_to("Mở video", v_url);
+                                        }
                                     } else {
                                         for url in &m.media_urls {
                                             if m.content_kind == "FILE" {
@@ -4126,10 +4828,17 @@ impl CitiLapDeskState {
                                                 m.content_kind.as_str(),
                                                 "IMAGE" | "IMAGE_LIST" | "STICKER" | "PHOTO"
                                             ) {
+                                                let pic_is_sticker = is_sticker_message(m);
+                                                let pic_edge = if pic_is_sticker {
+                                                    132.0
+                                                } else {
+                                                    max_bubble_w.min(280.0)
+                                                };
                                                 match desk_picture_with_menu(
                                                     ui,
                                                     url,
-                                                    max_bubble_w.min(300.0),
+                                                    pic_edge,
+                                                    pic_is_sticker,
                                                     &mut self.images,
                                                     self.handle.as_ref(),
                                                     &self.media_gen,
@@ -4149,9 +4858,6 @@ impl CitiLapDeskState {
                                                         save_image_req = Some(u);
                                                     }
                                                     DeskPictureAction::None => {}
-                                                }
-                                                if is_safe_https_external_url(url) {
-                                                    ui.hyperlink_to("Xem bản gốc", url);
                                                 }
                                             } else if is_safe_https_external_url(url) {
                                                 let label = match m.content_kind.as_str() {
@@ -4175,18 +4881,26 @@ impl CitiLapDeskState {
                                     let status = match m.delivery_status.as_str() {
                                         "queued" => "Đang chờ",
                                         "sending" => "Đang gửi",
+                                        "sent" if clustered_with_next
+                                            && m.delivery_error.trim().is_empty() =>
+                                        {
+                                            ""
+                                        }
                                         "sent" => "Đã gửi",
-                                        "failed" => "Gửi lỗi",
+                                        "failed" | "uncertain" => "Không gửi được",
                                         "blocked" => "Đã chặn",
-                                        "uncertain" => "Chưa xác nhận · cần đối soát",
                                         _ => "",
                                     };
                                     if !status.is_empty() {
                                         ui.label(RichText::new(status).small().color(
-                                            if m.delivery_error.is_empty() {
-                                                meta
-                                            } else {
+                                            if matches!(
+                                                m.delivery_status.as_str(),
+                                                "failed" | "uncertain" | "blocked"
+                                            ) || !m.delivery_error.is_empty()
+                                            {
                                                 pal.danger_text
+                                            } else {
+                                                meta
                                             },
                                         ))
                                         .on_hover_text(&m.delivery_error);
@@ -4208,7 +4922,7 @@ impl CitiLapDeskState {
                             scrolled_jump_target = true;
                         }
                     });
-                    ui.add_space(7.0);
+                    ui.add_space(if clustered_with_next { 2.5 } else { 7.5 });
                 }
                 ui.add_space(6.0);
             },
@@ -4273,14 +4987,16 @@ impl CitiLapDeskState {
         let mut private_requested = false;
         let attach = self.safety.check_attach_media(&conv.id).is_ok();
         if attach {
-            let paths = ui.input(|i| {
+            let paths: Vec<std::path::PathBuf> = ui.input(|i| {
                 i.raw
                     .dropped_files
                     .iter()
                     .map(|f| f.path().to_path_buf())
                     .collect()
             });
-            self.queue_images(&conv.id, paths);
+            if !paths.is_empty() {
+                self.queue_images(&conv.id, paths);
+            }
         }
         egui::Frame::NONE
             .fill(pal.bg_elevated)
@@ -4375,6 +5091,7 @@ impl CitiLapDeskState {
                                 ui,
                                 url,
                                 36.0,
+                                false,
                                 &mut self.images,
                                 self.handle.as_ref(),
                                 &self.media_gen,
@@ -4440,26 +5157,55 @@ impl CitiLapDeskState {
                         .inner;
                     self.safety.prune_empty_draft(&conv.id);
 
-                    if attach && resp.has_focus() && messages::is_clipboard_paste_triggered(ui.ctx()) {
+                    let has_text_paste = ui.input(|i| {
+                        i.events
+                            .iter()
+                            .any(|e| matches!(e, egui::Event::Paste(s) if !s.is_empty()))
+                    });
+                    if attach
+                        && !has_text_paste
+                        && resp.has_focus()
+                        && messages::is_clipboard_paste_triggered(ui.ctx())
+                    {
                         let mut paths = attachments::read_clipboard_file_list();
                         if paths.is_empty() {
                             if let Some((path, ..)) = messages::read_clipboard_image_to_png() {
                                 paths.push(path);
                             }
                         }
-                        self.queue_images(&conv.id, paths);
+                        if !paths.is_empty() {
+                            self.queue_images(&conv.id, paths);
+                        }
                     }
                     let enter_send = !is_sending && resp.has_focus()
                         && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
                     let send_check = self.safety.check_send_message(&conv.id);
-                    let send_label = if self.uploads.contains_key(&conv.id) { "Tải ảnh…" } else if is_sending { "Đang gửi" } else { "Gửi" };
+                    let draft_non_empty = {
+                        let d = self.safety.draft(&conv.id);
+                        !d.text.trim().is_empty() || !d.media_asset_ids.is_empty()
+                    };
+                    let can_queue_native_zalo_send = is_native_zalo_conv_id(&conv.id)
+                        && self.safety.connected
+                        && self.safety.bootstrap_loaded
+                        && !self.safety.stop_all
+                        && draft_non_empty;
+                    let can_click_send = send_check.is_ok() || can_queue_native_zalo_send;
+                    let is_waiting_ensure =
+                        self.pending_send_after_ensure.as_deref() == Some(conv.id.as_str());
+                    let send_label = if self.uploads.contains_key(&conv.id) {
+                        "Tải ảnh…"
+                    } else if is_sending || is_waiting_ensure {
+                        "Đang gửi"
+                    } else {
+                        "Gửi"
+                    };
                     let send_btn = egui::Button::new(
                         RichText::new(send_label)
                             .strong()
                             .color(pal.primary_fg)
                             .size(13.0),
                     )
-                    .fill(if send_check.is_ok() {
+                    .fill(if can_click_send {
                         pal.primary
                     } else {
                         pal.primary.gamma_multiply(0.45)
@@ -4467,16 +5213,19 @@ impl CitiLapDeskState {
                     .corner_radius(CornerRadius::same(8))
                     .min_size(Vec2::new(72.0, 44.0));
                     let btn_resp = ui
-                        .add_enabled(!is_sending && send_check.is_ok(), send_btn)
+                        .add_enabled(!is_sending && !is_waiting_ensure && can_click_send, send_btn)
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let btn_resp = if let Err(ref reason) = send_check {
-                        btn_resp.on_disabled_hover_text(reason.vietnamese_message())
+                    let btn_resp = if !can_click_send {
+                        if let Err(ref reason) = send_check {
+                            btn_resp.on_disabled_hover_text(reason.vietnamese_message())
+                        } else {
+                            btn_resp
+                        }
                     } else {
                         btn_resp
                     };
                     if btn_resp.clicked() || enter_send {
                         send_requested = true;
-
                     }
 
                     if show_private_reply {
@@ -4598,18 +5347,31 @@ impl CitiLapDeskState {
         }
 
         if send_requested && !self.uploads.contains_key(&conv.id) {
-            match self
-                .safety
-                .prepare_send_message(&conv.id, &self.sender_name)
+            if is_native_zalo_conv_id(&conv.id)
+                && self.safety.connected
+                && self.safety.bootstrap_loaded
+                && !self.safety.stop_all
             {
-                Ok(req) => {
-                    if let Some(h) = &self.handle {
-                        let _ = h.cmd_tx.send(DeskCmd::SendMessage(req));
-                    }
+                let d = self.safety.draft(&conv.id);
+                if !d.text.trim().is_empty() || !d.media_asset_ids.is_empty() {
+                    self.pending_send_after_ensure = Some(conv.id.clone());
+                    self.maybe_dispatch_auto_bind_zalo();
+                    self.maybe_dispatch_ensure_zalo_thread(&conv.id);
                 }
-                Err(DeskSendBlockReason::EmptyPayload) => {}
-                Err(reason) => {
-                    self.set_error(reason.vietnamese_message().to_string());
+            } else {
+                match self
+                    .safety
+                    .prepare_send_message(&conv.id, &self.sender_name)
+                {
+                    Ok(req) => {
+                        if let Some(h) = &self.handle {
+                            let _ = h.cmd_tx.send(DeskCmd::SendMessage(req));
+                        }
+                    }
+                    Err(DeskSendBlockReason::EmptyPayload) => {}
+                    Err(reason) => {
+                        self.set_error(reason.vietnamese_message().to_string());
+                    }
                 }
             }
         }
@@ -4883,7 +5645,20 @@ impl CitiLapDeskState {
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            paint_avatar_circle(ui, &conv.customer_name, ch_color, 36.0);
+                            let mut avatar_ctx = DeskAvatarCtx {
+                                avatars: &mut self.avatars,
+                                loading_avatars: &mut self.loading_avatars,
+                                handle: self.handle.as_ref(),
+                                avatar_gen: &self.avatar_gen,
+                            };
+                            paint_avatar_circle(
+                                ui,
+                                &conv.avatar_url,
+                                &conv.customer_name,
+                                ch_color,
+                                36.0,
+                                &mut avatar_ctx,
+                            );
                             ui.add_space(4.0);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -4896,7 +5671,12 @@ impl CitiLapDeskState {
                                 ui.horizontal_wrapped(|ui| {
                                     paint_mini_badge(ui, &conv.channel_short, ch_color, pal);
                                     let (h_lbl, h_col) = if !can_mutate_crm(&conv.id) {
-                                        ("Zalo native · Chỉ đọc", pal.warning)
+                                        let lbl = if conv.handoff_label.trim().is_empty() {
+                                            "Zalo · Chờ đồng bộ"
+                                        } else {
+                                            conv.handoff_label.trim()
+                                        };
+                                        (lbl, pal.warning)
                                     } else {
                                         match conv.handoff_state.as_str() {
                                             "HUMAN_ACTIVE" => ("Sale trực", pal.accent_online),
@@ -4914,6 +5694,7 @@ impl CitiLapDeskState {
                 ui.add_space(8.0);
 
                 if !can_mutate_crm(&conv.id) {
+                    let mut sync_zalo_clicked = false;
                     egui::Frame::NONE
                         .fill(pal.soft_tint(pal.warning))
                         .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.warning)))
@@ -4921,7 +5702,7 @@ impl CitiLapDeskState {
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.label(
-                                RichText::new("CRM tạm khóa (Chế độ chỉ đọc)")
+                                RichText::new("CRM đang chờ đồng bộ Bridge")
                                     .strong()
                                     .color(pal.warning)
                                     .size(12.5),
@@ -4930,14 +5711,35 @@ impl CitiLapDeskState {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
-                                        "Hội thoại Zalo native chưa có kết nối định tuyến trên Bridge nên không ghi đơn, gắn nhãn CRM hoặc lưu ghi chú nội bộ.",
+                                        "Hội thoại Zalo đang tự liên kết với CitiLap Bridge để mở chốt đơn, nhãn CRM và ghi chú nội bộ.",
                                     )
                                     .color(pal.text_secondary)
                                     .size(11.5),
                                 )
                                 .wrap(),
                             );
+                            ui.add_space(8.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Đồng bộ hội thoại Zalo ngay")
+                                            .strong()
+                                            .color(pal.primary_fg)
+                                            .size(11.5),
+                                    )
+                                    .fill(pal.primary)
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                sync_zalo_clicked = true;
+                            }
                         });
+                    if sync_zalo_clicked {
+                        self.maybe_dispatch_auto_bind_zalo();
+                        self.maybe_dispatch_ensure_zalo_thread(&conv.id);
+                    }
                     return;
                 }
 
@@ -5531,6 +6333,7 @@ impl CitiLapDeskState {
                                     ui,
                                     &url,
                                     42.0,
+                                    false,
                                     &mut self.images,
                                     self.handle.as_ref(),
                                     &self.media_gen,
@@ -5703,24 +6506,159 @@ fn attach_desk_image_context_menu(
             };
             ui.close();
         }
+        if is_safe_https_external_url(url) {
+            ui.separator();
+            ui.hyperlink_to("Mở liên kết gốc", url);
+        }
     });
+}
+
+fn looks_like_zalo_phone(raw: &str) -> bool {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '.' | '(' | ')'))
+        .collect();
+    if cleaned.is_empty() {
+        return false;
+    }
+    let digits = cleaned.strip_prefix('+').unwrap_or(&cleaned);
+    (8..=15).contains(&digits.len()) && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+fn resolve_zalo_header_call_partner(conv: &DeskThread) -> Option<(String, String)> {
+    let tid = if !conv.native_zalo_thread_id.trim().is_empty() {
+        conv.native_zalo_thread_id.trim()
+    } else if conv.external_thread_id.starts_with("zalo:") {
+        conv.external_thread_id.split(':').nth(2).unwrap_or("").trim()
+    } else {
+        ""
+    };
+    if tid.is_empty() || tid == "0" || !tid.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((tid.to_string(), conv.customer_name.clone()))
+}
+
+fn is_sticker_message(m: &crate::citilap_bridge::DeskMessage) -> bool {
+    if m.content_kind.eq_ignore_ascii_case("STICKER") {
+        return true;
+    }
+    m.media_urls.len() == 1
+        && m.caption_text.trim().is_empty()
+        && m.media_urls[0].contains("/t39.1997-6/")
+}
+
+fn messages_cluster_together(
+    prev: &crate::citilap_bridge::DeskMessage,
+    curr: &crate::citilap_bridge::DeskMessage,
+) -> bool {
+    if prev.sender_origin != curr.sender_origin
+        || prev.sender_name != curr.sender_name
+        || !prev.delivery_error.trim().is_empty()
+        || !curr.delivery_error.trim().is_empty()
+    {
+        return false;
+    }
+    if !prev.created_at_vn.is_empty() && prev.created_at_vn == curr.created_at_vn {
+        return true;
+    }
+    prev.created_at_ms > 0
+        && curr.created_at_ms > 0
+        && (curr.created_at_ms - prev.created_at_ms).abs() <= 90_000
+}
+
+fn is_emoji_cluster_lead(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1FAFF}').contains(&c)
+        || ('\u{2600}'..='\u{27BF}').contains(&c)
+        || matches!(c, '\u{231A}'..='\u{231B}' | '\u{23E9}'..='\u{23F3}' | '\u{23F8}'..='\u{23FA}')
+}
+
+fn normalize_emoji_display_spacing(raw: &str) -> std::borrow::Cow<'_, str> {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() < 2 {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut out: Option<String> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(buf) = out.as_mut() {
+            buf.push(ch);
+        }
+        if is_emoji_cluster_lead(ch) {
+            let mut j = i + 1;
+            while j < chars.len() {
+                let nxt = chars[j];
+                if matches!(nxt, '\u{FE0E}' | '\u{FE0F}' | '\u{20E3}')
+                    || ('\u{1F3FB}'..='\u{1F3FF}').contains(&nxt)
+                {
+                    if let Some(buf) = out.as_mut() {
+                        buf.push(nxt);
+                    }
+                    j += 1;
+                } else if nxt == '\u{200D}' && j + 1 < chars.len() {
+                    if let Some(buf) = out.as_mut() {
+                        buf.push(nxt);
+                        buf.push(chars[j + 1]);
+                    }
+                    j += 2;
+                } else {
+                    break;
+                }
+            }
+            if j < chars.len() {
+                let after = chars[j];
+                if !after.is_whitespace()
+                    && !is_emoji_cluster_lead(after)
+                    && (after.is_alphanumeric() || matches!(after, '(' | '[' | '"'))
+                {
+                    let buf = out.get_or_insert_with(|| chars[..j].iter().collect());
+                    buf.push(' ');
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    match out {
+        Some(s) => std::borrow::Cow::Owned(s),
+        None => std::borrow::Cow::Borrowed(raw),
+    }
 }
 
 fn desk_picture_with_menu(
     ui: &mut egui::Ui,
     url: &str,
     edge: f32,
+    is_sticker: bool,
     images: &mut DeskBoundedLru<DeskImage>,
     handle: Option<&DeskBridgeHandle>,
     media_gen: &RequestGeneration,
 ) -> DeskPictureAction {
+    let rounding = CornerRadius::same(if is_sticker { 4 } else { 8 });
     if images.get(url).is_some_and(|v| matches!(v, DeskImage::Ready(_))) {
         images.touch(url);
         if let Some(DeskImage::Ready(ready)) = images.get(url) {
+            let [tw, th] = ready.texture.resolution();
+            let max_w = edge.max(24.0);
+            let max_h = if is_sticker {
+                edge.max(24.0)
+            } else if edge <= 64.0 {
+                edge.max(24.0)
+            } else {
+                320.0
+            };
+            let scale = (max_w / (tw.max(1) as f32)).min(max_h / (th.max(1) as f32));
+            let fit_size = Vec2::new(
+                ((tw.max(1) as f32) * scale).max(24.0).min(max_w),
+                ((th.max(1) as f32) * scale).max(24.0).min(max_h),
+            );
             let resp = ui
                 .add(
                     egui::Image::new(&ready.texture)
-                        .max_size(Vec2::splat(edge))
+                        .fit_to_exact_size(fit_size)
+                        .corner_radius(rounding)
                         .sense(Sense::click()),
                 )
                 .on_hover_text("Phóng to ảnh");
@@ -5735,7 +6673,13 @@ fn desk_picture_with_menu(
             return act;
         }
     }
-    let size = Vec2::splat(edge.min(56.0));
+    let size = if edge <= 64.0 {
+        Vec2::splat(edge.max(24.0))
+    } else if is_sticker {
+        Vec2::splat(112.0)
+    } else {
+        Vec2::new(160.0, 120.0)
+    };
     let failed = matches!(images.get(url), Some(DeskImage::Failed));
     let (rect, response) = ui.allocate_exact_size(
         size,
@@ -5748,6 +6692,7 @@ fn desk_picture_with_menu(
     if ui.is_rect_visible(rect) {
         request_desk_image_fetch(url, images, handle, media_gen, failed && response.clicked());
     }
+    ui.painter().rect_filled(rect, rounding, ui.visuals().faint_bg_color);
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -6129,25 +7074,202 @@ fn paint_inline_tag_badge(
     x + bw + 4.0
 }
 
-fn paint_avatar_circle(ui: &mut egui::Ui, name: &str, accent: Color32, diameter: f32) {
-    let size = Vec2::splat(diameter);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let radius = diameter * 0.5;
+fn request_desk_avatar_fetch(
+    url: &str,
+    avatars: &DeskBoundedLru<DeskImage>,
+    loading_avatars: &mut HashMap<String, u64>,
+    handle: Option<&DeskBridgeHandle>,
+    avatar_gen: &RequestGeneration,
+) {
+    if matches!(avatars.get(url), Some(DeskImage::Ready(_)) | Some(DeskImage::Failed)) {
+        return;
+    }
+    if loading_avatars
+        .get(url)
+        .is_some_and(|gen_id| avatar_gen.is_current(*gen_id))
+    {
+        return;
+    }
+    if loading_avatars.len() >= 24 {
+        return;
+    }
+    let Some(h) = handle else {
+        return;
+    };
+    let ticket = avatar_gen.capture();
+    if h.cmd_tx
+        .send(DeskCmd::FetchAvatar {
+            url: url.to_owned(),
+            generation: ticket,
+        })
+        .is_ok()
+    {
+        loading_avatars.insert(url.to_owned(), ticket);
+    }
+}
+
+struct DeskAvatarCtx<'a> {
+    avatars: &'a mut DeskBoundedLru<DeskImage>,
+    loading_avatars: &'a mut HashMap<String, u64>,
+    handle: Option<&'a DeskBridgeHandle>,
+    avatar_gen: &'a RequestGeneration,
+}
+
+fn paint_desk_avatar_at(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    avatar_url: &str,
+    name: &str,
+    accent: Color32,
+    ctx: &mut DeskAvatarCtx<'_>,
+) {
+    let radius = rect.width().min(rect.height()) * 0.5;
+    let rounding = CornerRadius::same(radius.ceil().clamp(1.0, 255.0) as u8);
+    let url = avatar_url.trim();
+    if !url.is_empty() && !url.starts_with("multi:") && !url.ends_with("/default") {
+        if ctx
+            .avatars
+            .get(url)
+            .is_some_and(|v| matches!(v, DeskImage::Ready(_)))
+        {
+            ctx.avatars.touch(url);
+            if let Some(DeskImage::Ready(ready)) = ctx.avatars.get(url) {
+                let [tw, th] = ready.texture.resolution();
+                let uv = cover_uv_for(tw as f32, th as f32, 1.0);
+                egui::Image::new(&ready.texture)
+                    .uv(uv)
+                    .fit_to_exact_size(rect.size())
+                    .maintain_aspect_ratio(false)
+                    .corner_radius(rounding)
+                    .paint_at(ui, rect);
+                ui.painter().circle_stroke(
+                    rect.center(),
+                    radius,
+                    Stroke::new(1.0_f32, accent.gamma_multiply(0.55)),
+                );
+                return;
+            }
+        } else if ui.is_rect_visible(rect) {
+            request_desk_avatar_fetch(
+                url,
+                ctx.avatars,
+                ctx.loading_avatars,
+                ctx.handle,
+                ctx.avatar_gen,
+            );
+        }
+    }
     let painter = ui.painter();
-    painter.circle_filled(rect.center(), radius, accent.gamma_multiply(0.26));
+    painter.circle_filled(rect.center(), radius, accent.gamma_multiply(0.24));
     painter.circle_stroke(
         rect.center(),
         radius,
-        Stroke::new(1.0_f32, accent.gamma_multiply(0.7)),
+        Stroke::new(1.0_f32, accent.gamma_multiply(0.65)),
     );
     let label = theme::avatar_initials(name);
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         label,
-        FontId::proportional((diameter * 0.34).clamp(10.0, 14.0)),
+        FontId::proportional((rect.width() * 0.34).clamp(10.0, 14.0)),
         accent,
     );
+}
+
+fn render_desk_video_thumb(
+    ui: &mut egui::Ui,
+    url: &str,
+    max_w: f32,
+    images: &mut DeskBoundedLru<DeskImage>,
+    handle: Option<&DeskBridgeHandle>,
+    media_gen: &RequestGeneration,
+    pal: &ThemePalette,
+) -> DeskPictureAction {
+    let rounding = CornerRadius::same(8);
+    if images.get(url).is_some_and(|v| matches!(v, DeskImage::Ready(_))) {
+        images.touch(url);
+        if let Some(DeskImage::Ready(ready)) = images.get(url) {
+            let [tw, th] = ready.texture.resolution();
+            let aspect = (th.max(1) as f32) / (tw.max(1) as f32);
+            let target_w = max_w.clamp(120.0_f32.min(max_w.max(60.0)), 280.0);
+            let target_h = (target_w * aspect).clamp(90.0, 220.0);
+            let size = Vec2::new(target_w, target_h);
+            let uv = cover_uv_for(tw as f32, th as f32, target_w / target_h.max(1.0));
+            let resp = ui
+                .add(
+                    egui::Image::new(&ready.texture)
+                        .uv(uv)
+                        .fit_to_exact_size(size)
+                        .maintain_aspect_ratio(false)
+                        .corner_radius(rounding)
+                        .sense(Sense::click()),
+                )
+                .on_hover_text("Xem ảnh xem trước video");
+            ui.painter()
+                .circle_filled(resp.rect.center(), 18.0, Color32::from_black_alpha(150));
+            ui.painter().text(
+                resp.rect.center() + Vec2::new(1.0, 0.0),
+                egui::Align2::CENTER_CENTER,
+                "▶",
+                FontId::proportional(14.0),
+                Color32::WHITE,
+            );
+            let mut act = if resp.clicked() {
+                DeskPictureAction::Open {
+                    url: url.to_owned(),
+                }
+            } else {
+                DeskPictureAction::None
+            };
+            attach_desk_image_context_menu(&resp, url, true, &mut act);
+            return act;
+        }
+    }
+    let failed = matches!(images.get(url), Some(DeskImage::Failed));
+    let box_w = max_w.clamp(140.0_f32.min(max_w.max(80.0)), 220.0);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(box_w, 96.0),
+        if failed {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    ui.painter().rect_filled(rect, rounding, pal.bg_input);
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(1.0_f32, pal.border.gamma_multiply(0.65)),
+        egui::StrokeKind::Middle,
+    );
+    if ui.is_rect_visible(rect) {
+        request_desk_image_fetch(url, images, handle, media_gen, failed && response.clicked());
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        if failed {
+            "Thử lại xem trước video"
+        } else {
+            "▶ Video"
+        },
+        FontId::proportional(11.5),
+        pal.text_muted,
+    );
+    DeskPictureAction::None
+}
+
+fn paint_avatar_circle(
+    ui: &mut egui::Ui,
+    avatar_url: &str,
+    name: &str,
+    accent: Color32,
+    diameter: f32,
+    ctx: &mut DeskAvatarCtx<'_>,
+) {
+    let size = Vec2::splat(diameter);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    paint_desk_avatar_at(ui, rect, avatar_url, name, accent, ctx);
 }
 
 fn layout_ellipsized_text(
@@ -6206,5 +7328,403 @@ fn channel_badge_color(channel_short: &str, pal: &ThemePalette) -> Color32 {
         "Messenger" => Color32::from_rgb(167, 139, 250),
         "TikTok" => Color32::from_rgb(251, 113, 133),
         _ => pal.text_secondary,
+    }
+}
+
+const MAX_CLIPBOARD_PASTE_BYTES: usize = 64 * 1024;
+
+fn normalize_and_cap_clipboard_text(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let mapped = match ch {
+            '\0' => continue,
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                '\n'
+            }
+            other => other,
+        };
+        if out.len().saturating_add(mapped.len_utf8()) > max_bytes {
+            break;
+        }
+        out.push(mapped);
+    }
+    out
+}
+
+trait DeskTextClipboardBackend {
+    fn read_text(&self) -> Option<String>;
+    fn write_text(&self, text: &str) -> bool;
+}
+
+struct SystemTextClipboard;
+
+impl DeskTextClipboardBackend for SystemTextClipboard {
+    fn read_text(&self) -> Option<String> {
+        os_text_clipboard::read_text()
+    }
+
+    fn write_text(&self, text: &str) -> bool {
+        os_text_clipboard::write_text(text)
+    }
+}
+
+fn win32_paste_chord_down(ctx: &egui::Context) -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        if !ctx.input(|i| i.focused) {
+            return None;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetAsyncKeyState(v_key: i32) -> i16;
+        }
+        let (down, modifier_held) = unsafe {
+            let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+            let v_key = (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0;
+            let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
+            let ins = (GetAsyncKeyState(0x2D) as u16 & 0x8000) != 0;
+            ((ctrl && v_key) || (shift && ins), ctrl || shift)
+        };
+        if modifier_held {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        Some(down)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = ctx;
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod os_text_clipboard {
+    use std::ffi::c_void;
+
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const MAX_READ_UTF16_UNITS: usize = 512 * 1024;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn OpenClipboard(h_wnd_new_owner: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn GetClipboardData(u_format: u32) -> *mut c_void;
+        fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+        fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn GlobalLock(h_mem: *mut c_void) -> *const u8;
+        fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+        fn GlobalSize(h_mem: *mut c_void) -> usize;
+    }
+
+    struct ClipboardOpenGuard;
+
+    impl ClipboardOpenGuard {
+        fn open() -> Option<Self> {
+            for _ in 0..32 {
+                let opened = unsafe { OpenClipboard(std::ptr::null_mut()) };
+                if opened != 0 {
+                    return Some(Self);
+                }
+                std::thread::yield_now();
+            }
+            None
+        }
+    }
+
+    impl Drop for ClipboardOpenGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    struct GlobalLockGuard {
+        handle: *mut c_void,
+        ptr: *const u8,
+    }
+
+    impl GlobalLockGuard {
+        fn lock(handle: *mut c_void) -> Option<Self> {
+            let ptr = unsafe { GlobalLock(handle) };
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self { handle, ptr })
+            }
+        }
+
+        fn ptr(&self) -> *const u8 {
+            self.ptr
+        }
+    }
+
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = GlobalUnlock(self.handle);
+            }
+        }
+    }
+
+    struct GlobalAllocGuard {
+        handle: *mut c_void,
+    }
+
+    impl GlobalAllocGuard {
+        fn alloc(bytes: usize) -> Option<Self> {
+            let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
+            if handle.is_null() {
+                None
+            } else {
+                Some(Self { handle })
+            }
+        }
+
+        fn handle(&self) -> *mut c_void {
+            self.handle
+        }
+
+        fn into_transferred(mut self) {
+            self.handle = std::ptr::null_mut();
+        }
+    }
+
+    impl Drop for GlobalAllocGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = GlobalFree(self.handle);
+                }
+            }
+        }
+    }
+
+    pub(super) fn read_text() -> Option<String> {
+        let available = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) };
+        if available == 0 {
+            return None;
+        }
+        let _clip = ClipboardOpenGuard::open()?;
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+        if handle.is_null() {
+            return None;
+        }
+        let byte_size = unsafe { GlobalSize(handle) };
+        let max_units = (byte_size / std::mem::size_of::<u16>()).min(MAX_READ_UTF16_UNITS);
+        if max_units == 0 {
+            return None;
+        }
+        let lock = GlobalLockGuard::lock(handle)?;
+        let base = lock.ptr().cast::<u16>();
+        let mut units = Vec::with_capacity(max_units.min(1024));
+        for idx in 0..max_units {
+            let unit = unsafe { std::ptr::read_unaligned(base.add(idx)) };
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+        }
+        if units.is_empty() {
+            None
+        } else {
+            Some(String::from_utf16_lossy(&units))
+        }
+    }
+
+    pub(super) fn write_text(text: &str) -> bool {
+        let crlf = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\r\n");
+        let mut utf16: Vec<u16> = crlf.encode_utf16().collect();
+        utf16.push(0);
+        let Some(byte_len) = utf16.len().checked_mul(std::mem::size_of::<u16>()) else {
+            return false;
+        };
+        let Some(_clip) = ClipboardOpenGuard::open() else {
+            return false;
+        };
+        if unsafe { EmptyClipboard() } == 0 {
+            return false;
+        }
+        let Some(alloc) = GlobalAllocGuard::alloc(byte_len) else {
+            return false;
+        };
+        {
+            let Some(lock) = GlobalLockGuard::lock(alloc.handle()) else {
+                return false;
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    utf16.as_ptr(),
+                    lock.ptr().cast_mut().cast::<u16>(),
+                    utf16.len(),
+                );
+            }
+        }
+        let transferred = unsafe { SetClipboardData(CF_UNICODETEXT, alloc.handle()) };
+        if transferred.is_null() {
+            return false;
+        }
+        alloc.into_transferred();
+        true
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod os_text_clipboard {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(350);
+    const MAX_CLIPBOARD_WRITE_BYTES: usize = 512 * 1024;
+
+    fn cap_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+        if s.len() <= max_bytes {
+            return s;
+        }
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    }
+
+    fn run_read(program: &str, args: &[&str]) -> Option<String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        let read_limit = (super::MAX_CLIPBOARD_PASTE_BYTES * 2) as u64;
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("desk-clip-read".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let res = stdout.take(read_limit).read_to_end(&mut buf);
+                let _ = tx.send(res.map(|_| buf));
+            });
+        if spawned.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let bytes = match rx.recv_timeout(CLIPBOARD_READ_TIMEOUT) {
+            Ok(Ok(buf)) => buf,
+            Ok(Err(_)) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        };
+        if (bytes.len() as u64) >= read_limit {
+            let _ = child.kill();
+            let _ = child.wait();
+        } else if !child.wait().is_ok_and(|s| s.success()) {
+            return None;
+        }
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    }
+
+    fn run_write(program: &str, args: &[&str], text: &str) -> bool {
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let payload = cap_utf8_prefix(text, MAX_CLIPBOARD_WRITE_BYTES)
+            .as_bytes()
+            .to_vec();
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("desk-clip-write".into())
+            .spawn(move || {
+                let write_err = stdin.write_all(&payload).is_err();
+                drop(stdin);
+                if write_err {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+            });
+        if spawned.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn read_text() -> Option<String> {
+        run_read("pbpaste", &[])
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn write_text(text: &str) -> bool {
+        run_write("pbcopy", &[], text)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn read_text() -> Option<String> {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland {
+            if let Some(text) =
+                run_read("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"])
+                    .or_else(|| run_read("wl-paste", &["--no-newline", "--type", "text/plain"]))
+            {
+                return Some(text);
+            }
+        }
+        run_read(
+            "xclip",
+            &["-selection", "clipboard", "-target", "UTF8_STRING", "-o"],
+        )
+        .or_else(|| run_read("xclip", &["-selection", "clipboard", "-o"]))
+        .or_else(|| run_read("xsel", &["--clipboard", "--output"]))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn write_text(text: &str) -> bool {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland && run_write("wl-copy", &[], text) {
+            return true;
+        }
+        run_write("xclip", &["-selection", "clipboard", "-i"], text)
+            || run_write("xsel", &["--clipboard", "--input"], text)
     }
 }

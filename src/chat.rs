@@ -10959,11 +10959,32 @@ pub(crate) fn parse_chat_message_for_account(
             || trimmed_c.starts_with("[Tập tin]")
             || is_hash_image_filename
         {
-            if let Some(cap) = link_desc.as_deref().map(str::trim).filter(|d| {
-                !d.is_empty() && !d.starts_with("http://") && !d.starts_with("https://")
-            }) {
+            let explicit_cap = raw_content_val
+                .and_then(|v| {
+                    if let Some(s) = v.as_str() {
+                        serde_json::from_str::<Value>(s.trim())
+                            .ok()
+                            .and_then(|p| {
+                                p.get("description")
+                                    .or_else(|| p.get("caption"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                            })
+                    } else {
+                        v.get("description")
+                            .or_else(|| v.get("caption"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    }
+                });
+            let clean_cap = explicit_cap
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty() && !d.starts_with("http://") && !d.starts_with("https://"));
+            if let Some(cap) = clean_cap {
                 content = format!("[Hình ảnh] {cap}");
             } else {
+                link_desc = None;
                 content = "[Hình ảnh]".to_string();
             }
         }

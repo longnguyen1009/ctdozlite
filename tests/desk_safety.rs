@@ -420,23 +420,21 @@ fn post_delivery_parsing_retains_draft_on_failure_and_uncertain_and_blocks_doubl
     assert!(matches!(eff_unc, SendResultEffect::Uncertain { .. }));
     assert_eq!(state.draft("c_post").text, "Bao gia T14");
     assert_eq!(state.draft("c_post").media_asset_ids, vec!["ast_t14"]);
-    assert_eq!(
-        state.prepare_send_message("c_post", "Minh"),
-        Err(DeskSendBlockReason::UncertainPending)
-    );
-    assert_eq!(
-        state.prepare_approve_draft("c_post", "Minh"),
-        Err(DeskSendBlockReason::UncertainPending)
-    );
+    assert!(!state.is_uncertain_blocked("c_post"));
+    match eff_unc {
+        SendResultEffect::Uncertain { error, .. } => {
+            assert!(error.starts_with("Không gửi được tin nhắn"), "got {error}");
+        }
+        other => panic!("expected Uncertain, got {other:?}"),
+    }
 
-    assert!(state.acknowledge_local_uncertain("c_post"));
     state.draft_mut("c_post").text = "Bao gia T14 moi".to_string();
     let req3 = state
         .prepare_send_message("c_post", "Minh")
-        .expect("edited draft allowed after explicit verification");
+        .expect("subsequent send allowed immediately after uncertain");
     assert_ne!(
         req3.client_request_id, req1.client_request_id,
-        "edited draft must get a new client_request_id"
+        "new send after uncertain must get a fresh client_request_id"
     );
 
     let sent_outcome = parse_post_delivery_outcome(
@@ -482,11 +480,11 @@ fn server_unresolved_send_cannot_be_locally_unlocked() {
     let mut state = ready_state_with(conv);
     state.draft_mut("c_server_unc").text = "Test".to_string();
 
-    assert!(state.is_uncertain_blocked("c_server_unc"));
-    assert_eq!(
-        state.prepare_send_message("c_server_unc", "Sale"),
-        Err(DeskSendBlockReason::UncertainPending)
-    );
+    assert!(!state.is_uncertain_blocked("c_server_unc"));
+    let req_ok = state
+        .prepare_send_message("c_server_unc", "Sale")
+        .expect("server unresolved send must not block new chat sends");
+    assert_eq!(req_ok.text, "Test");
     assert!(!state.acknowledge_local_uncertain("c_server_unc"));
 }
 
@@ -838,74 +836,22 @@ fn fanpage_local_uncertain_reconciles_only_on_exact_fresh_terminal_receipt_and_f
         timeout_out,
     );
     assert!(matches!(eff, SendResultEffect::Uncertain { .. }));
-    assert!(state.is_uncertain_blocked("conv_fp_unc"));
-    assert_eq!(
-        state.pending_uncertain_request_id("conv_fp_unc").as_deref(),
-        Some(req.client_request_id.as_str())
-    );
-
-    // Fetch query includes exact client_request_id (GET receipt read, no second POST)
-    let q = build_fetch_messages_query_with_receipt(
-        120,
-        &DeskMessagesFetchMode::Initial,
-        state.pending_uncertain_request_id("conv_fp_unc").as_deref(),
-    );
-    assert!(q.contains(&("client_request_id", req.client_request_id.clone())));
-
-    // 1) Ambiguous / mismatched / non-terminal receipts fail closed
-    let (_, seq_mismatch, mode_mismatch) = state.begin_delta_refresh_messages(10).unwrap();
-    let eff_mismatch = state.apply_messages_loaded_with_mode(
-        seq_mismatch,
-        &mode_mismatch,
-        DeskThreadDetailResponse {
-            ok: true,
-            conversation: conv.clone(),
-            request_receipt: Some(DeskRequestReceipt {
-                client_request_id: "other_req_id".into(),
-                created_task_id: Some("t1".into()),
-                message_id: Some("m1".into()),
-                delivery_status: "sent".into(),
-                delivery_error: String::new(),
-            }),
-            ..Default::default()
-        },
-    );
-    assert!(matches!(
-        eff_mismatch,
-        MessagesLoadedEffect::Applied {
-            reconciled: None,
-            ..
+    assert!(!state.is_uncertain_blocked("conv_fp_unc"));
+    match eff {
+        SendResultEffect::Uncertain { error, .. } => {
+            assert!(error.starts_with("Không gửi được tin nhắn"), "got {error}");
         }
-    ));
-    assert!(state.is_uncertain_blocked("conv_fp_unc"));
+        other => panic!("expected Uncertain, got {other:?}"),
+    }
+    assert_eq!(state.draft("conv_fp_unc").text, "Bao gia ThinkPad");
 
-    let (_, seq_nonterm, mode_nonterm) = state.begin_delta_refresh_messages(10).unwrap();
-    let eff_nonterm = state.apply_messages_loaded_with_mode(
-        seq_nonterm,
-        &mode_nonterm,
-        DeskThreadDetailResponse {
-            ok: true,
-            conversation: conv.clone(),
-            request_receipt: Some(DeskRequestReceipt {
-                client_request_id: req.client_request_id.clone(),
-                created_task_id: Some("t1".into()),
-                message_id: Some("m1".into()),
-                delivery_status: "uncertain".into(),
-                delivery_error: String::new(),
-            }),
-            ..Default::default()
-        },
-    );
-    assert!(matches!(
-        eff_nonterm,
-        MessagesLoadedEffect::Applied {
-            reconciled: None,
-            ..
-        }
-    ));
-    assert!(state.is_uncertain_blocked("conv_fp_unc"));
+    // 1) Next send immediately generates a fresh client_request_id (never replays dead uncertain send)
+    let req2 = state
+        .prepare_send_message("conv_fp_unc", "Sale")
+        .expect("new send allowed immediately after uncertain timeout");
+    assert_ne!(req2.client_request_id, req.client_request_id);
 
-    // 2) Server previous_send_uncertain blocks manual local unlock
+    // 2) Server previous_send_uncertain still prevents manual local unlock call from mutating state
     let mut server_unc = conv.clone();
     server_unc.previous_send_uncertain = true;
     server_unc.has_unresolved_send = true;
@@ -920,74 +866,7 @@ fn fanpage_local_uncertain_reconciles_only_on_exact_fresh_terminal_receipt_and_f
         },
     );
     assert!(!state.acknowledge_local_uncertain("conv_fp_unc"));
-
-    // 3) Exact fresh terminal Fanpage 24h failed receipt reconciles local UNCERTAIN and preserves draft
-    let (_, seq_24h, mode_24h) = state.begin_delta_refresh_messages(10).unwrap();
-    let eff_24h = state.apply_messages_loaded_with_mode(
-        seq_24h,
-        &mode_24h,
-        DeskThreadDetailResponse {
-            ok: true,
-            conversation: conv.clone(),
-            request_receipt: Some(DeskRequestReceipt {
-                client_request_id: req.client_request_id.clone(),
-                created_task_id: Some("t_24h".into()),
-                message_id: Some("m_24h".into()),
-                delivery_status: "failed".into(),
-                delivery_error: "Đã quá 24 giờ kể từ tin cuối khách nhắn cho Page".into(),
-            }),
-            ..Default::default()
-        },
-    );
-    match eff_24h {
-        MessagesLoadedEffect::Applied {
-            reconciled: Some(UncertainReconcileEffect::ReconciledTerminalError { error }),
-            ..
-        } => {
-            assert!(error.contains("24 giờ"), "got {error}");
-        }
-        other => panic!("expected terminal error reconciliation, got {other:?}"),
-    }
     assert!(!state.is_uncertain_blocked("conv_fp_unc"));
-    assert_eq!(state.draft("conv_fp_unc").text, "Bao gia ThinkPad");
-
-    // 4) Exact fresh terminal sent receipt reconciles local UNCERTAIN and clears unchanged draft
-    let req2 = state
-        .prepare_send_message("conv_fp_unc", "Sale")
-        .expect("new send after failed receipt");
-    assert_ne!(req2.client_request_id, req.client_request_id);
-    state.apply_send_result(
-        "conv_fp_unc",
-        OutboundActionKind::SendMessage,
-        &req2.client_request_id,
-        classify_transport_error(true, false, "timeout 2"),
-    );
-    let (_, seq_sent, mode_sent) = state.begin_delta_refresh_messages(10).unwrap();
-    let eff_sent = state.apply_messages_loaded_with_mode(
-        seq_sent,
-        &mode_sent,
-        DeskThreadDetailResponse {
-            ok: true,
-            conversation: conv,
-            request_receipt: Some(DeskRequestReceipt {
-                client_request_id: req2.client_request_id.clone(),
-                created_task_id: Some("t_sent".into()),
-                message_id: Some("m_sent".into()),
-                delivery_status: "sent".into(),
-                delivery_error: String::new(),
-            }),
-            ..Default::default()
-        },
-    );
-    assert!(matches!(
-        eff_sent,
-        MessagesLoadedEffect::Applied {
-            reconciled: Some(UncertainReconcileEffect::ReconciledSent { .. }),
-            ..
-        }
-    ));
-    assert!(!state.is_uncertain_blocked("conv_fp_unc"));
-    assert!(state.draft("conv_fp_unc").is_empty());
 }
 
 #[test]
@@ -997,7 +876,8 @@ fn native_zalo_ingests_with_exact_identity_no_name_merge_no_hidden_or_logout_lea
     use zalo_rust::citilap_bridge::{
         build_native_zalo_thread_and_messages, build_unified_threads,
         count_unmatched_native_zalo_unread, is_native_zalo_conv_id, make_native_zalo_conv_id,
-        DeskConnectionInfo, NativeZaloSnapshot, ThreadQuery, NATIVE_ZALO_READONLY_REASON,
+        DeskAccount, DeskConnectionInfo, NativeZaloSnapshot, ThreadQuery,
+        NATIVE_ZALO_READONLY_REASON, NATIVE_ZALO_READY_HANDOFF_LABEL, NATIVE_ZALO_SYNCING_REASON,
     };
 
     let make_msg = |id: &str, ts: i64, text: &str, out: bool| ChatMessage {
@@ -1083,6 +963,12 @@ fn native_zalo_ingests_with_exact_identity_no_name_merge_no_hidden_or_logout_lea
         enabled: true,
         status: "CONNECTED".into(),
     }];
+    let accounts = vec![DeskAccount {
+        id: "acc_z1".into(),
+        name: "Sale Zalo 1".into(),
+        status: "ACTIVE".into(),
+        stop_flag: false,
+    }];
 
     // All & Zalo filters both include native "1001", prefer Bridge ID for "1003", never merge by name, never leak hidden "1002"
     for channel in ["", "ZALO"] {
@@ -1090,7 +976,7 @@ fn native_zalo_ingests_with_exact_identity_no_name_merge_no_hidden_or_logout_lea
             channel: channel.into(),
             ..Default::default()
         };
-        let list = build_unified_threads(&bridge_threads, &snap, &conns, &q);
+        let list = build_unified_threads(&bridge_threads, &snap, &conns, &accounts, false, &q);
         let ids: Vec<&str> = list.iter().map(|t| t.id.as_str()).collect();
         let expected_native = make_native_zalo_conv_id("888001", "1001");
         assert_eq!(ids[0], expected_native, "pinned native thread must sort first");
@@ -1101,8 +987,13 @@ fn native_zalo_ingests_with_exact_identity_no_name_merge_no_hidden_or_logout_lea
         assert_eq!(list[0].unread_count, 3);
         assert!(list[0].is_pinned);
         assert_eq!(list[0].capabilities, DeskCapabilities::default());
-        assert_eq!(list[0].send_block_reason, NATIVE_ZALO_READONLY_REASON);
+        assert_eq!(list[0].handoff_label, NATIVE_ZALO_READY_HANDOFF_LABEL);
+        assert_eq!(list[0].send_block_reason, NATIVE_ZALO_SYNCING_REASON);
     }
+
+    // Without matching connection, native thread falls back to genuine read-only reason
+    let unconnected = build_unified_threads(&[], &snap, &[], &[], false, &ThreadQuery::default());
+    assert_eq!(unconnected[0].send_block_reason, NATIVE_ZALO_READONLY_REASON);
 
     // Search matches native history text
     let search_q = ThreadQuery {
@@ -1110,26 +1001,28 @@ fn native_zalo_ingests_with_exact_identity_no_name_merge_no_hidden_or_logout_lea
         q: "ho tro anh".into(),
         ..Default::default()
     };
-    let searched = build_unified_threads(&[], &snap, &[], &search_q);
+    let searched = build_unified_threads(&[], &snap, &[], &[], false, &search_q);
     assert_eq!(searched.len(), 1);
     assert_eq!(searched[0].native_zalo_thread_id, "1001");
 
     // Reading native history works for visible thread, fails closed for hidden thread
     let (conv_1001, msgs_1001) =
-        build_native_zalo_thread_and_messages(&snap, "1001").expect("visible native thread");
+        build_native_zalo_thread_and_messages(&snap, "1001", &conns, &accounts, false)
+            .expect("visible native thread");
     assert_eq!(conv_1001.capabilities, DeskCapabilities::default());
+    assert_eq!(conv_1001.handoff_label, NATIVE_ZALO_READY_HANDOFF_LABEL);
     assert_eq!(msgs_1001.len(), 2);
     assert_eq!(msgs_1001[0].sender_origin, "CUSTOMER");
     assert_eq!(msgs_1001[1].sender_origin, "HUMAN_CHATWOOT");
-    assert!(build_native_zalo_thread_and_messages(&snap, "1002").is_none());
+    assert!(build_native_zalo_thread_and_messages(&snap, "1002", &conns, &accounts, false).is_none());
 
     // Unread count excludes hidden & Bridge-matched threads
     assert_eq!(count_unmatched_native_zalo_unread(&bridge_threads, &snap, &conns), 3);
 
     // Logout clears all native Zalo visibility
     snap.logged_in = false;
-    assert!(build_unified_threads(&[], &snap, &[], &ThreadQuery::default()).is_empty());
-    assert!(build_native_zalo_thread_and_messages(&snap, "1001").is_none());
+    assert!(build_unified_threads(&[], &snap, &[], &[], false, &ThreadQuery::default()).is_empty());
+    assert!(build_native_zalo_thread_and_messages(&snap, "1001", &conns, &accounts, false).is_none());
     assert_eq!(count_unmatched_native_zalo_unread(&bridge_threads, &snap, &conns), 0);
 }
 
@@ -1326,7 +1219,7 @@ fn native_zalo_uin_switch_clears_selection_and_paused_old_account_keeps_readonly
         .collect();
     assert!(crm_labels
         .iter()
-        .any(|l| l.contains("CRM tạm khóa (Chế độ chỉ đọc)")));
+        .any(|l| l.contains("CRM đang chờ đồng bộ Bridge")));
     assert!(!crm_labels.contains(&"Chốt WON"));
     assert!(!crm_labels.contains(&"Lưu"));
 
@@ -1845,15 +1738,16 @@ fn unresolved_fanpage_task_info_safe_bridge_link_and_refresh_flow_never_unlock_o
     let mut state = ready_state_with(conv_blocked.clone());
     state.draft_mut("conv_fp_old_crash").text = "Tin nhắn mới từ Sale".to_string();
 
-    assert!(state.is_uncertain_blocked("conv_fp_old_crash"));
-    assert_eq!(
-        state.prepare_send_message("conv_fp_old_crash", "Sale"),
-        Err(DeskSendBlockReason::UncertainPending)
-    );
+    assert!(!state.is_uncertain_blocked("conv_fp_old_crash"));
     assert!(
         !state.acknowledge_local_uncertain("conv_fp_old_crash"),
         "server UNCERTAIN task without evidence must never be unlocked locally"
     );
+    let new_req_now = state
+        .prepare_send_message("conv_fp_old_crash", "Sale")
+        .expect("chat send must never be locked by old server UNCERTAIN task");
+    assert_eq!(new_req_now.text, "Tin nhắn mới từ Sale");
+    assert!(is_valid_client_request_id(&new_req_now.client_request_id));
 
     // 5. After operator reconciles on Bridge, refresh (GET) verifies cleared state and allows a new send
     let (cid, seq, mode) = state
@@ -1906,14 +1800,14 @@ fn acknowledge_local_uncertain_fails_closed_when_inactive_or_server_unresolved()
         &req_a.client_request_id,
         classify_transport_error(true, false, "timeout"),
     );
-    assert!(state.is_uncertain_blocked("conv_ack_a"));
+    assert!(!state.is_uncertain_blocked("conv_ack_a"));
 
     let _seq_b = state.select_thread("conv_ack_b".to_string());
     assert!(
         !state.acknowledge_local_uncertain("conv_ack_a"),
         "must fail closed when active_conv != Some(conv_id)"
     );
-    assert!(state.is_uncertain_blocked("conv_ack_a"));
+    assert!(!state.is_uncertain_blocked("conv_ack_a"));
 
     let mut conv_a_srv = conv_a.clone();
     conv_a_srv.has_unresolved_send = true;
@@ -1933,7 +1827,7 @@ fn acknowledge_local_uncertain_fails_closed_when_inactive_or_server_unresolved()
         !state.acknowledge_local_uncertain("conv_ack_a"),
         "must fail closed when known server thread state is unresolved even if active_conv is stale"
     );
-    assert!(state.is_uncertain_blocked("conv_ack_a"));
+    assert!(!state.is_uncertain_blocked("conv_ack_a"));
 
     state.apply_messages_loaded(
         seq_a_stale,
@@ -1943,6 +1837,530 @@ fn acknowledge_local_uncertain_fails_closed_when_inactive_or_server_unresolved()
             ..Default::default()
         },
     );
-    assert!(state.acknowledge_local_uncertain("conv_ack_a"));
     assert!(!state.is_uncertain_blocked("conv_ack_a"));
+}
+
+#[test]
+fn native_zalo_routing_states_report_accurate_block_reasons() {
+    use std::collections::{HashMap, HashSet};
+    use zalo_rust::chat::{ChatMessage, Thread};
+    use zalo_rust::citilap_bridge::{
+        build_native_zalo_thread_and_messages, DeskAccount, DeskConnectionInfo,
+        NativeZaloSnapshot, NATIVE_ZALO_CONN_READONLY_REASON, NATIVE_ZALO_PAUSED_REASON,
+        NATIVE_ZALO_READONLY_REASON, NATIVE_ZALO_READY_HANDOFF_LABEL, NATIVE_ZALO_STOP_ALL_REASON,
+        NATIVE_ZALO_SYNCING_REASON,
+    };
+
+    let snap = NativeZaloSnapshot {
+        logged_in: true,
+        user_uin: "900100".into(),
+        user_name: "Sale 900".into(),
+        threads: vec![Thread {
+            id: "7001".into(),
+            name: "Khách Test".into(),
+            messages: vec![ChatMessage {
+                id: "m1".into(),
+                ts: 1_735_689_600_000,
+                text: "Xin chào".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        pinned_ids: Vec::new(),
+        hidden_ids: HashSet::new(),
+        unread_counts: HashMap::new(),
+    };
+    let make_conn = |perm: &str, enabled: bool| {
+        vec![DeskConnectionInfo {
+            id: "conn_900".into(),
+            connector_type: "zalo_ctdozlite".into(),
+            label: "Zalo 900".into(),
+            account_id: Some("acc_900".into()),
+            external_id: Some("900100".into()),
+            perm_level: perm.into(),
+            enabled,
+            status: "CONNECTED".into(),
+        }]
+    };
+    let make_acc = |status: &str, stop_flag: bool| {
+        vec![DeskAccount {
+            id: "acc_900".into(),
+            name: "Sale 900".into(),
+            status: status.into(),
+            stop_flag,
+        }]
+    };
+
+    let (ready_safe, _) =
+        build_native_zalo_thread_and_messages(&snap, "7001", &make_conn("safe", true), &make_acc("ACTIVE", false), false)
+            .expect("ready safe");
+    assert_eq!(ready_safe.handoff_label, NATIVE_ZALO_READY_HANDOFF_LABEL);
+    assert_eq!(ready_safe.send_block_reason, NATIVE_ZALO_SYNCING_REASON);
+    assert!(!ready_safe.capabilities.send_text);
+
+    let (ready_full, _) =
+        build_native_zalo_thread_and_messages(&snap, "7001", &make_conn("full", true), &make_acc("ACTIVE", false), false)
+            .expect("ready full");
+    assert_eq!(ready_full.handoff_label, NATIVE_ZALO_READY_HANDOFF_LABEL);
+    assert_eq!(ready_full.send_block_reason, NATIVE_ZALO_SYNCING_REASON);
+
+    let (paused, _) =
+        build_native_zalo_thread_and_messages(&snap, "7001", &make_conn("safe", true), &make_acc("PAUSED", false), false)
+            .expect("paused");
+    assert_eq!(paused.handoff_label, "Zalo · Tạm dừng");
+    assert_eq!(paused.send_block_reason, NATIVE_ZALO_PAUSED_REASON);
+
+    let (stopped_flag, _) =
+        build_native_zalo_thread_and_messages(&snap, "7001", &make_conn("full", true), &make_acc("ACTIVE", true), false)
+            .expect("stop_flag");
+    assert_eq!(stopped_flag.send_block_reason, NATIVE_ZALO_PAUSED_REASON);
+
+    let (ro_conn, _) =
+        build_native_zalo_thread_and_messages(&snap, "7001", &make_conn("readonly", true), &make_acc("ACTIVE", false), false)
+            .expect("readonly conn");
+    assert_eq!(ro_conn.handoff_label, NATIVE_ZALO_READY_HANDOFF_LABEL);
+    assert_eq!(ro_conn.send_block_reason, NATIVE_ZALO_CONN_READONLY_REASON);
+
+    let (stop_all_conv, _) =
+        build_native_zalo_thread_and_messages(&snap, "7001", &make_conn("full", true), &make_acc("ACTIVE", false), true)
+            .expect("stop all");
+    assert_eq!(stop_all_conv.send_block_reason, NATIVE_ZALO_STOP_ALL_REASON);
+
+    let (disabled_conn, _) =
+        build_native_zalo_thread_and_messages(&snap, "7001", &make_conn("full", false), &make_acc("ACTIVE", false), false)
+            .expect("disabled conn");
+    assert_eq!(disabled_conn.send_block_reason, NATIVE_ZALO_READONLY_REASON);
+
+    let (no_conn, _) =
+        build_native_zalo_thread_and_messages(&snap, "7001", &[], &make_acc("ACTIVE", false), false)
+            .expect("no conn");
+    assert_eq!(no_conn.send_block_reason, NATIVE_ZALO_READONLY_REASON);
+}
+
+#[test]
+fn zalo_thread_ensured_upserts_migrates_draft_and_switches_selection_and_failure_preserves_draft() {
+    use eframe::egui;
+    use serde_json::json;
+    use std::collections::{HashMap, HashSet};
+    use zalo_rust::chat::{ChatMessage, Thread};
+    use zalo_rust::citilap_bridge::{
+        build_ensure_zalo_thread_body, collect_recent_zalo_ensure_messages,
+        make_native_zalo_conv_id, parse_ensure_zalo_thread_response, DeskAccount,
+        DeskConnectionInfo, DeskEvent, DeskMessage, DeskNote, DeskTag, NativeZaloSnapshot,
+    };
+    use zalo_rust::gui::DeskNativeZaloTestHarness;
+
+    let mut msgs = Vec::new();
+    for i in 0..60 {
+        msgs.push(ChatMessage {
+            id: format!("m_{i:02}"),
+            ts: 1_735_689_000_000 + i,
+            text: format!("Tin số {i}"),
+            history_source: if i == 55 {
+                Some(json!({"source": "archive"}))
+            } else {
+                None
+            },
+            ..Default::default()
+        });
+    }
+    msgs.push(ChatMessage {
+        id: "backup:ignored".into(),
+        ts: 1_735_689_999_999,
+        text: "Bỏ qua backup".into(),
+        backup_local_id: Some("loc_1".into()),
+        ..Default::default()
+    });
+    let raw_thread = Thread {
+        id: "2001".into(),
+        name: "Khách Đồng Bộ".into(),
+        is_group: false,
+        messages: msgs,
+        ..Default::default()
+    };
+    let ensure_msgs = collect_recent_zalo_ensure_messages("888001", &raw_thread, 50);
+    assert_eq!(ensure_msgs.len(), 50);
+    assert_eq!(ensure_msgs[0].msg_id, "m_10");
+    assert_eq!(ensure_msgs[49].msg_id, "m_59");
+    assert!(ensure_msgs.iter().any(|m| m.msg_id == "m_55"));
+    assert!(!ensure_msgs.iter().any(|m| m.msg_id.starts_with("backup:")));
+
+    let body = build_ensure_zalo_thread_body("888001", "2001", "Khách Đồng Bộ", false, &ensure_msgs);
+    assert_eq!(body["uin"], "888001");
+    assert_eq!(body["thread_id"], "2001");
+    assert_eq!(body["messages"].as_array().map(|a| a.len()), Some(50));
+
+    let parsed_conv = parse_ensure_zalo_thread_response(
+        200,
+        &json!({
+            "ok": true,
+            "conversation": { "id": "conv_br_2001", "channel_type": "ZALO" },
+            "messages": [],
+            "tags": [],
+            "notes": []
+        })
+        .to_string(),
+    )
+    .expect("parse conversation key");
+    assert_eq!(parsed_conv.conversation.id, "conv_br_2001");
+
+    let parsed_alias = parse_ensure_zalo_thread_response(
+        200,
+        &json!({
+            "ok": true,
+            "thread": { "id": "conv_br_alias", "channel_type": "ZALO" },
+            "messages": [],
+            "tags": [],
+            "notes": []
+        })
+        .to_string(),
+    )
+    .expect("parse thread alias");
+    assert_eq!(parsed_alias.conversation.id, "conv_br_alias");
+
+    assert!(parse_ensure_zalo_thread_response(404, r#"{"detail":"Không tìm thấy kết nối"}"#)
+        .is_err_and(|e| e.contains("Không tìm thấy")));
+
+    let conns = vec![DeskConnectionInfo {
+        id: "conn_z1".into(),
+        connector_type: "zalo_ctdozlite".into(),
+        label: "Zalo 1".into(),
+        account_id: Some("acc_z1".into()),
+        external_id: Some("888001".into()),
+        perm_level: "full".into(),
+        enabled: true,
+        status: "CONNECTED".into(),
+    }];
+    let accounts = vec![DeskAccount {
+        id: "acc_z1".into(),
+        name: "Sale Zalo 1".into(),
+        status: "ACTIVE".into(),
+        stop_flag: false,
+    }];
+    let mut harness = DeskNativeZaloTestHarness::new(Vec::new(), conns);
+    harness.set_accounts_and_stop_all(accounts, false);
+    harness.sync_native(NativeZaloSnapshot {
+        logged_in: true,
+        user_uin: "888001".into(),
+        user_name: "Sale Zalo 1".into(),
+        threads: vec![raw_thread],
+        pinned_ids: Vec::new(),
+        hidden_ids: HashSet::new(),
+        unread_counts: HashMap::new(),
+    });
+
+    let native_id = make_native_zalo_conv_id("888001", "2001");
+    harness.select_thread(&native_id);
+    harness.set_draft_text(&native_id, "Em báo giá X1 Carbon ạ");
+    harness.set_draft_media_ids(&native_id, vec!["asset_1".into()]);
+
+    let ctx = egui::Context::default();
+    let gen_cur = harness.current_ensure_zalo_generation();
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloThreadEnsureFailed {
+            native_conv_id: native_id.clone(),
+            generation: gen_cur,
+            error: "Lỗi tạm thời khi đồng bộ".into(),
+        },
+    );
+    assert_eq!(harness.status_banner(), ("Lỗi tạm thời khi đồng bộ", true));
+    assert_eq!(harness.selected_conv_id(), Some(native_id.as_str()));
+    assert_eq!(harness.draft_text(&native_id), "Em báo giá X1 Carbon ạ");
+    assert_eq!(harness.draft_media_ids(&native_id), vec!["asset_1"]);
+    assert_eq!(harness.active_messages().len(), 61);
+
+    let ensured = DeskThread {
+        id: "conv_br_2001".into(),
+        customer_name: "Khách Đồng Bộ".into(),
+        external_thread_id: "zalo:conn_z1:2001".into(),
+        channel_type: "ZALO".into(),
+        channel_short: "Zalo".into(),
+        account_id: "acc_z1".into(),
+        handoff_state: "HUMAN_ACTIVE".into(),
+        handoff_version: Some(2),
+        context_version: Some(3),
+        capabilities: DeskCapabilities {
+            send_text: true,
+            send_media: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloThreadEnsured {
+            native_conv_id: native_id.clone(),
+            generation: gen_cur,
+            thread: Box::new(ensured),
+            messages: vec![DeskMessage {
+                id: "m_br_1".into(),
+                sender_origin: "CUSTOMER".into(),
+                content_text: "Tin số 59".into(),
+                ..Default::default()
+            }],
+            tags: vec![DeskTag {
+                key: "hot".into(),
+                label: "Khách nét".into(),
+                color: "#22c55e".into(),
+            }],
+            notes: vec![DeskNote {
+                id: "n1".into(),
+                author: "Sale".into(),
+                note_text: "Ưu tiên gửi video".into(),
+                created_at_vn: "12:00 22/12".into(),
+            }],
+        },
+    );
+
+    assert_eq!(harness.selected_conv_id(), Some("conv_br_2001"));
+    assert!(harness.threads().iter().any(|t| t.id == "conv_br_2001"));
+    assert!(!harness.threads().iter().any(|t| t.id == native_id));
+    assert_eq!(harness.draft_text(&native_id), "");
+    assert_eq!(harness.draft_text("conv_br_2001"), "Em báo giá X1 Carbon ạ");
+    assert_eq!(harness.draft_media_ids("conv_br_2001"), vec!["asset_1"]);
+    assert_eq!(harness.active_messages().len(), 1);
+    assert_eq!(harness.active_messages()[0].id, "m_br_1");
+    assert_eq!(harness.tags().len(), 1);
+    assert_eq!(harness.notes().len(), 1);
+    assert!(harness.check_send_message("conv_br_2001").is_ok());
+}
+
+#[test]
+fn ensure_zalo_generation_fencing_disconnect_cleanup_and_background_upsert() {
+    use eframe::egui;
+    use std::collections::{HashMap, HashSet};
+    use zalo_rust::chat::{ChatMessage, Thread};
+    use zalo_rust::citilap_bridge::{
+        make_native_zalo_conv_id, DeskAccount, DeskBootstrap, DeskCmd, DeskConnectionInfo,
+        DeskEvent, NativeZaloSnapshot,
+    };
+    use zalo_rust::gui::DeskNativeZaloTestHarness;
+
+    let conns = vec![DeskConnectionInfo {
+        id: "conn_z_fence".into(),
+        connector_type: "zalo_ctdozlite".into(),
+        label: "Zalo Fence".into(),
+        account_id: Some("acc_z_fence".into()),
+        external_id: Some("888777".into()),
+        perm_level: "full".into(),
+        enabled: true,
+        status: "CONNECTED".into(),
+    }];
+    let accounts = vec![DeskAccount {
+        id: "acc_z_fence".into(),
+        name: "Sale Fence".into(),
+        status: "ACTIVE".into(),
+        stop_flag: false,
+    }];
+    let mut harness = DeskNativeZaloTestHarness::new(Vec::new(), conns.clone());
+    harness.set_accounts_and_stop_all(accounts.clone(), false);
+    let cmd_rx = harness.attach_mock_cmd_channel();
+    harness.sync_native(NativeZaloSnapshot {
+        logged_in: true,
+        user_uin: "888777".into(),
+        user_name: "Sale Fence".into(),
+        threads: vec![Thread {
+            id: "4001".into(),
+            name: "Khách Fencing".into(),
+            messages: vec![ChatMessage {
+                id: "mf1".into(),
+                ts: 1_735_689_600_000,
+                text: "Xin chào".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        pinned_ids: Vec::new(),
+        hidden_ids: HashSet::new(),
+        unread_counts: HashMap::new(),
+    });
+
+    let native_id = make_native_zalo_conv_id("888777", "4001");
+    harness.select_thread(&native_id);
+    harness.set_draft_text(&native_id, "Bản nháp fencing");
+    assert!(harness.is_ensuring_native_zalo(&native_id));
+    let gen_1 = match cmd_rx.try_recv().expect("first EnsureZaloThread cmd") {
+        DeskCmd::EnsureZaloThread {
+            native_conv_id,
+            generation,
+            ..
+        } => {
+            assert_eq!(native_conv_id, native_id);
+            generation
+        }
+        _ => panic!("expected EnsureZaloThread"),
+    };
+
+    let ctx = egui::Context::default();
+    harness.apply_event_for_test(&ctx, DeskEvent::Connected(false));
+    assert!(!harness.is_ensuring_native_zalo(&native_id));
+    assert_ne!(harness.current_ensure_zalo_generation(), gen_1);
+
+    let stale_thread = DeskThread {
+        id: "conv_stale".into(),
+        customer_name: "Stale".into(),
+        external_thread_id: "zalo:conn_z_fence:4001".into(),
+        channel_type: "ZALO".into(),
+        channel_short: "Zalo".into(),
+        account_id: "acc_z_fence".into(),
+        ..Default::default()
+    };
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloThreadEnsured {
+            native_conv_id: native_id.clone(),
+            generation: gen_1,
+            thread: Box::new(stale_thread.clone()),
+            messages: Vec::new(),
+            tags: Vec::new(),
+            notes: Vec::new(),
+        },
+    );
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloThreadEnsureFailed {
+            native_conv_id: native_id.clone(),
+            generation: gen_1,
+            error: "stale error must be ignored".into(),
+        },
+    );
+    assert!(harness.bridge_thread_ids().is_empty());
+    assert_eq!(harness.status_banner(), ("", false));
+    assert_eq!(harness.selected_conv_id(), Some(native_id.as_str()));
+    assert_eq!(harness.draft_text(&native_id), "Bản nháp fencing");
+
+    harness.apply_event_for_test(&ctx, DeskEvent::Connected(true));
+    assert!(harness.is_ensuring_native_zalo(&native_id));
+    let gen_2 = match cmd_rx.try_recv().expect("re-dispatched EnsureZaloThread after reconnect") {
+        DeskCmd::EnsureZaloThread { generation, .. } => generation,
+        _ => panic!("expected EnsureZaloThread"),
+    };
+    assert_ne!(gen_2, gen_1);
+
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::BootstrapLoaded(DeskBootstrap {
+            ok: false,
+            ..Default::default()
+        }),
+    );
+    assert!(!harness.is_ensuring_native_zalo(&native_id));
+    assert_ne!(harness.current_ensure_zalo_generation(), gen_2);
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloThreadEnsured {
+            native_conv_id: native_id.clone(),
+            generation: gen_2,
+            thread: Box::new(stale_thread),
+            messages: Vec::new(),
+            tags: Vec::new(),
+            notes: Vec::new(),
+        },
+    );
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloThreadEnsureFailed {
+            native_conv_id: native_id.clone(),
+            generation: gen_2,
+            error: "stale bootstrap error".into(),
+        },
+    );
+    assert!(harness.bridge_thread_ids().is_empty());
+    assert_eq!(harness.status_banner(), ("", false));
+
+    harness.apply_event_for_test(&ctx, DeskEvent::Connected(true));
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::BootstrapLoaded(DeskBootstrap {
+            ok: true,
+            accounts,
+            connections: conns,
+            ..Default::default()
+        }),
+    );
+    let gen_3 = match cmd_rx.try_recv().expect("EnsureZaloThread after healthy bootstrap") {
+        DeskCmd::EnsureZaloThread { generation, .. } => generation,
+        _ => panic!("expected EnsureZaloThread"),
+    };
+    assert_ne!(gen_3, gen_2);
+
+    harness.select_thread("conv_other");
+    assert_eq!(harness.selected_conv_id(), Some("conv_other"));
+
+    let bg_thread = DeskThread {
+        id: "conv_br_4001".into(),
+        customer_name: "Khách Fencing".into(),
+        external_thread_id: "zalo:conn_z_fence:4001".into(),
+        channel_type: "ZALO".into(),
+        channel_short: "Zalo".into(),
+        account_id: "acc_z_fence".into(),
+        ..Default::default()
+    };
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloThreadEnsured {
+            native_conv_id: native_id.clone(),
+            generation: gen_3,
+            thread: Box::new(bg_thread),
+            messages: Vec::new(),
+            tags: Vec::new(),
+            notes: Vec::new(),
+        },
+    );
+    assert!(!harness.is_ensuring_native_zalo(&native_id));
+    assert_eq!(harness.bridge_thread_ids(), vec!["conv_br_4001".to_string()]);
+    assert_eq!(harness.draft_text(&native_id), "");
+    assert_eq!(harness.draft_text("conv_br_4001"), "Bản nháp fencing");
+    assert_eq!(harness.selected_conv_id(), Some("conv_other"));
+}
+
+#[test]
+fn zalo_ensure_and_push_strings_clamp_on_utf8_boundaries() {
+    use zalo_rust::chat::{ChatMessage, Thread};
+    use zalo_rust::citilap_bridge::{
+        build_ensure_zalo_thread_body, clamp_utf8_str, collect_recent_zalo_ensure_messages,
+        MAX_ZALO_ENSURE_THREAD_NAME_BYTES, MAX_ZALO_MSG_IMAGE_URL_BYTES,
+        MAX_ZALO_MSG_SENDER_NAME_BYTES, MAX_ZALO_MSG_TEXT_BYTES, MAX_ZALO_MSG_THREAD_NAME_BYTES,
+    };
+
+    let long_name = "Khách hàng Việt Nam ăâđêôơư ".repeat(20);
+    let long_sender = "Người gửi Tiếng Việt ệồữ ".repeat(20);
+    let long_text = "Nội dung bảo hành ThinkPad — đắt giá nhất! ".repeat(600);
+    let long_url = format!("https://photo-stal-zpg.zdn.vn/{}", "a".repeat(2500));
+
+    let clamped_name = clamp_utf8_str(&long_name, MAX_ZALO_ENSURE_THREAD_NAME_BYTES);
+    assert!(clamped_name.len() <= MAX_ZALO_ENSURE_THREAD_NAME_BYTES);
+    assert!(std::str::from_utf8(clamped_name.as_bytes()).is_ok());
+
+    let raw_thread = Thread {
+        id: "5001".into(),
+        name: long_name.clone(),
+        is_group: false,
+        messages: vec![ChatMessage {
+            id: "mlong1".into(),
+            ts: 1_735_689_600_000,
+            sender: long_sender,
+            text: long_text,
+            photo_original_url: Some(long_url),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let msgs = collect_recent_zalo_ensure_messages("888001", &raw_thread, 50);
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].thread_name.as_deref().is_some_and(|s| s.len() <= MAX_ZALO_MSG_THREAD_NAME_BYTES));
+    assert!(msgs[0].sender_name.as_deref().is_some_and(|s| s.len() <= MAX_ZALO_MSG_SENDER_NAME_BYTES));
+    assert!(msgs[0].text.len() <= MAX_ZALO_MSG_TEXT_BYTES);
+    assert!(msgs[0].image_url.as_deref().is_some_and(|s| s.len() <= MAX_ZALO_MSG_IMAGE_URL_BYTES));
+
+    let body = build_ensure_zalo_thread_body("888001", "5001", &long_name, false, &msgs);
+    let body_name = body["thread_name"].as_str().expect("thread_name str");
+    assert!(body_name.len() <= MAX_ZALO_ENSURE_THREAD_NAME_BYTES);
+    let body_msg = &body["messages"][0];
+    assert!(body_msg["threadName"].as_str().is_some_and(|s| s.len() <= MAX_ZALO_MSG_THREAD_NAME_BYTES));
+    assert!(body_msg["senderName"].as_str().is_some_and(|s| s.len() <= MAX_ZALO_MSG_SENDER_NAME_BYTES));
+    assert!(body_msg["text"].as_str().is_some_and(|s| s.len() <= MAX_ZALO_MSG_TEXT_BYTES));
+    assert!(body_msg["imageUrl"].as_str().is_some_and(|s| s.len() <= MAX_ZALO_MSG_IMAGE_URL_BYTES));
 }
