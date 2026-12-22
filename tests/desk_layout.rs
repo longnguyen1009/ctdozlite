@@ -87,7 +87,7 @@ fn mixed_sidebar_and_message_controls_fit_desktop_and_mobile() {
                     "Gửi",
                     "Bỏ trích dẫn",
                     "Trả lời · Tin gốc",
-                    "Không gửi được",
+                    "Chưa xác nhận · cần đối soát",
                     "01/01/2025",
                     "Ảnh thử",
                 ] {

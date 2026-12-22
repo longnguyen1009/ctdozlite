@@ -3,24 +3,30 @@
 
 use super::*;
 use crate::citilap_bridge::{
-    build_native_zalo_thread_and_messages, build_unified_threads,
+    build_bridge_reconcile_action, build_bridge_web_root_url,
+    build_native_zalo_thread_and_messages, build_unified_threads_with_server_filter,
     can_mutate_crm, collect_live_zalo_push_messages_filtered, collect_recent_zalo_ensure_messages,
-    count_unmatched_native_zalo_unread, exact_bridge_zalo_match,
+    count_unmatched_native_zalo_unread, exact_bridge_zalo_match, format_unresolved_task_summary,
     has_enabled_zalo_ctdozlite_connection, is_desk_document_previewable, is_native_zalo_conv_id,
-    is_safe_https_external_url, is_video_thumbnail_url, load_persisted_desk_settings,
+    is_safe_https_external_url, is_video_thumbnail_url, load_persisted_desk_settings_with_source,
     make_native_zalo_conv_id, mark_known_zalo_messages, merge_desk_threads,
-    normalize_native_zalo_avatar_url,
+    native_zalo_routing_state, normalize_native_zalo_avatar_url, normalize_sender_name,
     parse_desk_document_preview_if_current, parse_native_zalo_conv_id, resolve_desk_file_name,
-    resolve_desk_quote_target_index, resolve_zalo_call_target, sanitize_desk_image_filename,
-    save_persisted_desk_settings, BridgeConfig, DeskAccount, DeskBootstrap, DeskBoundedLru,
-    DeskBridgeHandle, DeskCatalogItem, DeskCmd, DeskConnectionInfo, DeskEvent, DeskHealthResponse,
-    DeskImageViewerState, DeskMediaAsset, DeskMediaFolder, DeskMessagesFetchMode, DeskNote,
-    DeskParsedDocument, DeskSafetyState, DeskSendBlockReason, DeskSseAction, DeskTag, DeskThread,
-    DeskWhoCounts, DeskZaloCallBlockReason, DeskZaloCallContext, DeskZaloCallTarget,
-    DeskZaloDedupCache, MessagesLoadedEffect, NativeZaloSnapshot, SendResultEffect, ThreadQuery,
-    UncertainReconcileEffect, DEFAULT_DELTA_OVERLAP, DESK_QUICK_EMOJIS,
-    DESK_RUNTIME_AVATAR_CACHE_ENTRIES, MAX_AVATAR_CACHE_RAW_BYTES, MAX_IMAGE_CACHE_ENTRIES,
-    MAX_IMAGE_CACHE_RAW_BYTES,
+    resolve_desk_quote_target_index, resolve_zalo_call_target, sanitize_desk_error_text,
+    sanitize_desk_image_filename, same_bridge_origin,
+    save_persisted_desk_settings_to_path, LoadedDeskSettings,
+    unsafe_bridge_url_vietnamese_error, validate_bridge_base_url, BridgeConfig, DeskAccount,
+    DeskBootstrap, DeskBoundedLru, DeskBridgeHandle, DeskCatalogItem, DeskCmd, DeskConnectionInfo,
+    DeskDeliveryOutcome, DeskEvent, DeskEventEnvelope, DeskHealthResponse, DeskImageViewerState,
+    DeskMediaAsset, DeskMediaFolder, DeskMessagesFetchMode, DeskNote, DeskParsedDocument,
+    DeskPostOutcome, DeskSafetyState, DeskSendBlockReason, DeskSseAction, DeskSseFrame, DeskTag,
+    DeskThread, DeskEnsuredThreadPage, DeskWhoCounts, DeskZaloCallBlockReason,
+    DeskZaloCallContext, DeskZaloCallTarget, DeskZaloDedupCache, DeskZaloPushMessage,
+    MessagesLoadedEffect, NativeZaloRoutingState, NativeZaloSnapshot, OutboundActionKind,
+    SendResultEffect, ThreadQuery, UncertainReconcileEffect, DEFAULT_DELTA_OVERLAP,
+    DESK_QUICK_EMOJIS, DESK_RUNTIME_AVATAR_CACHE_ENTRIES, MAX_AVATAR_CACHE_RAW_BYTES,
+    MAX_BRIDGE_THREAD_CACHE_ENTRIES, MAX_DELTA_CATCHUP_STEPS, MAX_IMAGE_CACHE_ENTRIES,
+    MAX_IMAGE_CACHE_RAW_BYTES, MAX_PENDING_ZALO_PUSH_MESSAGES, next_fallback_poll_secs,
 };
 use crate::media_resources::RequestGeneration;
 use crate::photo_album_layout::{
@@ -28,6 +34,8 @@ use crate::photo_album_layout::{
     visible_tiles, ALBUM_GAP,
 };
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeskWorkspaceMode {
@@ -40,6 +48,14 @@ enum RightPanelTab {
     Crm,
     Catalog,
     Media,
+}
+
+struct DeskSettingsDraft {
+    base_url: String,
+    api_token: Zeroizing<String>,
+    sender_name: String,
+    remember_token: bool,
+    error: Option<String>,
 }
 
 pub(super) struct CitiLapDeskState {
@@ -64,7 +80,8 @@ pub(super) struct CitiLapDeskState {
     health_error: String,
     who_counts: DeskWhoCounts,
     bridge_threads: Vec<DeskThread>,
-    bridge_thread_cache: HashMap<String, DeskThread>,
+    bridge_thread_cache: DeskBoundedLru<DeskThread>,
+    bridge_threads_match_current_query: bool,
     threads: Vec<DeskThread>,
     native_zalo: NativeZaloSnapshot,
     show_more_filters: bool,
@@ -75,6 +92,7 @@ pub(super) struct CitiLapDeskState {
 
     sender_name: String,
     note_input: String,
+    note_drafts: HashMap<String, String>,
     order_code_input: String,
     right_tab: RightPanelTab,
     catalog_query: String,
@@ -83,9 +101,14 @@ pub(super) struct CitiLapDeskState {
     media_assets: Vec<DeskMediaAsset>,
     active_media_folder: String,
     zalo_dedup: DeskZaloDedupCache,
-    show_settings: bool,
+    settings: Option<DeskSettingsDraft>,
+    settings_path: Option<std::path::PathBuf>,
+    preserve_settings_file: bool,
+    settings_error: Option<&'static str>,
+    remember_token: bool,
     show_health: bool,
     show_details: bool,
+    config_gen: RequestGeneration,
     media_gen: RequestGeneration,
     avatar_gen: RequestGeneration,
     ensure_zalo_gen: RequestGeneration,
@@ -94,9 +117,29 @@ pub(super) struct CitiLapDeskState {
     loading_avatars: HashMap<String, u64>,
     pending_threads_refresh: bool,
     pub(super) pending_zalo_actions: Vec<DeskNativeZaloAction>,
+    native_account_switch_in_flight: bool,
+    native_has_active_call: bool,
     ensuring_native_zalo: HashSet<String>,
+    token_from_ambient: bool,
     auto_bound_uins: HashSet<String>,
+    auto_bind_in_flight_uins: HashSet<String>,
+    auto_bind_conflict_errors: HashMap<String, String>,
+    resolving_uncertain: HashSet<String>,
+    pending_cancel_task_confirm: Option<(String, String)>,
     pending_send_after_ensure: Option<String>,
+    delta_catchup_steps: u8,
+    delta_catchup_fallback_used: bool,
+    sse_connected: bool,
+    fallback_poll_in_flight: bool,
+    fallback_poll_fail_streak: u32,
+    next_fallback_poll_at: Option<f64>,
+    fallback_recovery_refresh_needed: bool,
+    pending_zalo_pushes: std::collections::VecDeque<(String, DeskZaloPushMessage)>,
+    zalo_push_retry_attempts: u8,
+    next_zalo_push_retry_at: Option<f64>,
+    messages_initial_load_failed: bool,
+    snap_chat_bottom_conv: Option<String>,
+    older_scroll_anchor: Option<(String, String)>,
     image_viewer: Option<DeskImageViewerState>,
     expanded_albums: HashSet<String>,
     doc_viewer: Option<DeskDocViewerState>,
@@ -200,7 +243,7 @@ pub fn render_desk_with_base_url_for_test(
     threads: Vec<DeskThread>,
     safety: DeskSafetyState,
 ) {
-    let mut desk = CitiLapDeskState::new();
+    let mut desk = CitiLapDeskState::with_settings(Default::default());
     desk.cfg.base_url = base_url.to_string();
     desk.threads = threads;
     desk.safety = safety;
@@ -217,7 +260,7 @@ pub struct DeskNativeZaloTestHarness {
 #[doc(hidden)]
 impl DeskNativeZaloTestHarness {
     pub fn new(bridge_threads: Vec<DeskThread>, connections: Vec<DeskConnectionInfo>) -> Self {
-        let mut state = CitiLapDeskState::new();
+        let mut state = CitiLapDeskState::with_settings(Default::default());
         state.safety.connected = true;
         state.safety.bootstrap_loaded = true;
         state.bridge_threads = bridge_threads;
@@ -462,7 +505,7 @@ impl DeskNativeZaloTestHarness {
 
     pub fn attach_mock_cmd_channel(&mut self) -> Receiver<DeskCmd> {
         let (cmd_tx, cmd_rx) = channel();
-        let (_evt_tx, evt_rx) = channel();
+        let (_evt_tx, evt_rx) = channel::<DeskEventEnvelope>();
         self.state.handle = Some(DeskBridgeHandle { cmd_tx, evt_rx });
         cmd_rx
     }
@@ -515,7 +558,109 @@ impl DeskNativeZaloTestHarness {
     }
 
     pub fn apply_event_for_test(&mut self, ctx: &egui::Context, ev: DeskEvent) {
-        self.state.apply_desk_event(ctx, ev);
+        let config_gen = self.state.config_gen.capture();
+        self.state.apply_desk_event_envelope(
+            ctx,
+            DeskEventEnvelope {
+                config_gen,
+                event: ev,
+            },
+        );
+    }
+
+    pub fn current_config_generation(&self) -> u64 {
+        self.state.config_gen.capture()
+    }
+
+    pub fn apply_event_with_config_gen_for_test(
+        &mut self,
+        ctx: &egui::Context,
+        config_gen: u64,
+        ev: DeskEvent,
+    ) {
+        self.state.apply_desk_event_envelope(
+            ctx,
+            DeskEventEnvelope {
+                config_gen,
+                event: ev,
+            },
+        );
+    }
+
+    pub fn reconfigure_for_test(
+        &mut self,
+        base_url: &str,
+        api_token: &str,
+        sender_name: &str,
+        persist_token: bool,
+    ) -> Result<(), String> {
+        self.state
+            .apply_bridge_settings(base_url, api_token, sender_name, persist_token, None)
+    }
+
+    pub fn with_settings_for_test(loaded: LoadedDeskSettings) -> Self {
+        Self { state: CitiLapDeskState::with_settings(loaded) }
+    }
+
+    pub fn active_settings_for_test(&self) -> (&BridgeConfig, &str) {
+        (&self.state.cfg, &self.state.sender_name)
+    }
+
+    pub fn render_full_desk_with_zalo_for_test(
+        &mut self,
+        ui: &mut egui::Ui,
+        zalo_logged_in: bool,
+        zalo_user_name: &str,
+    ) {
+        let pal = ThemePalette::dark();
+        self.state
+            .render_mode_strip(ui, &pal, zalo_logged_in, zalo_user_name);
+        self.state.render_panels(ui, &pal);
+    }
+
+    pub fn set_who_counts_for_test(&mut self, counts: DeskWhoCounts) {
+        self.state.who_counts = counts;
+    }
+
+    pub fn seed_catalog_for_test(&mut self, items: Vec<DeskCatalogItem>) {
+        self.state.catalog_items = items;
+    }
+
+    pub fn render_catalog_for_test(&mut self, ui: &mut egui::Ui) {
+        let pal = ThemePalette::dark();
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.state.render_right_catalog(ui, &pal);
+        });
+    }
+
+    pub fn loading_avatars_len(&self) -> usize {
+        self.state.loading_avatars.len()
+    }
+
+    pub fn insert_loading_avatar_for_test(&mut self, url: &str) -> u64 {
+        let gen_id = self.state.avatar_gen.capture();
+        self.state.loading_avatars.insert(url.to_string(), gen_id);
+        gen_id
+    }
+
+    pub fn fallback_poll_in_flight(&self) -> bool {
+        self.state.fallback_poll_in_flight
+    }
+
+    pub fn bootstrap_loaded(&self) -> bool {
+        self.state.safety.bootstrap_loaded
+    }
+
+    pub fn stop_all(&self) -> bool {
+        self.state.safety.stop_all
+    }
+
+    pub fn is_uncertain_blocked(&self, conv_id: &str) -> bool {
+        self.state.safety.is_uncertain_blocked(conv_id)
+    }
+
+    pub fn set_base_url(&mut self, base_url: &str) {
+        self.state.cfg.base_url = base_url.to_string();
     }
 
     pub fn doc_viewer_loading_and_error(&self) -> Option<(bool, Option<&str>)> {
@@ -533,6 +678,114 @@ impl DeskNativeZaloTestHarness {
         self.state.safety.draft(conv_id).text
     }
 
+    pub fn deselect_active_thread(&mut self) {
+        self.state.deselect_active_thread();
+    }
+
+    pub fn messages_initial_load_failed(&self) -> bool {
+        self.state.messages_initial_load_failed
+    }
+
+    pub fn order_code_input(&self) -> &str {
+        &self.state.order_code_input
+    }
+
+    pub fn set_order_code_input(&mut self, value: &str) {
+        self.state.order_code_input = value.to_string();
+    }
+
+    pub fn note_input(&self) -> &str {
+        &self.state.note_input
+    }
+
+    pub fn set_note_input(&mut self, value: &str) {
+        self.state.note_input = value.to_string();
+    }
+
+    pub fn has_older_scroll_anchor(&self, conv_id: &str, msg_id: &str) -> bool {
+        self.state
+            .older_scroll_anchor
+            .as_ref()
+            .is_some_and(|(c, m)| c == conv_id && m == msg_id)
+    }
+
+    pub fn delta_catchup_steps(&self) -> u8 {
+        self.state.delta_catchup_steps
+    }
+
+    pub fn pending_send_after_ensure(&self) -> Option<&str> {
+        self.state.pending_send_after_ensure.as_deref()
+    }
+
+    pub fn resolving_uncertain_len(&self) -> usize {
+        self.state.resolving_uncertain.len()
+    }
+
+    pub fn pending_zalo_actions_len(&self) -> usize {
+        self.state.pending_zalo_actions.len()
+    }
+
+
+    pub fn set_native_zalo_call_runtime(
+        &mut self,
+        account_switch_in_flight: bool,
+        has_active_call: bool,
+    ) {
+        self.state
+            .set_native_zalo_call_runtime(account_switch_in_flight, has_active_call);
+    }
+
+    pub fn messages_has_more_older(&self) -> bool {
+        self.state.safety.messages_has_more_older
+    }
+
+    pub fn messages_older_cursor(&self) -> Option<&str> {
+        self.state.safety.messages_older_cursor.as_deref()
+    }
+
+    pub fn messages_latest_cursor(&self) -> Option<&str> {
+        self.state.safety.messages_latest_cursor.as_deref()
+    }
+
+    pub fn poll_events_at_for_test(&mut self, ctx: &egui::Context, now_secs: f64) {
+        self.state.poll_events(ctx, now_secs);
+    }
+
+    pub fn sse_connected(&self) -> bool {
+        self.state.sse_connected
+    }
+
+    pub fn pending_cancel_confirm(&self) -> Option<(&str, &str)> {
+        self.state
+            .pending_cancel_task_confirm
+            .as_ref()
+            .map(|(c, t)| (c.as_str(), t.as_str()))
+    }
+
+    pub fn pending_zalo_push_count(&self) -> usize {
+        self.state.pending_zalo_pushes.len()
+    }
+
+    pub fn pending_uncertain_request_id(&self, conv_id: &str) -> Option<String> {
+        self.state.safety.pending_uncertain_request_id(conv_id)
+    }
+
+    pub fn set_api_token(&mut self, token: &str) {
+        self.state.cfg.api_token = token.to_string();
+    }
+
+    pub fn push_live_zalo_for_test(
+        &mut self,
+        ctx: &egui::Context,
+        uin: &str,
+        updates: &[Thread],
+        existing_threads: &[Thread],
+        hidden_ids: &HashSet<String>,
+    ) {
+        self.state
+            .push_live_zalo_threads(ctx, uin, updates, existing_threads, hidden_ids);
+    }
+
     pub fn render_full_desk(&mut self, ui: &mut egui::Ui) {
         let pal = ThemePalette::dark();
         self.state.render_mode_strip(ui, &pal, false, "");
@@ -546,7 +799,7 @@ pub fn render_desk_health_for_test(
     health: DeskHealthResponse,
     safety: DeskSafetyState,
 ) {
-    let mut desk = CitiLapDeskState::new();
+    let mut desk = CitiLapDeskState::with_settings(Default::default());
     desk.safety = safety;
     desk.health = Some(health);
     desk.show_health = true;
@@ -556,10 +809,22 @@ pub fn render_desk_health_for_test(
 
 impl CitiLapDeskState {
     pub fn new() -> Self {
-        let (cfg, sender_name) = load_persisted_desk_settings();
+        Self::with_settings(load_persisted_desk_settings_with_source())
+    }
+
+    fn with_settings(loaded: LoadedDeskSettings) -> Self {
+        let LoadedDeskSettings {
+            cfg,
+            sender_name,
+            token_from_ambient,
+            error,
+            path,
+            preserve_file,
+        } = loaded;
         let (local_evt_tx, local_evt_rx) = channel();
         Self {
             mode: DeskWorkspaceMode::Omnichannel,
+            remember_token: cfg!(windows) && !token_from_ambient && !cfg.api_token.is_empty(),
             cfg,
             safety: DeskSafetyState::new(),
             handle: None,
@@ -578,7 +843,8 @@ impl CitiLapDeskState {
             health_error: String::new(),
             who_counts: DeskWhoCounts::default(),
             bridge_threads: Vec::new(),
-            bridge_thread_cache: HashMap::new(),
+            bridge_thread_cache: DeskBoundedLru::new(MAX_BRIDGE_THREAD_CACHE_ENTRIES),
+            bridge_threads_match_current_query: false,
             threads: Vec::new(),
             native_zalo: NativeZaloSnapshot::default(),
             show_more_filters: false,
@@ -588,6 +854,7 @@ impl CitiLapDeskState {
             quick_replies: Vec::new(),
             sender_name,
             note_input: String::new(),
+            note_drafts: HashMap::new(),
             order_code_input: String::new(),
             right_tab: RightPanelTab::Crm,
             catalog_query: String::new(),
@@ -596,9 +863,13 @@ impl CitiLapDeskState {
             media_assets: Vec::new(),
             active_media_folder: String::new(),
             zalo_dedup: DeskZaloDedupCache::new(),
-            show_settings: false,
+            settings: None,
+            settings_path: path,
+            preserve_settings_file: preserve_file,
+            settings_error: error,
             show_health: false,
             show_details: false,
+            config_gen: RequestGeneration::default(),
             media_gen: RequestGeneration::default(),
             avatar_gen: RequestGeneration::default(),
             ensure_zalo_gen: RequestGeneration::default(),
@@ -607,9 +878,29 @@ impl CitiLapDeskState {
             loading_avatars: HashMap::new(),
             pending_threads_refresh: false,
             pending_zalo_actions: Vec::new(),
+            native_account_switch_in_flight: false,
+            native_has_active_call: false,
             ensuring_native_zalo: HashSet::new(),
+            token_from_ambient,
             auto_bound_uins: HashSet::new(),
+            auto_bind_in_flight_uins: HashSet::new(),
+            auto_bind_conflict_errors: HashMap::new(),
+            resolving_uncertain: HashSet::new(),
+            pending_cancel_task_confirm: None,
             pending_send_after_ensure: None,
+            delta_catchup_steps: 0,
+            delta_catchup_fallback_used: false,
+            sse_connected: false,
+            fallback_poll_in_flight: false,
+            fallback_poll_fail_streak: 0,
+            next_fallback_poll_at: None,
+            fallback_recovery_refresh_needed: false,
+            pending_zalo_pushes: std::collections::VecDeque::new(),
+            zalo_push_retry_attempts: 0,
+            next_zalo_push_retry_at: None,
+            messages_initial_load_failed: false,
+            snap_chat_bottom_conv: None,
+            older_scroll_anchor: None,
             image_viewer: None,
             expanded_albums: HashSet::new(),
             doc_viewer: None,
@@ -635,11 +926,43 @@ impl CitiLapDeskState {
         self.status_is_error = false;
     }
 
-    fn set_error(&mut self, msg: String) {
+    pub(super) fn set_error(&mut self, msg: String) {
         self.status_banner = msg;
         self.status_banner_expires_at = None;
         self.status_banner_pending_ttl = Some(9.0);
         self.status_is_error = true;
+    }
+
+    pub(super) fn set_native_zalo_call_runtime(
+        &mut self,
+        account_switch_in_flight: bool,
+        has_active_call: bool,
+    ) {
+        self.native_account_switch_in_flight = account_switch_in_flight;
+        self.native_has_active_call = has_active_call;
+    }
+
+    fn save_current_note_draft(&mut self) {
+        if let Some(prev_id) = self.safety.selected_conv_id.clone() {
+            if self.note_input.trim().is_empty() {
+                self.note_drafts.remove(&prev_id);
+            } else {
+                self.note_drafts.insert(prev_id, self.note_input.clone());
+            }
+        }
+    }
+
+    fn load_note_draft(&mut self, conv_id: &str) {
+        self.note_input = self.note_drafts.get(conv_id).cloned().unwrap_or_default();
+    }
+
+    fn thread_display_name(&self, conv_id: &str) -> Option<String> {
+        self.bridge_threads
+            .iter()
+            .chain(self.bridge_thread_cache.values())
+            .find(|t| t.id == conv_id)
+            .map(|t| t.customer_name.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     fn clear_banner(&mut self) {
@@ -662,21 +985,14 @@ impl CitiLapDeskState {
 
     fn rebuild_unified_threads(&mut self) {
         let q = self.current_query(None);
-        let mut combined: Vec<DeskThread> = self.bridge_threads.clone();
-        let mut seen: HashSet<String> = combined.iter().map(|t| t.id.clone()).collect();
-        for (id, cached) in &self.bridge_thread_cache {
-            if !seen.contains(id) {
-                seen.insert(id.clone());
-                combined.push(cached.clone());
-            }
-        }
-        self.threads = build_unified_threads(
-            &combined,
+        self.threads = build_unified_threads_with_server_filter(
+            &self.bridge_threads,
             &self.native_zalo,
             &self.connections,
             &self.accounts,
             self.safety.stop_all,
             &q,
+            self.bridge_threads_match_current_query,
         );
     }
 
@@ -692,9 +1008,9 @@ impl CitiLapDeskState {
         self.search_query.clear();
         self.rebuild_unified_threads();
         let existing_bridge_id = self
-            .bridge_thread_cache
-            .values()
-            .chain(self.bridge_threads.iter())
+            .bridge_threads
+            .iter()
+            .chain(self.bridge_thread_cache.values())
             .find(|bt| exact_bridge_zalo_match(bt, clean_uin, clean_tid, &self.connections))
             .map(|bt| bt.id.clone());
         let target_id =
@@ -755,7 +1071,8 @@ impl CitiLapDeskState {
                 })
                 .is_ok()
             {
-                self.auto_bound_uins.insert(clean_uin);
+                self.auto_bound_uins.insert(clean_uin.clone());
+                self.auto_bind_in_flight_uins.insert(clean_uin);
             }
         }
     }
@@ -817,7 +1134,12 @@ impl CitiLapDeskState {
             self.loading_avatars.clear();
             self.ensuring_native_zalo.clear();
             self.auto_bound_uins.clear();
+            self.auto_bind_in_flight_uins.clear();
+            self.auto_bind_conflict_errors.clear();
             self.pending_send_after_ensure = None;
+            self.pending_zalo_pushes.clear();
+            self.zalo_push_retry_attempts = 0;
+            self.next_zalo_push_retry_at = None;
             self.native_zalo = if snapshot.logged_in && !next_uin.is_empty() {
                 snapshot
             } else {
@@ -829,9 +1151,7 @@ impl CitiLapDeskState {
                 .as_deref()
                 .is_some_and(is_native_zalo_conv_id)
             {
-                self.safety.selected_conv_id = None;
-                self.safety.active_conv = None;
-                self.safety.active_messages.clear();
+                self.deselect_active_thread();
             }
             self.rebuild_unified_threads();
             self.maybe_dispatch_auto_bind_zalo();
@@ -853,14 +1173,10 @@ impl CitiLapDeskState {
                         self.safety.active_conv = Some(conv);
                         self.safety.active_messages = msgs;
                     } else {
-                        self.safety.selected_conv_id = None;
-                        self.safety.active_conv = None;
-                        self.safety.active_messages.clear();
+                        self.deselect_active_thread();
                     }
                 } else {
-                    self.safety.selected_conv_id = None;
-                    self.safety.active_conv = None;
-                    self.safety.active_messages.clear();
+                    self.deselect_active_thread();
                 }
             } else if let Some(mut active) = self.safety.active_conv.take() {
                 self.hydrate_avatar_from_native(&mut active);
@@ -870,6 +1186,9 @@ impl CitiLapDeskState {
     }
 
     fn dispatch_fetch_threads(&mut self, filters_changed: bool) {
+        if filters_changed {
+            self.bridge_threads_match_current_query = false;
+        }
         self.rebuild_unified_threads();
         let request_seq = self.safety.begin_fetch_threads(filters_changed);
         let query = self.current_query(None);
@@ -885,12 +1204,18 @@ impl CitiLapDeskState {
     fn dispatch_load_more_threads(&mut self) {
         if let Some((request_seq, cursor)) = self.safety.begin_load_more_threads() {
             let query = self.current_query(Some(cursor));
-            if let Some(h) = &self.handle {
-                let _ = h.cmd_tx.send(DeskCmd::FetchThreads {
-                    request_seq,
-                    query,
-                    append: true,
-                });
+            let sent = self.handle.as_ref().is_some_and(|h| {
+                h.cmd_tx
+                    .send(DeskCmd::FetchThreads {
+                        request_seq,
+                        query,
+                        append: true,
+                    })
+                    .is_ok()
+            });
+            if !sent {
+                self.safety.on_threads_fetch_failed(request_seq, true);
+                self.set_error("Đã mất kết nối tới tác vụ nền Bridge.".to_string());
             }
         }
     }
@@ -910,12 +1235,24 @@ impl CitiLapDeskState {
         {
             let client_request_id = self.safety.pending_uncertain_request_id(&conv_id);
             if let Some(h) = &self.handle {
-                let _ = h.cmd_tx.send(DeskCmd::FetchMessages {
-                    conv_id,
-                    request_seq,
-                    mode,
-                    client_request_id,
-                });
+                if h.cmd_tx
+                    .send(DeskCmd::FetchMessages {
+                        conv_id: conv_id.clone(),
+                        request_seq,
+                        mode: mode.clone(),
+                        client_request_id,
+                    })
+                    .is_err()
+                {
+                    self.safety
+                        .on_messages_fetch_failed(&conv_id, request_seq, &mode);
+                    if matches!(mode, DeskMessagesFetchMode::Initial)
+                        && self.safety.active_conv.is_none()
+                    {
+                        self.messages_initial_load_failed = true;
+                    }
+                    self.set_error("Đã mất kết nối tới tác vụ nền Bridge.".to_string());
+                }
             }
         }
     }
@@ -930,14 +1267,44 @@ impl CitiLapDeskState {
             return;
         }
         if let Some((conv_id, request_seq, mode)) = self.safety.begin_load_older_messages() {
-            if let Some(h) = &self.handle {
-                let _ = h.cmd_tx.send(DeskCmd::FetchMessages {
-                    conv_id,
-                    request_seq,
-                    mode,
-                    client_request_id: None,
-                });
+            let sent = self.handle.as_ref().is_some_and(|h| {
+                h.cmd_tx
+                    .send(DeskCmd::FetchMessages {
+                        conv_id: conv_id.clone(),
+                        request_seq,
+                        mode: mode.clone(),
+                        client_request_id: None,
+                    })
+                    .is_ok()
+            });
+            if !sent {
+                self.safety
+                    .on_messages_fetch_failed(&conv_id, request_seq, &mode);
+                self.set_error("Đã mất kết nối tới tác vụ nền Bridge.".to_string());
             }
+        }
+    }
+
+    fn dispatch_send_cmd_or_rollback(&mut self, conv_id: &str, cmd: DeskCmd, kind: OutboundActionKind, client_request_id: &str) {
+        let sent = self
+            .handle
+            .as_ref()
+            .is_some_and(|h| h.cmd_tx.send(cmd).is_ok());
+        if !sent {
+            let fail = DeskPostOutcome {
+                outcome: DeskDeliveryOutcome::Failed,
+                delivery_status: "failed".to_string(),
+                detail: "Đã mất kết nối tới tác vụ nền Bridge.".to_string(),
+                http_status: 0,
+                stop_all_triggered: false,
+                version_conflict: false,
+                message_id: None,
+                created_task_id: None,
+            };
+            let _ = self
+                .safety
+                .apply_send_result(conv_id, kind, client_request_id, fail);
+            self.set_error("Đã mất kết nối tới tác vụ nền Bridge.".to_string());
         }
     }
 
@@ -970,20 +1337,178 @@ impl CitiLapDeskState {
         self.dispatch_fetch_threads(true);
     }
 
+    fn dispatch_initial_refresh_active_messages(&mut self) {
+        if self
+            .safety
+            .selected_conv_id
+            .as_deref()
+            .is_some_and(is_native_zalo_conv_id)
+        {
+            return;
+        }
+        self.safety.clear_pending_mark_read();
+        if let Some((conv_id, request_seq)) = self.safety.begin_refresh_messages() {
+            let client_request_id = self.safety.pending_uncertain_request_id(&conv_id);
+            let sent = self.handle.as_ref().is_some_and(|h| {
+                h.cmd_tx
+                    .send(DeskCmd::FetchMessages {
+                        conv_id: conv_id.clone(),
+                        request_seq,
+                        mode: DeskMessagesFetchMode::Initial,
+                        client_request_id,
+                    })
+                    .is_ok()
+            });
+            if !sent {
+                self.safety.on_messages_fetch_failed(
+                    &conv_id,
+                    request_seq,
+                    &DeskMessagesFetchMode::Initial,
+                );
+                if self.safety.active_conv.is_none() {
+                    self.messages_initial_load_failed = true;
+                }
+                self.set_error("Đã mất kết nối tới tác vụ nền Bridge.".to_string());
+            }
+        }
+    }
+
+    fn queue_pending_zalo_pushes(&mut self, uin: &str, messages: Vec<DeskZaloPushMessage>) {
+        let clean_uin = uin.trim();
+        if clean_uin.is_empty() || messages.is_empty() {
+            return;
+        }
+        let mut seen: HashSet<(String, String, String)> = self
+            .pending_zalo_pushes
+            .iter()
+            .map(|(u, m)| (u.clone(), m.thread_id.clone(), m.msg_id.clone()))
+            .collect();
+        for msg in messages {
+            let key = (clean_uin.to_string(), msg.thread_id.clone(), msg.msg_id.clone());
+            if seen.insert(key) {
+                self.pending_zalo_pushes.push_back((clean_uin.to_string(), msg));
+            }
+        }
+        while self.pending_zalo_pushes.len() > MAX_PENDING_ZALO_PUSH_MESSAGES {
+            if let Some((u, m)) = self.pending_zalo_pushes.pop_front() {
+                seen.remove(&(u, m.thread_id, m.msg_id));
+            }
+        }
+    }
+
+    fn flush_pending_zalo_pushes(&mut self) {
+        if !self.safety.connected
+            || !self.safety.bootstrap_loaded
+            || self.cfg.api_token.trim().is_empty()
+            || self.pending_zalo_pushes.is_empty()
+        {
+            return;
+        }
+        let Some(h) = &self.handle else {
+            return;
+        };
+        let drained: Vec<(String, DeskZaloPushMessage)> =
+            self.pending_zalo_pushes.drain(..).collect();
+        let mut order: Vec<String> = Vec::new();
+        let mut by_uin: HashMap<String, Vec<DeskZaloPushMessage>> = HashMap::new();
+        for (uin, msg) in drained {
+            if !by_uin.contains_key(&uin) {
+                order.push(uin.clone());
+            }
+            by_uin.entry(uin).or_default().push(msg);
+        }
+        let mut requeue: Vec<(String, Vec<DeskZaloPushMessage>)> = Vec::new();
+        for uin in order {
+            if let Some(messages) = by_uin.remove(&uin) {
+                if h.cmd_tx
+                    .send(DeskCmd::PushZaloEvents {
+                        uin: uin.clone(),
+                        messages: messages.clone(),
+                    })
+                    .is_err()
+                {
+                    requeue.push((uin, messages));
+                }
+            }
+        }
+        for (uin, messages) in requeue {
+            self.queue_pending_zalo_pushes(&uin, messages);
+        }
+    }
+
+    fn dispatch_cancel_stale_task(
+        &mut self,
+        conv_id: &str,
+        task: crate::citilap_bridge::DeskUnresolvedSendTask,
+    ) {
+        let tid = task.task_id.clone();
+        if self.resolving_uncertain.insert(tid.clone()) {
+            let sent = self.handle.as_ref().is_some_and(|h| {
+                h.cmd_tx
+                    .send(DeskCmd::ResolveUncertainTask {
+                        conv_id: conv_id.to_string(),
+                        task_id: tid.clone(),
+                        expected_status: task.status,
+                        expected_generation: task.lease_generation,
+                        resolution: "CANCELLED_STALE".to_string(),
+                        actor_name: normalize_sender_name(&self.sender_name),
+                    })
+                    .is_ok()
+            });
+            if !sent {
+                self.resolving_uncertain.remove(&tid);
+                self.set_error("Đã mất kết nối tới tác vụ nền Bridge.".to_string());
+            }
+        }
+    }
+
+    fn deselect_active_thread(&mut self) {
+        self.save_current_note_draft();
+        self.safety.clear_selection();
+        self.media_gen.cancel();
+        self.images
+            .retain(|_, v| !matches!(v, DeskImage::Loading { .. }));
+        self.quote_jump = None;
+        self.older_scroll_anchor = None;
+        self.snap_chat_bottom_conv = None;
+        self.emoji_popover_open = false;
+        self.pending_cancel_task_confirm = None;
+        self.pending_send_after_ensure = None;
+        self.messages_initial_load_failed = false;
+        self.delta_catchup_steps = 0;
+        self.delta_catchup_fallback_used = false;
+        if self.doc_viewer.as_ref().is_some_and(|d| d.loading) {
+            self.doc_viewer = None;
+        }
+        self.tags.clear();
+        self.notes.clear();
+        self.order_code_input.clear();
+        self.note_input.clear();
+    }
+
     fn select_thread(&mut self, cid: String) {
         let switched = self.safety.selected_conv_id.as_deref() != Some(cid.as_str());
         if switched {
+            self.save_current_note_draft();
             self.media_gen.cancel();
             self.images
                 .retain(|_, v| !matches!(v, DeskImage::Loading { .. }));
             self.quote_jump = None;
+            self.older_scroll_anchor = None;
+            self.snap_chat_bottom_conv = Some(cid.clone());
             self.emoji_popover_open = false;
+            self.pending_cancel_task_confirm = None;
+            self.pending_send_after_ensure = None;
+            self.messages_initial_load_failed = false;
+            self.delta_catchup_steps = 0;
+            self.delta_catchup_fallback_used = false;
             if self.doc_viewer.as_ref().is_some_and(|d| d.loading) {
                 self.doc_viewer = None;
             }
             self.tags.clear();
             self.notes.clear();
             self.order_code_input.clear();
+            self.load_note_draft(&cid);
         }
         if let Some((uin, tid)) = parse_native_zalo_conv_id(&cid) {
             let _ = self.safety.select_thread(cid.clone());
@@ -1005,22 +1530,181 @@ impl CitiLapDeskState {
         let request_seq = self.safety.select_thread(cid.clone());
         let client_request_id = self.safety.pending_uncertain_request_id(&cid);
         if let Some(h) = &self.handle {
-            let _ = h.cmd_tx.send(DeskCmd::FetchMessages {
-                conv_id: cid,
-                request_seq,
-                mode: DeskMessagesFetchMode::Initial,
-                client_request_id,
+            if h.cmd_tx
+                .send(DeskCmd::FetchMessages {
+                    conv_id: cid.clone(),
+                    request_seq,
+                    mode: DeskMessagesFetchMode::Initial,
+                    client_request_id,
+                })
+                .is_err()
+            {
+                self.safety.on_messages_fetch_failed(
+                    &cid,
+                    request_seq,
+                    &DeskMessagesFetchMode::Initial,
+                );
+                if self.safety.active_conv.is_none() {
+                    self.messages_initial_load_failed = true;
+                }
+                self.set_error("Đã mất kết nối tới tác vụ nền Bridge.".to_string());
+            }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.settings = Some(DeskSettingsDraft {
+            base_url: self.cfg.base_url.clone(),
+            api_token: Zeroizing::new(if self.token_from_ambient {
+                String::new()
+            } else {
+                self.cfg.api_token.clone()
+            }),
+            sender_name: self.sender_name.clone(),
+            remember_token: self.remember_token,
+            error: self.settings_error.map(str::to_owned),
+        });
+    }
+
+    fn is_new_bridge_token(&self, token: &str) -> bool {
+        let token = token.trim();
+        !token.is_empty() && !bool::from(token.as_bytes().ct_eq(self.cfg.api_token.as_bytes()))
+    }
+
+    fn apply_bridge_settings(
+        &mut self,
+        next_base_url: &str,
+        next_token: &str,
+        next_sender_name: &str,
+        persist_explicit_token: bool,
+        target: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        let safe_base = validate_bridge_base_url(next_base_url)
+            .map_err(|_| unsafe_bridge_url_vietnamese_error().to_string())?;
+        let clean_sender = normalize_sender_name(next_sender_name);
+        let same_origin = same_bridge_origin(&self.cfg.base_url, &safe_base);
+        let token = next_token.trim();
+        let new_token = self.is_new_bridge_token(token);
+        if !same_origin && !self.cfg.api_token.is_empty() && !new_token {
+            return Err("Đã đổi máy chủ Bridge. Hãy nhập token mới cho máy chủ này.".into());
+        }
+        let ambient = same_origin && self.token_from_ambient && !new_token;
+        let next_cfg = BridgeConfig {
+            base_url: safe_base,
+            api_token: if ambient {
+                self.cfg.api_token.clone()
+            } else {
+                token.into()
+            },
+        };
+        let remember = persist_explicit_token && !ambient && !token.is_empty();
+        if let Some(target) = target.filter(|_| remember || !self.preserve_settings_file) {
+            save_persisted_desk_settings_to_path(target, &next_cfg, &clean_sender, remember)?;
+            self.preserve_settings_file = false;
+        }
+        if same_origin {
+            self.save_current_note_draft();
+        } else {
+            self.note_drafts.clear();
+            self.account_filter.clear();
+            self.search_query.clear();
+            self.catalog_query.clear();
+            self.catalog_items.clear();
+            self.media_folders.clear();
+            self.media_assets.clear();
+            self.active_media_folder.clear();
+            self.preset_tags.clear();
+            self.quick_replies.clear();
+            self.who_counts = DeskWhoCounts::default();
+            self.clear_banner();
+        }
+        self.safety.on_reconfigure_for_origin(&self.cfg.base_url, &next_cfg.base_url);
+        self.cfg = next_cfg;
+        self.sender_name = clean_sender;
+        self.token_from_ambient = ambient;
+        self.remember_token = remember;
+        self.settings_error = None;
+        self.auto_bound_uins.clear();
+        self.auto_bind_in_flight_uins.clear();
+        self.auto_bind_conflict_errors.clear();
+        self.resolving_uncertain.clear();
+        self.pending_cancel_task_confirm = None;
+        self.pending_send_after_ensure = None;
+        self.delta_catchup_steps = 0;
+        self.delta_catchup_fallback_used = false;
+        self.sse_connected = false;
+        self.fallback_poll_in_flight = false;
+        self.fallback_poll_fail_streak = 0;
+        self.next_fallback_poll_at = None;
+        self.fallback_recovery_refresh_needed = false;
+        self.pending_zalo_pushes.clear();
+        self.zalo_push_retry_attempts = 0;
+        self.next_zalo_push_retry_at = None;
+        self.messages_initial_load_failed = false;
+        self.snap_chat_bottom_conv = None;
+        self.older_scroll_anchor = None;
+        self.bridge_threads_match_current_query = false;
+        self.note_input.clear();
+        self.order_code_input.clear();
+        self.config_gen.cancel();
+        let next_config_gen = self.config_gen.capture();
+        self.media_gen.cancel();
+        self.avatar_gen.cancel();
+        self.ensure_zalo_gen.cancel();
+        self.images.clear();
+        self.avatars.clear();
+        self.loading_avatars.clear();
+        self.pending_threads_refresh = false;
+        self.ensuring_native_zalo.clear();
+        self.image_viewer = None;
+        self.doc_viewer = None;
+        self.expanded_albums.clear();
+        self.quote_jump = None;
+        self.emoji_popover_open = false;
+        self.uploads.clear();
+        self.bridge_threads.clear();
+        self.bridge_thread_cache.clear();
+        self.accounts.clear();
+        self.connections.clear();
+        self.rebuild_unified_threads();
+        self.health = None;
+        self.health_error.clear();
+        self.health_loading = false;
+        self.tags.clear();
+        self.notes.clear();
+        let req_seq = self.safety.begin_fetch_threads(true);
+        let query = self.current_query(None);
+        if let Some(h) = &self.handle {
+            let _ = h.cmd_tx.send(DeskCmd::Configure {
+                cfg: self.cfg.clone(),
+                config_gen: next_config_gen,
+            });
+            let _ = h.cmd_tx.send(DeskCmd::Bootstrap);
+            self.health_loading = h.cmd_tx.send(DeskCmd::FetchHealth).is_ok();
+            let _ = h.cmd_tx.send(DeskCmd::FetchThreads {
+                request_seq: req_seq,
+                query,
+                append: false,
+            });
+            let _ = h.cmd_tx.send(DeskCmd::SearchCatalog {
+                q: self.catalog_query.clone(),
+            });
+            let _ = h.cmd_tx.send(DeskCmd::FetchMedia {
+                folder_id: self.active_media_folder.clone(),
+                q: String::new(),
             });
         }
+        Ok(())
     }
 
     fn ensure_started(&mut self, ctx: &egui::Context) {
         if self.handle.is_none() {
-            let handle = DeskBridgeHandle::spawn_with_generations(
+            let handle = DeskBridgeHandle::spawn_with_config_generation(
                 self.cfg.clone(),
                 ctx.clone(),
                 self.media_gen.clone(),
                 self.avatar_gen.clone(),
+                self.config_gen.clone(),
             );
             let _ = handle.cmd_tx.send(DeskCmd::Bootstrap);
             let req_seq = self.safety.begin_fetch_threads(true);
@@ -1068,6 +1752,9 @@ impl CitiLapDeskState {
         existing_threads: &[Thread],
         hidden_ids: &HashSet<String>,
     ) {
+        if uin.trim().is_empty() {
+            return;
+        }
         let messages = collect_live_zalo_push_messages_filtered(
             &mut self.zalo_dedup,
             uin,
@@ -1075,15 +1762,28 @@ impl CitiLapDeskState {
             existing_threads,
             hidden_ids,
         );
-        if self.cfg.api_token.trim().is_empty() || uin.trim().is_empty() || messages.is_empty() {
+        if messages.is_empty() {
+            return;
+        }
+        if self.cfg.api_token.trim().is_empty() {
+            self.queue_pending_zalo_pushes(uin, messages);
             return;
         }
         self.ensure_started(ctx);
-        if let Some(h) = &self.handle {
-            let _ = h.cmd_tx.send(DeskCmd::PushZaloEvents {
-                uin: uin.trim().to_string(),
-                messages,
-            });
+        if !self.safety.connected || !self.safety.bootstrap_loaded {
+            self.queue_pending_zalo_pushes(uin, messages);
+            return;
+        }
+        let sent = self.handle.as_ref().is_some_and(|h| {
+            h.cmd_tx
+                .send(DeskCmd::PushZaloEvents {
+                    uin: uin.trim().to_string(),
+                    messages: messages.clone(),
+                })
+                .is_ok()
+        });
+        if !sent {
+            self.queue_pending_zalo_pushes(uin, messages);
         }
     }
 
@@ -1139,8 +1839,94 @@ impl CitiLapDeskState {
             }
         }
         for ev in pending {
-            self.apply_desk_event(ctx, ev);
+            self.apply_desk_event_envelope(ctx, ev);
         }
+        if !self.pending_zalo_pushes.is_empty()
+            && self.safety.connected
+            && self.safety.bootstrap_loaded
+            && !self.cfg.api_token.trim().is_empty()
+        {
+            if let Some(due) = self.next_zalo_push_retry_at {
+                if now_secs >= due {
+                    self.next_zalo_push_retry_at = None;
+                    self.flush_pending_zalo_pushes();
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                        (due - now_secs).clamp(0.25, 30.0),
+                    ));
+                }
+            }
+        }
+        if self.handle.is_some()
+            && !self.cfg.api_token.trim().is_empty()
+            && validate_bridge_base_url(&self.cfg.base_url).is_ok()
+            && (!self.sse_connected || !self.safety.bootstrap_loaded)
+            && !self.fallback_poll_in_flight
+        {
+            let due = match self.next_fallback_poll_at {
+                Some(t) => t,
+                None => {
+                    let wait = next_fallback_poll_secs(
+                        self.safety.connected,
+                        self.fallback_poll_fail_streak,
+                    );
+                    let t = now_secs + wait;
+                    self.next_fallback_poll_at = Some(t);
+                    t
+                }
+            };
+            if now_secs >= due {
+                self.next_fallback_poll_at = None;
+                if !self.safety.connected || !self.safety.bootstrap_loaded {
+                    let sent = self
+                        .handle
+                        .as_ref()
+                        .is_some_and(|h| h.cmd_tx.send(DeskCmd::Bootstrap).is_ok());
+                    if sent {
+                        self.fallback_poll_in_flight = true;
+                        self.fallback_recovery_refresh_needed = true;
+                    } else {
+                        self.fallback_poll_fail_streak =
+                            self.fallback_poll_fail_streak.saturating_add(1);
+                        let wait = next_fallback_poll_secs(false, self.fallback_poll_fail_streak);
+                        self.next_fallback_poll_at = Some(now_secs + wait);
+                    }
+                } else {
+                    let mut sent_any = false;
+                    if !self.safety.threads_loading_more {
+                        self.dispatch_fetch_threads(false);
+                        sent_any = true;
+                    }
+                    if self
+                        .safety
+                        .selected_conv_id
+                        .as_deref()
+                        .is_some_and(|id| !is_native_zalo_conv_id(id))
+                    {
+                        self.dispatch_refresh_active_messages();
+                        sent_any = true;
+                    }
+                    if sent_any {
+                        self.fallback_poll_in_flight = true;
+                    } else {
+                        let wait =
+                            next_fallback_poll_secs(true, self.fallback_poll_fail_streak);
+                        self.next_fallback_poll_at = Some(now_secs + wait);
+                    }
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                    (due - now_secs).clamp(0.25, 30.0),
+                ));
+            }
+        }
+    }
+
+    fn apply_desk_event_envelope(&mut self, ctx: &egui::Context, env: DeskEventEnvelope) {
+        if !self.config_gen.is_current(env.config_gen) {
+            return;
+        }
+        self.apply_desk_event(ctx, env.event);
     }
 
     fn apply_desk_event(&mut self, ctx: &egui::Context, ev: DeskEvent) {
@@ -1182,7 +1968,9 @@ impl CitiLapDeskState {
                     generation,
                     image,
                 } => {
-                    self.loading_avatars.remove(&url);
+                    if self.loading_avatars.get(&url) == Some(&generation) {
+                        self.loading_avatars.remove(&url);
+                    }
                     if !self.avatar_gen.is_current(generation) {
                         return;
                     }
@@ -1209,6 +1997,19 @@ impl CitiLapDeskState {
                         desk_image_raw_bytes,
                     );
                 }
+                DeskEvent::AvatarFetchCancelled { url, generation } => {
+                    if self.loading_avatars.get(&url) == Some(&generation) {
+                        self.loading_avatars.remove(&url);
+                    }
+                }
+                DeskEvent::ImageFetchCancelled { url, generation } => {
+                    if matches!(
+                        self.images.get(&url),
+                        Some(DeskImage::Loading { generation: g }) if *g == generation
+                    ) {
+                        self.images.remove(&url);
+                    }
+                }
                 DeskEvent::ZaloThreadEnsured {
                     native_conv_id,
                     generation,
@@ -1216,6 +2017,10 @@ impl CitiLapDeskState {
                     messages,
                     tags,
                     notes,
+                    has_more,
+                    next_cursor,
+                    latest_cursor,
+                    delivery_updates,
                 } => {
                     if !self.ensure_zalo_gen.is_current(generation) {
                         return;
@@ -1245,23 +2050,43 @@ impl CitiLapDeskState {
                         .insert(thread.id.clone(), thread.clone());
                     merge_desk_threads(&mut self.bridge_threads, vec![thread.clone()], true);
                     self.rebuild_unified_threads();
-                    if self.safety.apply_ensured_zalo_thread(
+                    let was_pending_send =
+                        self.pending_send_after_ensure.as_deref() == Some(native_conv_id.as_str());
+                    if was_pending_send {
+                        self.pending_send_after_ensure = None;
+                    }
+                    if self.safety.apply_ensured_zalo_thread_with_pagination(
                         &native_conv_id,
                         thread.clone(),
-                        messages,
+                        DeskEnsuredThreadPage {
+                            messages,
+                            has_more,
+                            next_cursor,
+                            latest_cursor,
+                            delivery_updates,
+                        },
                     ) {
                         self.order_code_input = thread.order_code.clone();
                         self.tags = tags;
                         self.notes = notes;
-                        if self.pending_send_after_ensure.as_deref() == Some(native_conv_id.as_str())
-                        {
-                            self.pending_send_after_ensure = None;
-                            if let Ok(req) = self
+                        self.snap_chat_bottom_conv = Some(thread.id.clone());
+                        if was_pending_send {
+                            match self
                                 .safety
                                 .prepare_send_message(&thread.id, &self.sender_name)
                             {
-                                if let Some(h) = &self.handle {
-                                    let _ = h.cmd_tx.send(DeskCmd::SendMessage(req));
+                                Ok(req) => {
+                                    let req_id = req.client_request_id.clone();
+                                    self.dispatch_send_cmd_or_rollback(
+                                        &thread.id,
+                                        DeskCmd::SendMessage(req),
+                                        OutboundActionKind::SendMessage,
+                                        &req_id,
+                                    );
+                                }
+                                Err(DeskSendBlockReason::EmptyPayload) => {}
+                                Err(reason) => {
+                                    self.set_error(reason.vietnamese_message().to_string());
                                 }
                             }
                         }
@@ -1286,24 +2111,145 @@ impl CitiLapDeskState {
                     };
                     self.set_error(msg);
                 }
-                DeskEvent::ZaloAutoBound { uin: _ } => {
+                DeskEvent::ZaloAutoBound { uin } => {
+                    let clean_uin = uin.trim().to_string();
+                    self.auto_bind_in_flight_uins.remove(&clean_uin);
+                    self.auto_bind_conflict_errors.remove(&clean_uin);
                     if let Some(h) = &self.handle {
                         let _ = h.cmd_tx.send(DeskCmd::Bootstrap);
                     }
                     self.dispatch_fetch_threads(false);
+                    self.zalo_push_retry_attempts = 0;
+                    self.next_zalo_push_retry_at = None;
+                    self.flush_pending_zalo_pushes();
+                }
+                DeskEvent::ZaloAutoBindFailed {
+                    uin,
+                    conflict,
+                    error,
+                } => {
+                    let clean_uin = uin.trim().to_string();
+                    self.auto_bind_in_flight_uins.remove(&clean_uin);
+                    let msg = if error.trim().is_empty() {
+                        "Không tự động liên kết được tài khoản Zalo với Bridge.".to_string()
+                    } else {
+                        error
+                    };
+                    if conflict {
+                        self.auto_bind_conflict_errors
+                            .insert(clean_uin.clone(), msg.clone());
+                    } else {
+                        self.auto_bound_uins.remove(&clean_uin);
+                    }
+                    let cleared_pending = self
+                        .pending_send_after_ensure
+                        .as_deref()
+                        .and_then(parse_native_zalo_conv_id)
+                        .is_some_and(|(p_uin, _)| p_uin == clean_uin);
+                    if cleared_pending {
+                        self.pending_send_after_ensure = None;
+                    }
+                    if cleared_pending || conflict {
+                        self.set_error(msg);
+                    }
+                }
+                DeskEvent::ZaloEventsPushed { uin, .. } => {
+                    if self.native_zalo.logged_in
+                        && self.native_zalo.user_uin.trim() == uin.trim()
+                    {
+                        self.zalo_push_retry_attempts = 0;
+                        self.next_zalo_push_retry_at = None;
+                    }
+                }
+                DeskEvent::ZaloEventsPushFailed {
+                    uin,
+                    messages,
+                    retryable,
+                } => {
+                    if !self.native_zalo.logged_in
+                        || self.native_zalo.user_uin.trim() != uin.trim()
+                    {
+                        return;
+                    }
+                    if retryable && self.zalo_push_retry_attempts < 5 {
+                        let attempt = self.zalo_push_retry_attempts;
+                        self.zalo_push_retry_attempts =
+                            self.zalo_push_retry_attempts.saturating_add(1);
+                        self.queue_pending_zalo_pushes(&uin, messages);
+                        let delay = next_fallback_poll_secs(false, u32::from(attempt));
+                        self.next_zalo_push_retry_at = Some(ctx.input(|i| i.time) + delay);
+                    } else if !retryable {
+                        self.set_error(
+                            "Bridge từ chối gói tin đồng bộ Zalo không hợp lệ.".to_string(),
+                        );
+                    } else {
+                        self.set_error(
+                            "Chưa đẩy được tin nhắn Zalo trực tiếp lên Bridge sau nhiều lần thử."
+                                .to_string(),
+                        );
+                    }
                 }
                 DeskEvent::UncertainTaskResolved {
                     conv_id,
-                    task_id: _,
+                    task_id,
                 } => {
+                    self.resolving_uncertain.remove(&task_id);
+                    if self
+                        .pending_cancel_task_confirm
+                        .as_ref()
+                        .is_some_and(|(_, t)| t == &task_id)
+                    {
+                        self.pending_cancel_task_confirm = None;
+                    }
                     self.set_notice(
-                        "Đã bỏ lệnh kẹt trên Bridge — bạn có thể gửi tin nhắn mới ngay."
+                        "Đã bỏ lệnh kẹt trên Bridge — đang tải lại trạng thái hội thoại."
                             .to_string(),
                     );
                     self.dispatch_fetch_threads(false);
                     if self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str()) {
                         self.dispatch_refresh_active_messages();
                     }
+                }
+                DeskEvent::UncertainTaskResolveFailed {
+                    conv_id,
+                    task_id,
+                    conflict,
+                    error,
+                } => {
+                    self.resolving_uncertain.remove(&task_id);
+                    if self
+                        .pending_cancel_task_confirm
+                        .as_ref()
+                        .is_some_and(|(_, t)| t == &task_id)
+                    {
+                        self.pending_cancel_task_confirm = None;
+                    }
+                    let msg = if error.trim().is_empty() {
+                        "Không bỏ được lệnh gửi kẹt trên Bridge.".to_string()
+                    } else {
+                        error
+                    };
+                    self.set_error(msg);
+                    if conflict {
+                        self.dispatch_fetch_threads(false);
+                        if self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str()) {
+                            self.dispatch_refresh_active_messages();
+                        }
+                    }
+                }
+                DeskEvent::NoteAddFailed {
+                    conv_id,
+                    note_text,
+                    error,
+                } => {
+                    if self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str())
+                        && self.note_input.trim().is_empty()
+                    {
+                        self.note_input = note_text;
+                    } else {
+                        self.note_drafts.entry(conv_id).or_insert(note_text);
+                    }
+                    self.set_error(error);
                 }
                 DeskEvent::DocumentLoaded {
                     url,
@@ -1361,7 +2307,14 @@ impl CitiLapDeskState {
                         v.error = Some("Không tải được dữ liệu tài liệu.".to_string());
                     }
                 }
-                DeskEvent::ImageUploaded { conv_id, asset } => {
+                DeskEvent::ImageUploaded {
+                    conv_id,
+                    config_gen,
+                    asset,
+                } => {
+                    if !self.config_gen.is_current(config_gen) {
+                        return;
+                    }
                     self.finish_upload(&conv_id);
                     let draft = self.safety.draft_mut(&conv_id);
                     if draft.media_asset_ids.len() < 4 && !draft.media_asset_ids.contains(&asset.id)
@@ -1370,32 +2323,84 @@ impl CitiLapDeskState {
                     }
                     self.media_assets.push(asset);
                 }
-                DeskEvent::ImageUploadFailed { conv_id, detail } => {
+                DeskEvent::ImageUploadFailed {
+                    conv_id,
+                    config_gen,
+                    detail,
+                } => {
+                    if !self.config_gen.is_current(config_gen) {
+                        return;
+                    }
                     self.finish_upload(&conv_id);
                     self.set_error(detail);
                 }
                 DeskEvent::Connected(ok) => {
                     self.safety.on_connected(ok);
                     if !ok {
+                        self.sse_connected = false;
+                        self.fallback_poll_in_flight = false;
+                        self.fallback_poll_fail_streak =
+                            self.fallback_poll_fail_streak.saturating_add(1);
+                        self.next_fallback_poll_at = None;
+                        self.pending_cancel_task_confirm = None;
                         self.ensuring_native_zalo.clear();
+                        self.resolving_uncertain.clear();
                         self.ensure_zalo_gen.cancel();
+                        if self.pending_send_after_ensure.take().is_some() {
+                            self.set_error(
+                                "Bridge mất kết nối — đã hủy lệnh gửi đang chờ đồng bộ."
+                                    .to_string(),
+                            );
+                        }
                     } else if let Some(sel_id) = self.safety.selected_conv_id.clone() {
                         if is_native_zalo_conv_id(&sel_id) {
                             self.maybe_dispatch_ensure_zalo_thread(&sel_id);
                         }
                     }
                 }
-                DeskEvent::SseConnected { seq } => {
-                    if self.safety.on_sse_event(true, seq, "") == DeskSseAction::ResyncAll {
+                DeskEvent::SseConnected { seq, resync } => {
+                    self.sse_connected = true;
+                    self.fallback_poll_in_flight = false;
+                    self.fallback_poll_fail_streak = 0;
+                    self.next_fallback_poll_at = None;
+                    let frame = DeskSseFrame {
+                        id: seq,
+                        event_type: if resync { "resync" } else { "connected" }.to_string(),
+                        seq,
+                        conv_id: String::new(),
+                    };
+                    if self.safety.on_sse_frame(&frame) == DeskSseAction::ResyncAll
+                        || !self.safety.bootstrap_loaded
+                    {
                         self.dispatch_full_resync();
                     }
+                    self.zalo_push_retry_attempts = 0;
+                    self.next_zalo_push_retry_at = None;
+                    self.flush_pending_zalo_pushes();
+                }
+                DeskEvent::SseDisconnected => {
+                    self.sse_connected = false;
                 }
                 DeskEvent::BootstrapLoaded(boot) => {
                     self.safety.on_bootstrap_loaded(&boot);
+                    self.fallback_poll_in_flight = false;
                     if !boot.ok {
+                        self.fallback_poll_fail_streak =
+                            self.fallback_poll_fail_streak.saturating_add(1);
+                        self.next_fallback_poll_at = None;
+                        self.pending_cancel_task_confirm = None;
                         self.ensuring_native_zalo.clear();
+                        self.resolving_uncertain.clear();
                         self.ensure_zalo_gen.cancel();
+                        if self.pending_send_after_ensure.take().is_some() {
+                            self.set_error(
+                                "Bridge chưa sẵn sàng — đã hủy lệnh gửi đang chờ đồng bộ."
+                                    .to_string(),
+                            );
+                        }
                     } else {
+                        self.fallback_poll_fail_streak = 0;
+                        self.next_fallback_poll_at = None;
                         let DeskBootstrap {
                             accounts,
                             connections,
@@ -1407,8 +2412,25 @@ impl CitiLapDeskState {
                         self.connections = connections;
                         self.preset_tags = preset_tags;
                         self.quick_replies = quick_replies;
+                        let enabled_uins: Vec<String> = self
+                            .auto_bind_conflict_errors
+                            .keys()
+                            .filter(|uin| has_enabled_zalo_ctdozlite_connection(uin, &self.connections))
+                            .cloned()
+                            .collect();
+                        for uin in enabled_uins {
+                            self.auto_bind_conflict_errors.remove(&uin);
+                            self.auto_bound_uins.remove(&uin);
+                        }
                         self.rebuild_unified_threads();
                         self.maybe_dispatch_auto_bind_zalo();
+                        if std::mem::take(&mut self.fallback_recovery_refresh_needed) {
+                            self.dispatch_fetch_threads(false);
+                            self.dispatch_refresh_active_messages();
+                        }
+                        self.zalo_push_retry_attempts = 0;
+                        self.next_zalo_push_retry_at = None;
+                        self.flush_pending_zalo_pushes();
                         if let Some(sel_id) = self.safety.selected_conv_id.clone() {
                             if let Some((uin, tid)) = parse_native_zalo_conv_id(&sel_id) {
                                 if self.native_zalo.logged_in
@@ -1424,7 +2446,41 @@ impl CitiLapDeskState {
                                         self.safety.active_conv = Some(conv);
                                     }
                                 }
-                                self.maybe_dispatch_ensure_zalo_thread(&sel_id);
+                                let routing = native_zalo_routing_state(
+                                    uin,
+                                    &self.connections,
+                                    &self.accounts,
+                                    self.safety.stop_all,
+                                );
+                                if self.pending_send_after_ensure.as_deref()
+                                    == Some(sel_id.as_str())
+                                    && matches!(
+                                        routing,
+                                        NativeZaloRoutingState::AccountPaused
+                                            | NativeZaloRoutingState::StopAll
+                                    )
+                                {
+                                    self.pending_send_after_ensure = None;
+                                    let reason = if routing == NativeZaloRoutingState::StopAll {
+                                        "STOP_ALL đang bật — đã hủy lệnh gửi đang chờ đồng bộ."
+                                    } else {
+                                        "Tài khoản Zalo đang tạm dừng — đã hủy lệnh gửi đang chờ đồng bộ."
+                                    };
+                                    self.set_error(reason.to_string());
+                                } else {
+                                    self.maybe_dispatch_ensure_zalo_thread(&sel_id);
+                                    if self.pending_send_after_ensure.as_deref()
+                                        == Some(sel_id.as_str())
+                                        && !self.ensuring_native_zalo.contains(&sel_id)
+                                        && !self.auto_bound_uins.contains(uin)
+                                    {
+                                        self.pending_send_after_ensure = None;
+                                        self.set_error(
+                                            "Chưa thể đồng bộ hội thoại Zalo để gửi tin."
+                                                .to_string(),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -1444,6 +2500,11 @@ impl CitiLapDeskState {
                     append,
                     response,
                 } => {
+                    self.fallback_poll_in_flight = false;
+                    self.next_fallback_poll_at = None;
+                    if response.ok {
+                        self.fallback_poll_fail_streak = 0;
+                    }
                     if self
                         .safety
                         .apply_threads_loaded(request_seq, append, &response)
@@ -1455,12 +2516,30 @@ impl CitiLapDeskState {
                         {
                             self.new_unread = true;
                         }
+                        self.bridge_threads_match_current_query = true;
                         self.who_counts = response.who_counts;
                         for th in &response.threads {
                             self.bridge_thread_cache.insert(th.id.clone(), th.clone());
                         }
                         merge_desk_threads(&mut self.bridge_threads, response.threads, append);
                         self.rebuild_unified_threads();
+                        if let Some(sel_id) = self.safety.selected_conv_id.clone() {
+                            if let Some((uin, tid)) = parse_native_zalo_conv_id(&sel_id) {
+                                if self.native_zalo.logged_in
+                                    && self.native_zalo.user_uin.trim() == uin
+                                {
+                                    if let Some((conv, _)) = build_native_zalo_thread_and_messages(
+                                        &self.native_zalo,
+                                        tid,
+                                        &self.connections,
+                                        &self.accounts,
+                                        self.safety.stop_all,
+                                    ) {
+                                        self.safety.active_conv = Some(conv);
+                                    }
+                                }
+                            }
+                        }
                         if self.pending_threads_refresh {
                             self.pending_threads_refresh = false;
                             self.dispatch_fetch_threads(false);
@@ -1471,6 +2550,10 @@ impl CitiLapDeskState {
                     request_seq,
                     append,
                 } => {
+                    self.fallback_poll_in_flight = false;
+                    self.fallback_poll_fail_streak =
+                        self.fallback_poll_fail_streak.saturating_add(1);
+                    self.next_fallback_poll_at = None;
                     self.safety.on_threads_fetch_failed(request_seq, append);
                     if self.pending_threads_refresh {
                         self.pending_threads_refresh = false;
@@ -1481,7 +2564,27 @@ impl CitiLapDeskState {
                     mode,
                     mut detail,
                 } => {
+                    let detail_ok_for_poll = detail.ok;
                     self.hydrate_avatar_from_native(&mut detail.conversation);
+                    let prev_first_id = self
+                        .safety
+                        .active_messages
+                        .first()
+                        .map(|m| m.id.clone());
+                    let prev_order_code = self
+                        .safety
+                        .active_conv
+                        .as_ref()
+                        .map(|c| c.order_code.clone())
+                        .unwrap_or_default();
+                    let prev_latest_cursor = self.safety.messages_latest_cursor.clone();
+                    let prev_conv_version = self
+                        .safety
+                        .active_conv
+                        .as_ref()
+                        .and_then(|c| c.context_version);
+                    let is_initial = matches!(mode, DeskMessagesFetchMode::Initial);
+                    let is_older = matches!(mode, DeskMessagesFetchMode::Older { .. });
                     if let MessagesLoadedEffect::Applied {
                         detail,
                         mark_read,
@@ -1490,9 +2593,65 @@ impl CitiLapDeskState {
                         .safety
                         .apply_messages_loaded_with_mode(request_seq, &mode, *detail)
                     {
-                        self.order_code_input = detail.conversation.order_code.clone();
-                        self.tags = detail.tags;
-                        self.notes = detail.notes;
+                        self.messages_initial_load_failed = false;
+                        if is_older {
+                            if let Some(anchor) = prev_first_id {
+                                let new_first_id = self
+                                    .safety
+                                    .active_messages
+                                    .first()
+                                    .map(|m| m.id.as_str());
+                                if new_first_id != Some(anchor.as_str()) {
+                                    self.older_scroll_anchor =
+                                        Some((detail.conversation.id.clone(), anchor));
+                                }
+                            }
+                        }
+                        let should_update_order_code = is_initial
+                            || self.order_code_input.trim().is_empty()
+                            || self.order_code_input == prev_order_code;
+                        if should_update_order_code && !is_older {
+                            self.order_code_input = detail.conversation.order_code.clone();
+                        }
+                        let should_update_meta = !is_older
+                            || detail.conversation.context_version != prev_conv_version;
+                        if should_update_meta {
+                            self.tags = detail.tags;
+                            self.notes = detail.notes;
+                        }
+                        if let Some(row) = self
+                            .bridge_threads
+                            .iter_mut()
+                            .find(|t| t.id == detail.conversation.id)
+                        {
+                            row.handoff_state = detail.conversation.handoff_state.clone();
+                            row.lead_outcome = detail.conversation.lead_outcome.clone();
+                            row.is_unread = detail.conversation.is_unread;
+                            row.unread_count = detail.conversation.unread_count;
+                            row.has_unresolved_send = detail.conversation.has_unresolved_send;
+                            row.previous_send_uncertain =
+                                detail.conversation.previous_send_uncertain;
+                            row.unresolved_send_count = detail.conversation.unresolved_send_count;
+                            row.unresolved_send_task =
+                                detail.conversation.unresolved_send_task.clone();
+                        }
+                        if let Some(mut cached) =
+                            self.bridge_thread_cache.get(&detail.conversation.id).cloned()
+                        {
+                            cached.handoff_state = detail.conversation.handoff_state.clone();
+                            cached.lead_outcome = detail.conversation.lead_outcome.clone();
+                            cached.is_unread = detail.conversation.is_unread;
+                            cached.unread_count = detail.conversation.unread_count;
+                            cached.has_unresolved_send = detail.conversation.has_unresolved_send;
+                            cached.previous_send_uncertain =
+                                detail.conversation.previous_send_uncertain;
+                            cached.unresolved_send_count =
+                                detail.conversation.unresolved_send_count;
+                            cached.unresolved_send_task =
+                                detail.conversation.unresolved_send_task.clone();
+                            self.bridge_thread_cache
+                                .insert(cached.id.clone(), cached);
+                        }
                         match reconciled {
                             Some(UncertainReconcileEffect::ReconciledSent { notice }) => {
                                 self.set_notice(notice);
@@ -1509,9 +2668,29 @@ impl CitiLapDeskState {
                                 let _ = h.cmd_tx.send(DeskCmd::MarkRead(read_req));
                             }
                         }
-                        if detail.delta && detail.has_more {
+                        if detail.delta
+                            && detail.has_more
+                            && !self.delta_catchup_fallback_used
+                            && self.delta_catchup_steps < MAX_DELTA_CATCHUP_STEPS
+                            && self.safety.messages_latest_cursor.is_some()
+                            && self.safety.messages_latest_cursor != prev_latest_cursor
+                        {
+                            self.delta_catchup_steps = self.delta_catchup_steps.saturating_add(1);
                             self.dispatch_refresh_active_messages();
+                        } else if detail.delta && detail.has_more && !self.delta_catchup_fallback_used {
+                            self.delta_catchup_steps = 0;
+                            self.delta_catchup_fallback_used = true;
+                            self.dispatch_initial_refresh_active_messages();
+                        } else if !is_older {
+                            self.delta_catchup_steps = 0;
+                            if !detail.delta {
+                                self.delta_catchup_fallback_used = false;
+                            }
                         }
+                    }
+                    self.fallback_poll_in_flight = false;
+                    if detail_ok_for_poll {
+                        self.fallback_poll_fail_streak = 0;
                     }
                 }
                 DeskEvent::MessagesFetchFailed {
@@ -1519,8 +2698,15 @@ impl CitiLapDeskState {
                     request_seq,
                     mode,
                 } => {
+                    self.fallback_poll_in_flight = false;
                     self.safety
                         .on_messages_fetch_failed(&conv_id, request_seq, &mode);
+                    if matches!(mode, DeskMessagesFetchMode::Initial)
+                        && self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str())
+                        && self.safety.active_conv.is_none()
+                    {
+                        self.messages_initial_load_failed = true;
+                    }
                 }
                 DeskEvent::ReadFinished(res) => {
                     self.safety.apply_read_result(&res);
@@ -1533,6 +2719,16 @@ impl CitiLapDeskState {
                             if res.unread_version.is_some() {
                                 row.unread_version = res.unread_version.clone();
                             }
+                        }
+                        if let Some(mut cached) =
+                            self.bridge_thread_cache.get(&res.conv_id).cloned()
+                        {
+                            cached.is_unread = res.is_unread.unwrap_or(false);
+                            cached.unread_count = res.unread_count.unwrap_or(0);
+                            if res.unread_version.is_some() {
+                                cached.unread_version = res.unread_version.clone();
+                            }
+                            self.bridge_thread_cache.insert(cached.id.clone(), cached);
                         }
                         self.rebuild_unified_threads();
                         self.dispatch_fetch_threads(false);
@@ -1548,55 +2744,68 @@ impl CitiLapDeskState {
                     action_kind,
                     client_request_id,
                     outcome,
-                } => match self.safety.apply_send_result(
-                    &conv_id,
-                    action_kind,
-                    &client_request_id,
-                    outcome,
-                ) {
-                    SendResultEffect::Delivered {
-                        notice,
-                        refresh_conv,
-                    } => {
-                        self.set_notice(notice);
-                        if refresh_conv {
-                            self.dispatch_fetch_threads(false);
-                            if self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str()) {
-                                self.dispatch_refresh_active_messages();
+                } => {
+                    let prefix = if self.safety.selected_conv_id.as_deref() != Some(conv_id.as_str())
+                    {
+                        self.thread_display_name(&conv_id)
+                            .map(|name| format!("[{name}] "))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    match self.safety.apply_send_result(
+                        &conv_id,
+                        action_kind,
+                        &client_request_id,
+                        outcome,
+                    ) {
+                        SendResultEffect::Delivered {
+                            notice,
+                            refresh_conv,
+                        } => {
+                            self.set_notice(format!("{prefix}{notice}"));
+                            if refresh_conv {
+                                self.dispatch_fetch_threads(false);
+                                if self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str())
+                                {
+                                    self.dispatch_refresh_active_messages();
+                                }
+                            }
+                        }
+                        SendResultEffect::Uncertain {
+                            error,
+                            refresh_conv,
+                        } => {
+                            self.set_error(format!("{prefix}{error}"));
+                            if refresh_conv {
+                                self.dispatch_fetch_threads(false);
+                                if self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str())
+                                {
+                                    self.dispatch_refresh_active_messages();
+                                }
+                            }
+                        }
+                        SendResultEffect::Failed {
+                            error,
+                            refresh_conv,
+                            refresh_bootstrap,
+                        } => {
+                            self.set_error(format!("{prefix}{error}"));
+                            if refresh_bootstrap {
+                                if let Some(h) = &self.handle {
+                                    let _ = h.cmd_tx.send(DeskCmd::Bootstrap);
+                                }
+                            }
+                            if refresh_conv {
+                                self.dispatch_fetch_threads(false);
+                                if self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str())
+                                {
+                                    self.dispatch_refresh_active_messages();
+                                }
                             }
                         }
                     }
-                    SendResultEffect::Uncertain {
-                        error,
-                        refresh_conv,
-                    } => {
-                        self.set_error(error);
-                        if refresh_conv {
-                            self.dispatch_fetch_threads(false);
-                            if self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str()) {
-                                self.dispatch_refresh_active_messages();
-                            }
-                        }
-                    }
-                    SendResultEffect::Failed {
-                        error,
-                        refresh_conv,
-                        refresh_bootstrap,
-                    } => {
-                        self.set_error(error);
-                        if refresh_bootstrap {
-                            if let Some(h) = &self.handle {
-                                let _ = h.cmd_tx.send(DeskCmd::Bootstrap);
-                            }
-                        }
-                        if refresh_conv {
-                            self.dispatch_fetch_threads(false);
-                            if self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str()) {
-                                self.dispatch_refresh_active_messages();
-                            }
-                        }
-                    }
-                },
+                }
                 DeskEvent::HandoffFinished(res) => {
                     self.safety.apply_handoff_result(&res);
                     if res.ok {
@@ -1635,7 +2844,17 @@ impl CitiLapDeskState {
                 DeskEvent::Error(err) => {
                     self.set_error(err);
                 }
-                DeskEvent::RealtimeBump { conv_id, seq } => {
+                DeskEvent::RealtimeBump {
+                    conv_id,
+                    seq,
+                    from_sse,
+                } => {
+                    if from_sse {
+                        self.sse_connected = true;
+                        self.fallback_poll_in_flight = false;
+                        self.fallback_poll_fail_streak = 0;
+                        self.next_fallback_poll_at = None;
+                    }
                     match self.safety.on_sse_event(false, seq, &conv_id) {
                         DeskSseAction::IgnoreDuplicate => {}
                         DeskSseAction::ResyncAll => {
@@ -1726,15 +2945,36 @@ impl CitiLapDeskState {
                             ui.add_space(4.0);
                         }
                         let compact = width < 560.0;
-                        let (bridge_label, bridge_color) = if !self.safety.connected {
-                            (
-                                if compact {
-                                    "Chưa kết nối"
-                                } else {
-                                    "Bridge: Chưa kết nối"
-                                },
-                                pal.warning,
-                            )
+                        let (bridge_label, bridge_color) =
+                            if validate_bridge_base_url(&self.cfg.base_url).is_err() {
+                                (
+                                    if compact {
+                                        "URL lỗi"
+                                    } else {
+                                        "Bridge: URL không an toàn"
+                                    },
+                                    pal.danger_text,
+                                )
+                            } else if !self.safety.connected {
+                            if self.cfg.api_token.trim().is_empty() {
+                                (
+                                    if compact {
+                                        "Thiếu Token"
+                                    } else {
+                                        "Bridge: Thiếu API Token"
+                                    },
+                                    pal.warning,
+                                )
+                            } else {
+                                (
+                                    if compact {
+                                        "Chưa kết nối"
+                                    } else {
+                                        "Bridge: Chưa kết nối"
+                                    },
+                                    pal.warning,
+                                )
+                            }
                         } else if !self.safety.bootstrap_loaded {
                             (
                                 if compact {
@@ -1774,16 +3014,21 @@ impl CitiLapDeskState {
                             if zalo_user_name.is_empty() {
                                 "Zalo: Đã kết nối".to_string()
                             } else {
-                                format!("Zalo: {}", truncate_chars(zalo_user_name, 22))
+                                let name_cap = if width < 1260.0 { 14 } else { 20 };
+                                format!("Zalo: {}", truncate_chars(zalo_user_name, name_cap))
                             }
                         } else {
                             "Zalo: Chưa đăng nhập".to_string()
                         };
-                        if width >= 850.0 {
+                        if width >= 900.0 {
                             paint_status_pill(ui, &zalo_label, zalo_color, pal);
                         }
 
-                        if width >= 1000.0 && self.who_counts.unread > 0 {
+                        if self.who_counts.unread > 0
+                            && (width >= 1360.0
+                                || (!zalo_logged_in && width >= 1040.0)
+                                || (zalo_logged_in && (1060.0..1240.0).contains(&width)))
+                        {
                             paint_status_pill(
                                 ui,
                                 &format!("Chưa đọc: {}", self.who_counts.unread),
@@ -1792,7 +3037,9 @@ impl CitiLapDeskState {
                             );
                         }
 
-                        if width >= 1110.0 && self.who_counts.you > 0 {
+                        if self.who_counts.you > 0
+                            && (width >= 1480.0 || (!zalo_logged_in && width >= 1180.0))
+                        {
                             paint_status_pill(
                                 ui,
                                 &format!("Cần bạn: {}", self.who_counts.you),
@@ -1803,11 +3050,15 @@ impl CitiLapDeskState {
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 6.0 };
-                            if toolbar_button(ui, "Cấu hình", self.show_settings, pal)
+                            if toolbar_button(ui, "Cấu hình", self.settings.is_some(), pal)
                                 .on_hover_text("Cấu hình kết nối CitiLap Bridge và tên Sale")
                                 .clicked()
                             {
-                                self.show_settings = !self.show_settings;
+                                if self.settings.is_some() {
+                                    self.settings = None;
+                                } else {
+                                    self.open_settings();
+                                }
                             }
                             let health_label = if compact { "Kênh" } else { "Trạng thái" };
                             if toolbar_button(ui, health_label, self.show_health, pal)
@@ -1833,7 +3084,7 @@ impl CitiLapDeskState {
                             {
                                 self.mode = DeskWorkspaceMode::ZaloNative;
                             }
-                            if zalo_logged_in && width >= 940.0 {
+                            if zalo_logged_in && width >= 1240.0 {
                                 if toolbar_button(ui, "Đồng bộ ĐT", false, pal)
                                     .on_hover_text("Đồng bộ lịch sử tin nhắn Zalo từ điện thoại")
                                     .clicked()
@@ -1860,6 +3111,9 @@ impl CitiLapDeskState {
                                 )
                                 .clicked()
                             {
+                                self.auto_bind_conflict_errors.clear();
+                                let inflight = self.auto_bind_in_flight_uins.clone();
+                                self.auto_bound_uins.retain(|u| inflight.contains(u));
                                 self.ensure_started(&ctx);
                                 if let Some(h) = &self.handle {
                                     let _ = h.cmd_tx.send(DeskCmd::TriggerSyncNow);
@@ -1870,14 +3124,36 @@ impl CitiLapDeskState {
                                 self.dispatch_refresh_active_messages();
                             }
                             if width >= 760.0 {
-                                if toolbar_button(ui, "Web Auto", false, pal)
-                                    .on_hover_text("Mở giao diện web chính CitiLap Auto trên trình duyệt")
-                                    .clicked()
-                                {
-                                    let target_url = self.cfg.base_url.trim();
-                                    if target_url.starts_with("http://")
-                                        || target_url.starts_with("https://")
-                                    {
+                                let safe_root = build_bridge_web_root_url(&self.cfg.base_url).ok();
+                                let web_resp = ui
+                                    .add_enabled(
+                                        safe_root.is_some(),
+                                        egui::Button::new(
+                                            RichText::new("Web Auto")
+                                                .color(if safe_root.is_some() {
+                                                    pal.text_primary
+                                                } else {
+                                                    pal.text_muted
+                                                })
+                                                .size(11.5),
+                                        )
+                                        .fill(pal.bg_input_track)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            pal.border.gamma_multiply(0.8),
+                                        ))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .min_size(Vec2::new(0.0, 26.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(
+                                        "Mở giao diện web chính CitiLap Auto trên trình duyệt",
+                                    )
+                                    .on_disabled_hover_text(
+                                        "URL Bridge không an toàn (chỉ cho phép HTTPS hoặc loopback HTTP).",
+                                    );
+                                if web_resp.clicked() {
+                                    if let Some(target_url) = safe_root {
                                         ui.ctx().open_url(egui::OpenUrl::new_tab(target_url));
                                     }
                                 }
@@ -2065,10 +3341,12 @@ impl CitiLapDeskState {
                 continue;
             }
             if let Some(h) = &self.handle {
+                let config_gen = self.config_gen.capture();
                 if h.cmd_tx
                     .send(DeskCmd::UploadImage {
                         conv_id: cid.to_owned(),
                         path,
+                        config_gen,
                     })
                     .is_ok()
                 {
@@ -2221,8 +3499,7 @@ impl CitiLapDeskState {
                 if !wide {
                     ui.horizontal(|ui| {
                         if narrow && ui.button("‹ Hội thoại").clicked() {
-                            self.safety.selected_conv_id = None;
-                            self.safety.active_conv = None;
+                            self.deselect_active_thread();
                         }
                         if ui.button("Khách hàng · Kho · Ảnh").clicked() {
                             self.show_details = !self.show_details;
@@ -2233,10 +3510,15 @@ impl CitiLapDeskState {
             });
         if !wide && self.show_details {
             let mut open = true;
+            let screen = ctx.content_rect();
+            let max_det_w = (screen.width() - 24.0).max(240.0);
+            let max_det_h = (screen.height() - 60.0).max(220.0);
             egui::Window::new("Chi tiết hội thoại")
                 .open(&mut open)
-                .default_width(320.0)
-                .default_height(ctx.content_rect().height() * 0.74)
+                .default_width(320.0_f32.min(max_det_w))
+                .max_width(max_det_w)
+                .default_height((screen.height() * 0.74).clamp(220.0_f32.min(max_det_h), max_det_h))
+                .max_height(max_det_h)
                 .show(&ctx, |ui| self.render_right_panel(ui, pal));
             self.show_details = open;
         }
@@ -2246,7 +3528,7 @@ impl CitiLapDeskState {
         if self.doc_viewer.is_some() {
             self.render_doc_viewer_window(&ctx, pal);
         }
-        if self.show_settings {
+        if self.settings.is_some() {
             self.render_settings_modal(&ctx, pal);
         }
         if self.show_health {
@@ -3087,14 +4369,19 @@ impl CitiLapDeskState {
     }
 
     fn render_settings_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
-        let mut open = self.show_settings;
+        let Some(mut draft) = self.settings.take() else { return };
+        let mut open = true;
+        let mut close = false;
+        let screen = ctx.content_rect();
+        let max_modal_w = (screen.width() - 24.0).max(260.0);
+        let modal_w = 360.0_f32.min(max_modal_w);
         egui::Window::new("Cấu hình CitiLap Desk")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(360.0)
-            .max_width(360.0)
+            .default_width(modal_w)
+            .max_width(modal_w)
             .frame(
                 egui::Frame::NONE
                     .fill(pal.bg_elevated)
@@ -3109,7 +4396,7 @@ impl CitiLapDeskState {
                     }),
             )
             .show(ctx, |ui| {
-                ui.set_min_width(328.0);
+                ui.set_min_width((modal_w - 32.0).max(200.0));
                 ui.horizontal(|ui| {
                     let st_color = if self.safety.connected {
                         pal.accent_online
@@ -3131,11 +4418,34 @@ impl CitiLapDeskState {
                         .size(11.5),
                 );
                 ui.add_space(2.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.cfg.base_url)
+                let old_url = draft.base_url.clone();
+                let edited = ui.add(
+                    egui::TextEdit::singleline(&mut draft.base_url)
                         .hint_text("http://127.0.0.1:8080")
                         .desired_width(f32::INFINITY),
                 );
+                let same_origin = same_bridge_origin(&self.cfg.base_url, &draft.base_url);
+                if edited.changed() && !same_bridge_origin(&old_url, &draft.base_url) {
+                    draft.api_token.zeroize();
+                    draft.remember_token = false;
+                    if same_origin && !self.token_from_ambient {
+                        draft.api_token.push_str(&self.cfg.api_token);
+                        draft.remember_token = self.remember_token;
+                    }
+                }
+                if validate_bridge_base_url(&draft.base_url).is_err() {
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(unsafe_bridge_url_vietnamese_error())
+                                .color(pal.danger_text)
+                                .size(11.0),
+                        )
+                        .wrap(),
+                    );
+                } else if !same_origin {
+                    ui.colored_label(pal.warning, "Đổi máy chủ sẽ xóa bản nháp và tệp đính kèm cũ. Hãy nhập token mới.");
+                }
 
                 ui.add_space(8.0);
                 ui.label(
@@ -3145,11 +4455,35 @@ impl CitiLapDeskState {
                 );
                 ui.add_space(2.0);
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.cfg.api_token)
+                    egui::TextEdit::singleline(&mut *draft.api_token)
+                        .id_salt(("desk_token", &draft.base_url))
                         .password(true)
-                        .hint_text("Nhập token kết nối...")
+                        .hint_text(if same_origin && self.token_from_ambient {
+                            "Để trống để dùng token từ trình khởi chạy"
+                        } else {
+                            "Nhập token kết nối..."
+                        })
                         .desired_width(f32::INFINITY),
                 );
+                let ambient = same_origin && self.token_from_ambient
+                    && !self.is_new_bridge_token(&draft.api_token);
+                if ambient {
+                    ui.small("Token từ trình khởi chạy chỉ dùng trong phiên này.");
+                } else if cfg!(windows) {
+                    ui.checkbox(&mut draft.remember_token, "Ghi nhớ token cho tài khoản Windows này");
+                    if self.remember_token && !draft.remember_token {
+                        ui.small("Lưu sẽ xóa token đã ghi nhớ. Token mới chỉ dùng trong phiên này.");
+                    }
+                } else {
+                    ui.small("Máy này chưa hỗ trợ bảo vệ token. Token chỉ dùng trong phiên này.");
+                }
+                if self.preserve_settings_file {
+                    ui.small(if !ambient && draft.remember_token && !draft.api_token.trim().is_empty() {
+                        "Lưu sẽ thay thế cấu hình và token đã ghi nhớ."
+                    } else {
+                        "Tệp cũ được giữ nguyên. Thay đổi chỉ áp dụng trong phiên này."
+                    });
+                }
 
                 ui.add_space(8.0);
                 ui.label(
@@ -3159,10 +4493,13 @@ impl CitiLapDeskState {
                 );
                 ui.add_space(2.0);
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.sender_name)
+                    egui::TextEdit::singleline(&mut draft.sender_name)
                         .hint_text("VD: Long Sale")
                         .desired_width(f32::INFINITY),
                 );
+                if let Some(err) = &draft.error {
+                    ui.colored_label(pal.danger_text, err);
+                }
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
@@ -3181,61 +4518,29 @@ impl CitiLapDeskState {
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
-                            if self.sender_name.trim().is_empty() {
-                                self.sender_name = "Sale".to_string();
+                            let Some(target) = self.settings_path.clone() else {
+                                draft.error = Some("Không xác định được nơi lưu cấu hình Desk.".into());
+                                return;
+                            };
+                            match self.apply_bridge_settings(
+                                &draft.base_url,
+                                &draft.api_token,
+                                &draft.sender_name,
+                                draft.remember_token,
+                                Some(&target),
+                            ) {
+                                Ok(()) => {
+                                    self.set_notice(if self.preserve_settings_file {
+                                        "Đã cập nhật cho phiên này. Tệp cấu hình cũ được giữ nguyên.".into()
+                                    } else if self.remember_token {
+                                        "Đã lưu cấu hình và bảo vệ token bằng tài khoản Windows.".into()
+                                    } else {
+                                        "Đã lưu cấu hình. Token chỉ dùng trong phiên này.".into()
+                                    });
+                                    close = true;
+                                }
+                                Err(err) => draft.error = Some(err),
                             }
-                            self.cfg.base_url =
-                                self.cfg.base_url.trim().trim_end_matches('/').to_string();
-                            self.cfg.api_token = self.cfg.api_token.trim().to_string();
-                            let _ = save_persisted_desk_settings(&self.cfg, &self.sender_name);
-                            self.auto_bound_uins.clear();
-                            self.pending_send_after_ensure = None;
-                            self.safety.on_reconfigure();
-                            self.media_gen.cancel();
-                            self.avatar_gen.cancel();
-                            self.ensure_zalo_gen.cancel();
-                            self.images.clear();
-                            self.avatars.clear();
-                            self.loading_avatars.clear();
-                            self.pending_threads_refresh = false;
-                            self.ensuring_native_zalo.clear();
-                            self.image_viewer = None;
-                            self.doc_viewer = None;
-                            self.expanded_albums.clear();
-                            self.quote_jump = None;
-                            self.emoji_popover_open = false;
-                            self.uploads.clear();
-                            self.bridge_threads.clear();
-                            self.bridge_thread_cache.clear();
-                            self.rebuild_unified_threads();
-                            self.connections.clear();
-                            self.health = None;
-                            self.health_error.clear();
-                            self.health_loading = false;
-                            self.tags.clear();
-                            self.notes.clear();
-                            let req_seq = self.safety.begin_fetch_threads(true);
-                            let query = self.current_query(None);
-                            if let Some(h) = &self.handle {
-                                let _ = h.cmd_tx.send(DeskCmd::Configure(self.cfg.clone()));
-                                let _ = h.cmd_tx.send(DeskCmd::Bootstrap);
-                                let _ = h.cmd_tx.send(DeskCmd::FetchHealth);
-                                self.health_loading = true;
-                                let _ = h.cmd_tx.send(DeskCmd::FetchThreads {
-                                    request_seq: req_seq,
-                                    query,
-                                    append: false,
-                                });
-                                let _ = h.cmd_tx.send(DeskCmd::SearchCatalog {
-                                    q: self.catalog_query.clone(),
-                                });
-                                let _ = h.cmd_tx.send(DeskCmd::FetchMedia {
-                                    folder_id: self.active_media_folder.clone(),
-                                    q: String::new(),
-                                });
-                            }
-                            self.set_notice("Đã cập nhật cấu hình kết nối Bridge.".to_string());
-                            self.show_settings = false;
                         }
                         if ui
                             .add(
@@ -3248,13 +4553,13 @@ impl CitiLapDeskState {
                             )
                             .clicked()
                         {
-                            self.show_settings = false;
+                            close = true;
                         }
                     });
                 });
             });
-        if !open {
-            self.show_settings = false;
+        if open && !close {
+            self.settings = Some(draft);
         }
     }
 
@@ -3268,7 +4573,7 @@ impl CitiLapDeskState {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Chưa cấu hình API Token.")
+                            RichText::new(self.settings_error.unwrap_or("Chưa cấu hình API Token."))
                                 .color(pal.warning)
                                 .strong()
                                 .size(11.5),
@@ -3286,7 +4591,7 @@ impl CitiLapDeskState {
                                 )
                                 .clicked()
                             {
-                                self.show_settings = true;
+                                self.open_settings();
                             }
                         });
                     });
@@ -3946,6 +5251,17 @@ impl CitiLapDeskState {
                             pal,
                         );
                     }
+                    if t.previous_send_uncertain || t.has_unresolved_send {
+                        bx = paint_inline_tag_badge(
+                            &painter,
+                            bx,
+                            line3_y,
+                            text_right,
+                            "Cần đối soát",
+                            pal.danger_text,
+                            pal,
+                        );
+                    }
                     bx = paint_inline_tag_badge(
                         &painter,
                         bx,
@@ -4037,7 +5353,7 @@ impl CitiLapDeskState {
             });
 
         if open_settings {
-            self.show_settings = true;
+            self.open_settings();
         }
         if do_clear_filters {
             self.clear_filters();
@@ -4058,16 +5374,17 @@ impl CitiLapDeskState {
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(12, 6))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
+                    ui.add(
+                        egui::Label::new(
                             RichText::new(
                                 "STOP_ALL đang bật — mọi lệnh gửi tin ra ngoài tạm dừng.",
                             )
                             .color(pal.danger_text)
                             .strong()
                             .size(12.0),
-                        );
-                    });
+                        )
+                        .wrap(),
+                    );
                 });
             ui.add_space(6.0);
         }
@@ -4085,24 +5402,27 @@ impl CitiLapDeskState {
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(12, 6))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&self.status_banner)
-                                .color(banner_color)
-                                .size(12.0),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("×").color(banner_color).size(13.0),
-                                    )
-                                    .frame(false),
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("×").color(banner_color).size(13.0),
                                 )
-                                .clicked()
-                            {
-                                dismiss = true;
-                            }
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.status_banner)
+                                        .color(banner_color)
+                                        .size(12.0),
+                                )
+                                .wrap(),
+                            );
                         });
                     });
                 });
@@ -4116,11 +5436,38 @@ impl CitiLapDeskState {
             if self.safety.selected_conv_id.is_some() {
                 ui.add_space(48.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("Đang tải hội thoại...")
-                            .color(pal.text_muted)
-                            .size(13.0),
-                    );
+                    if self.messages_initial_load_failed {
+                        ui.label(
+                            RichText::new("Không tải được nội dung hội thoại.")
+                                .strong()
+                                .color(pal.danger_text)
+                                .size(13.0),
+                        );
+                        ui.add_space(8.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Thử tải lại")
+                                        .strong()
+                                        .color(pal.primary_fg)
+                                        .size(12.0),
+                                )
+                                .fill(pal.primary)
+                                .corner_radius(CornerRadius::same(7)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.messages_initial_load_failed = false;
+                            self.dispatch_refresh_active_messages();
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Đang tải hội thoại...")
+                                .color(pal.text_muted)
+                                .size(13.0),
+                        );
+                    }
                 });
             } else {
                 self.render_center_empty_state(ui, pal);
@@ -4128,39 +5475,502 @@ impl CitiLapDeskState {
             return;
         };
 
-        if !conv.send_block_reason.trim().is_empty() {
+        if self.safety.is_uncertain_blocked(&conv.id) {
             let mut do_refresh = false;
+            let mut do_unlock = false;
+            let mut open_reconcile_url: Option<String> = None;
+            let mut do_request_cancel_confirm: Option<String> = None;
+            let mut do_confirm_cancel: Option<crate::citilap_bridge::DeskUnresolvedSendTask> =
+                None;
+            let mut do_dismiss_cancel = false;
+            let server_blocked = conv.has_unresolved_send
+                || conv.previous_send_uncertain
+                || conv.unresolved_send_task.is_some();
+            let local_only = !server_blocked && self.safety.uncertain_record(&conv.id).is_some();
+            let banner_msg = if conv.previous_send_uncertain {
+                "Có lệnh gửi UNCERTAIN trên Bridge — tạm khóa gửi để tránh gửi trùng. Hãy kiểm tra lịch sử và đối soát trong Hệ thống của Bridge."
+            } else if conv.has_unresolved_send {
+                "Có lệnh gửi đang xử lý hoặc bị cách ly trên Bridge — tạm khóa gửi để tránh gửi trùng."
+            } else {
+                "Phiên gửi vừa rồi chưa nhận được phản hồi (UNCERTAIN cục bộ) — bấm Làm mới kiểm tra biên nhận hoặc đối soát thủ công."
+            };
+            let task_summary = conv
+                .unresolved_send_task
+                .as_ref()
+                .map(format_unresolved_task_summary)
+                .unwrap_or_default();
+            let reconcile_action = if server_blocked {
+                build_bridge_reconcile_action(
+                    &self.cfg.base_url,
+                    conv.unresolved_send_task.as_ref(),
+                )
+                .ok()
+            } else {
+                None
+            };
+            let task_has_receipt = conv
+                .unresolved_send_task
+                .as_ref()
+                .is_some_and(|t| t.has_provider_receipt);
+            let cancel_task_opt = if server_blocked {
+                conv.unresolved_send_task.as_ref().filter(|t| {
+                    !t.has_provider_receipt
+                        && !t.task_id.trim().is_empty()
+                        && matches!(
+                            t.status.as_str(),
+                            "UNCERTAIN" | "QUARANTINED_RESTORE" | "PENDING" | "LEASED"
+                        )
+                })
+            } else {
+                None
+            };
+            let cancel_ready = self.safety.connected && self.safety.bootstrap_loaded;
+            let resolving_now = conv
+                .unresolved_send_task
+                .as_ref()
+                .is_some_and(|t| self.resolving_uncertain.contains(&t.task_id));
+            let confirming_this_task = cancel_task_opt.is_some_and(|t| {
+                self.pending_cancel_task_confirm
+                    .as_ref()
+                    .is_some_and(|(c, tid)| c == &conv.id && tid == &t.task_id)
+            });
+
+            egui::Frame::NONE
+                .fill(pal.soft_tint(pal.danger_text))
+                .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.danger_text)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(banner_msg)
+                                    .color(pal.danger_text)
+                                    .strong()
+                                    .size(11.5),
+                            )
+                            .wrap(),
+                        );
+                        if !task_summary.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(task_summary)
+                                        .color(pal.text_secondary)
+                                        .size(11.0),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if task_has_receipt {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Tác vụ đã có biên nhận trên kênh gốc — không thể hủy; hãy đối soát xác nhận Đã gửi trên Bridge.",
+                                    )
+                                    .color(pal.warning)
+                                    .size(11.0),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Làm mới kiểm tra")
+                                            .color(pal.text_primary)
+                                            .size(11.0),
+                                    )
+                                    .fill(pal.bg_elevated)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .clicked()
+                            {
+                                do_refresh = true;
+                            }
+                            if let Some(cancel_task) = cancel_task_opt {
+                                let lbl = if resolving_now {
+                                    "Đang xử lý..."
+                                } else if matches!(cancel_task.status.as_str(), "PENDING" | "LEASED") {
+                                    "Bỏ lệnh chờ"
+                                } else {
+                                    "Bỏ lệnh kẹt"
+                                };
+                                let btn_resp = ui
+                                    .add_enabled(
+                                        !resolving_now && cancel_ready,
+                                        egui::Button::new(
+                                            RichText::new(lbl)
+                                                .color(pal.warning)
+                                                .strong()
+                                                .size(11.0),
+                                        )
+                                        .fill(pal.soft_tint(pal.warning))
+                                        .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.warning)))
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .on_hover_text(
+                                        "Mở bước xác nhận hủy tác vụ (CANCELLED_STALE, không tự gửi lại)",
+                                    )
+                                    .on_disabled_hover_text(
+                                        "Cần kết nối Bridge sẵn sàng trước khi hủy lệnh gửi.",
+                                    );
+                                if btn_resp.clicked() {
+                                    do_request_cancel_confirm = Some(cancel_task.task_id.clone());
+                                }
+                            }
+                            if let Some((lbl, url)) = reconcile_action {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(lbl)
+                                                .color(pal.primary_hover)
+                                                .strong()
+                                                .size(11.0),
+                                        )
+                                        .fill(pal.bg_elevated)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            pal.primary.gamma_multiply(0.6),
+                                        ))
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .clicked()
+                                {
+                                    open_reconcile_url = Some(url);
+                                }
+                            }
+                            if local_only
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Đã kiểm tra · Mở khóa")
+                                                .color(pal.warning)
+                                                .strong()
+                                                .size(11.0),
+                                        )
+                                        .fill(pal.soft_tint(pal.warning))
+                                        .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.warning)))
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .clicked()
+                            {
+                                do_unlock = true;
+                            }
+                        });
+                        if confirming_this_task {
+                            if let Some(cancel_task) = cancel_task_opt {
+                                egui::Frame::NONE
+                                    .fill(pal.bg_elevated)
+                                    .stroke(Stroke::new(1.0_f32, pal.warning))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "Cảnh báo nguy cơ gửi trùng tin nhắn: nếu kênh gốc đã nhận hoặc tiến trình gửi đang xử lý lệnh trước đó, hủy lệnh (CANCELLED_STALE) rồi gửi lại có thể khiến khách nhận 2 tin giống nhau. Chỉ xác nhận sau khi đã kiểm tra lịch sử trên kênh gốc hoặc Bridge.",
+                                                )
+                                                .color(pal.warning)
+                                                .size(11.0),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                            if ui
+                                                .add_enabled(
+                                                    !resolving_now && cancel_ready,
+                                                    egui::Button::new(
+                                                        RichText::new("Xác nhận hủy lệnh (đã kiểm tra)")
+                                                            .color(pal.danger_text)
+                                                            .strong()
+                                                            .size(11.0),
+                                                    )
+                                                    .fill(pal.soft_tint(pal.danger_text))
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        pal.soft_stroke(pal.danger_text),
+                                                    ))
+                                                    .corner_radius(CornerRadius::same(6)),
+                                                )
+                                                .clicked()
+                                            {
+                                                do_confirm_cancel = Some(cancel_task.clone());
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Giữ nguyên")
+                                                            .color(pal.text_primary)
+                                                            .size(11.0),
+                                                    )
+                                                    .fill(pal.bg_input)
+                                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                                    .corner_radius(CornerRadius::same(6)),
+                                                )
+                                                .clicked()
+                                            {
+                                                do_dismiss_cancel = true;
+                                            }
+                                        });
+                                    });
+                            }
+                        }
+                    });
+                });
+            if do_refresh {
+                self.dispatch_refresh_active_messages();
+            }
+            if let Some(url) = open_reconcile_url {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+            if let Some(tid) = do_request_cancel_confirm {
+                self.pending_cancel_task_confirm = Some((conv.id.clone(), tid));
+            }
+            if do_dismiss_cancel {
+                self.pending_cancel_task_confirm = None;
+            }
+            if let Some(task) = do_confirm_cancel {
+                self.pending_cancel_task_confirm = None;
+                self.dispatch_cancel_stale_task(&conv.id, task);
+            }
+            if do_unlock && self.safety.acknowledge_local_uncertain(&conv.id) {
+                self.set_notice("Đã mở khóa gửi sau khi xác nhận thủ công.".to_string());
+            }
+            ui.add_space(6.0);
+        }
+
+        let has_pending_task = conv
+            .unresolved_send_task
+            .as_ref()
+            .is_some_and(|t| matches!(t.status.as_str(), "PENDING" | "LEASED"));
+        if !self.safety.is_uncertain_blocked(&conv.id)
+            && (!conv.send_block_reason.trim().is_empty() || has_pending_task)
+        {
+            let mut do_refresh = false;
+            let mut open_pending_url: Option<String> = None;
+            let mut do_request_cancel_confirm: Option<String> = None;
+            let mut do_confirm_cancel: Option<crate::citilap_bridge::DeskUnresolvedSendTask> =
+                None;
+            let mut do_dismiss_cancel = false;
+            let pending_headline = if !conv.send_block_reason.trim().is_empty() {
+                conv.send_block_reason.trim()
+            } else {
+                "Tin trước vẫn đang trong hàng đợi gửi trên Bridge — bạn có thể theo dõi hoặc hủy lệnh chờ nếu chưa có biên nhận."
+            };
+            let pending_summary = conv
+                .unresolved_send_task
+                .as_ref()
+                .map(format_unresolved_task_summary)
+                .unwrap_or_default();
+            let pending_action = conv.unresolved_send_task.as_ref().and_then(|t| {
+                build_bridge_reconcile_action(&self.cfg.base_url, Some(t)).ok()
+            });
+            let pending_has_receipt = conv
+                .unresolved_send_task
+                .as_ref()
+                .is_some_and(|t| t.has_provider_receipt);
+            let pending_task_opt = conv.unresolved_send_task.as_ref().filter(|t| {
+                !t.has_provider_receipt
+                    && !t.task_id.trim().is_empty()
+                    && matches!(t.status.as_str(), "PENDING" | "LEASED")
+            });
+            let cancel_ready = self.safety.connected && self.safety.bootstrap_loaded;
+            let resolving_now = conv
+                .unresolved_send_task
+                .as_ref()
+                .is_some_and(|t| self.resolving_uncertain.contains(&t.task_id));
+            let confirming_this_task = pending_task_opt.is_some_and(|t| {
+                self.pending_cancel_task_confirm
+                    .as_ref()
+                    .is_some_and(|(c, tid)| c == &conv.id && tid == &t.task_id)
+            });
+
             egui::Frame::NONE
                 .fill(pal.soft_tint(pal.warning))
                 .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.warning)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(12, 6))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(conv.send_block_reason.trim())
-                                .color(pal.warning)
-                                .size(11.5),
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(pending_headline)
+                                    .color(pal.warning)
+                                    .size(11.5),
+                            )
+                            .wrap(),
                         );
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Làm mới kiểm tra")
-                                        .color(pal.text_primary)
+                        if !pending_summary.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(pending_summary)
+                                        .color(pal.text_secondary)
                                         .size(11.0),
                                 )
-                                .fill(pal.bg_elevated)
-                                .stroke(Stroke::new(1.0_f32, pal.border))
-                                .corner_radius(CornerRadius::same(6)),
-                            )
-                            .clicked()
-                        {
-                            do_refresh = true;
+                                .wrap(),
+                            );
+                        }
+                        if pending_has_receipt {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Tác vụ đã có biên nhận trên kênh gốc — không thể hủy; hãy đối soát xác nhận Đã gửi trên Bridge.",
+                                    )
+                                    .color(pal.warning)
+                                    .size(11.0),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Làm mới kiểm tra")
+                                            .color(pal.text_primary)
+                                            .size(11.0),
+                                    )
+                                    .fill(pal.bg_elevated)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .clicked()
+                            {
+                                do_refresh = true;
+                            }
+                            if let Some(pending_task) = pending_task_opt {
+                                let lbl = if resolving_now {
+                                    "Đang xử lý..."
+                                } else {
+                                    "Bỏ lệnh chờ"
+                                };
+                                let btn_resp = ui
+                                    .add_enabled(
+                                        !resolving_now && cancel_ready,
+                                        egui::Button::new(
+                                            RichText::new(lbl)
+                                                .color(pal.warning)
+                                                .strong()
+                                                .size(11.0),
+                                        )
+                                        .fill(pal.bg_elevated)
+                                        .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.warning)))
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .on_disabled_hover_text(
+                                        "Cần kết nối Bridge sẵn sàng trước khi hủy lệnh gửi.",
+                                    );
+                                if btn_resp.clicked() {
+                                    do_request_cancel_confirm = Some(pending_task.task_id.clone());
+                                }
+                            }
+                            if let Some((lbl, url)) = pending_action {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(lbl)
+                                                .color(pal.primary_hover)
+                                                .strong()
+                                                .size(11.0),
+                                        )
+                                        .fill(pal.bg_elevated)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            pal.primary.gamma_multiply(0.6),
+                                        ))
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .clicked()
+                                {
+                                    open_pending_url = Some(url);
+                                }
+                            }
+                        });
+                        if confirming_this_task {
+                            if let Some(pending_task) = pending_task_opt {
+                                egui::Frame::NONE
+                                    .fill(pal.bg_elevated)
+                                    .stroke(Stroke::new(1.0_f32, pal.warning))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "Cảnh báo nguy cơ gửi trùng tin nhắn: nếu kênh gốc đã nhận hoặc tiến trình gửi đang xử lý lệnh trước đó, hủy lệnh (CANCELLED_STALE) rồi gửi lại có thể khiến khách nhận 2 tin giống nhau. Chỉ xác nhận sau khi đã kiểm tra lịch sử trên kênh gốc hoặc Bridge.",
+                                                )
+                                                .color(pal.warning)
+                                                .size(11.0),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                            if ui
+                                                .add_enabled(
+                                                    !resolving_now && cancel_ready,
+                                                    egui::Button::new(
+                                                        RichText::new("Xác nhận hủy lệnh (đã kiểm tra)")
+                                                            .color(pal.danger_text)
+                                                            .strong()
+                                                            .size(11.0),
+                                                    )
+                                                    .fill(pal.soft_tint(pal.danger_text))
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        pal.soft_stroke(pal.danger_text),
+                                                    ))
+                                                    .corner_radius(CornerRadius::same(6)),
+                                                )
+                                                .clicked()
+                                            {
+                                                do_confirm_cancel = Some(pending_task.clone());
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Giữ nguyên")
+                                                            .color(pal.text_primary)
+                                                            .size(11.0),
+                                                    )
+                                                    .fill(pal.bg_input)
+                                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                                    .corner_radius(CornerRadius::same(6)),
+                                                )
+                                                .clicked()
+                                            {
+                                                do_dismiss_cancel = true;
+                                            }
+                                        });
+                                    });
+                            }
                         }
                     });
                 });
             if do_refresh {
                 self.dispatch_refresh_active_messages();
+            }
+            if let Some(url) = open_pending_url {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+            if let Some(tid) = do_request_cancel_confirm {
+                self.pending_cancel_task_confirm = Some((conv.id.clone(), tid));
+            }
+            if do_dismiss_cancel {
+                self.pending_cancel_task_confirm = None;
+            }
+            if let Some(task) = do_confirm_cancel {
+                self.pending_cancel_task_confirm = None;
+                self.dispatch_cancel_stale_task(&conv.id, task);
             }
             ui.add_space(6.0);
         }
@@ -4212,63 +6022,109 @@ impl CitiLapDeskState {
                         );
                     });
                 });
-                ui.horizontal(|ui| {
-                    let zalo_call_partner = if self.native_zalo.logged_in
-                        && conv.channel_type == "ZALO"
-                        && conv.peer_kind != "GROUP"
-                    {
-                        resolve_zalo_header_call_partner(&conv)
-                    } else {
-                        None
-                    };
-                    if let Some((partner_id, partner_name)) = zalo_call_partner {
-                        if ui
-                            .add(
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    if conv.channel_type == "ZALO" && conv.peer_kind != "GROUP" {
+                        let call_check = self.resolve_selected_zalo_call_target(
+                            self.native_zalo.logged_in,
+                            &self.native_zalo.user_uin,
+                            self.native_account_switch_in_flight,
+                            self.native_has_active_call,
+                            &self.native_zalo.hidden_ids,
+                        );
+                        let call_ok = call_check.is_ok();
+                        let voice_resp = ui
+                            .add_enabled(
+                                call_ok,
                                 egui::Button::new(
                                     RichText::new("Gọi")
-                                        .color(pal.accent_online)
+                                        .color(if call_ok {
+                                            pal.accent_online
+                                        } else {
+                                            pal.text_muted
+                                        })
                                         .strong()
                                         .size(11.0),
                                 )
-                                .fill(pal.soft_tint(pal.accent_online))
-                                .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.accent_online)))
+                                .fill(if call_ok {
+                                    pal.soft_tint(pal.accent_online)
+                                } else {
+                                    pal.bg_input
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if call_ok {
+                                        pal.soft_stroke(pal.accent_online)
+                                    } else {
+                                        pal.border
+                                    },
+                                ))
                                 .corner_radius(CornerRadius::same(6))
                                 .min_size(Vec2::new(44.0, 24.0)),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Gọi thoại Zalo")
-                            .clicked()
-                        {
-                            self.pending_zalo_actions
-                                .push(DeskNativeZaloAction::StartCall {
-                                    partner_id: partner_id.clone(),
-                                    partner_name: partner_name.clone(),
-                                    is_video: false,
-                                });
+                            .on_hover_text("Gọi thoại Zalo");
+                        let voice_resp = if let Err(ref reason) = call_check {
+                            voice_resp.on_disabled_hover_text(reason.vietnamese_message())
+                        } else {
+                            voice_resp
+                        };
+                        if voice_resp.clicked() {
+                            if let Ok(ref target) = call_check {
+                                self.pending_zalo_actions
+                                    .push(DeskNativeZaloAction::StartCall {
+                                        partner_id: target.partner_id.clone(),
+                                        partner_name: target.partner_name.clone(),
+                                        is_video: false,
+                                    });
+                            }
                         }
-                        if ui
-                            .add(
+
+                        let video_resp = ui
+                            .add_enabled(
+                                call_ok,
                                 egui::Button::new(
                                     RichText::new("Video")
-                                        .color(pal.primary_hover)
+                                        .color(if call_ok {
+                                            pal.primary_hover
+                                        } else {
+                                            pal.text_muted
+                                        })
                                         .strong()
                                         .size(11.0),
                                 )
-                                .fill(pal.soft_tint(pal.primary))
-                                .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.primary)))
+                                .fill(if call_ok {
+                                    pal.soft_tint(pal.primary)
+                                } else {
+                                    pal.bg_input
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if call_ok {
+                                        pal.soft_stroke(pal.primary)
+                                    } else {
+                                        pal.border
+                                    },
+                                ))
                                 .corner_radius(CornerRadius::same(6))
                                 .min_size(Vec2::new(50.0, 24.0)),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Gọi video Zalo")
-                            .clicked()
-                        {
-                            self.pending_zalo_actions
-                                .push(DeskNativeZaloAction::StartCall {
-                                    partner_id,
-                                    partner_name,
-                                    is_video: true,
-                                });
+                            .on_hover_text("Gọi video Zalo");
+                        let video_resp = if let Err(ref reason) = call_check {
+                            video_resp.on_disabled_hover_text(reason.vietnamese_message())
+                        } else {
+                            video_resp
+                        };
+                        if video_resp.clicked() {
+                            if let Ok(target) = call_check {
+                                self.pending_zalo_actions
+                                    .push(DeskNativeZaloAction::StartCall {
+                                        partner_id: target.partner_id,
+                                        partner_name: target.partner_name,
+                                        is_video: true,
+                                    });
+                            }
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4326,8 +6182,24 @@ impl CitiLapDeskState {
                                     if resp.clicked() {
                                         match self.safety.prepare_set_handoff(&conv.id, st) {
                                             Ok(req) => {
-                                                if let Some(h) = &self.handle {
-                                                    let _ = h.cmd_tx.send(DeskCmd::SetHandoff(req));
+                                                let sent = self.handle.as_ref().is_some_and(|h| {
+                                                    h.cmd_tx.send(DeskCmd::SetHandoff(req)).is_ok()
+                                                });
+                                                if !sent {
+                                                    self.safety.apply_handoff_result(
+                                                        &crate::citilap_bridge::DeskHandoffOutcome {
+                                                            conv_id: conv.id.clone(),
+                                                            ok: false,
+                                                            conflict: false,
+                                                            handoff_state: None,
+                                                            handoff_version: None,
+                                                            detail: "Đã mất kết nối tới tác vụ nền Bridge.".to_string(),
+                                                        },
+                                                    );
+                                                    self.set_error(
+                                                        "Đã mất kết nối tới tác vụ nền Bridge."
+                                                            .to_string(),
+                                                    );
                                                 }
                                             }
                                             Err(reason) => {
@@ -4401,9 +6273,13 @@ impl CitiLapDeskState {
                                 .prepare_approve_draft(&conv.id, &self.sender_name)
                             {
                                 Ok(req) => {
-                                    if let Some(h) = &self.handle {
-                                        let _ = h.cmd_tx.send(DeskCmd::SendMessage(req));
-                                    }
+                                    let req_id = req.client_request_id.clone();
+                                    self.dispatch_send_cmd_or_rollback(
+                                        &conv.id,
+                                        DeskCmd::SendMessage(req),
+                                        OutboundActionKind::ApproveDraft,
+                                        &req_id,
+                                    );
                                 }
                                 Err(reason) => {
                                     self.set_error(reason.vietnamese_message().to_string());
@@ -4446,10 +6322,17 @@ impl CitiLapDeskState {
         {
             self.quote_jump = None;
         }
+        let force_snap = self.snap_chat_bottom_conv.as_deref() == Some(conv.id.as_str());
+        let older_anchor_id = self
+            .older_scroll_anchor
+            .as_ref()
+            .filter(|(cid, _)| cid == &conv.id)
+            .map(|(_, mid)| mid.clone());
         let jump_active = self
             .quote_jump
             .as_ref()
-            .is_some_and(|j| j.conv_id == conv.id);
+            .is_some_and(|j| j.conv_id == conv.id)
+            || older_anchor_id.is_some();
         let active_jump_target = self
             .quote_jump
             .as_ref()
@@ -4461,6 +6344,7 @@ impl CitiLapDeskState {
         let mut quote_jump_req: Option<String> = None;
         let mut quote_missing_notice = false;
         let mut scrolled_jump_target = false;
+        let mut scrolled_older_anchor = false;
         let mut open_album_req: Option<(Vec<String>, usize, String, String)> = None;
         let mut copy_image_req: Option<String> = None;
         let mut save_image_req: Option<String> = None;
@@ -4474,7 +6358,7 @@ impl CitiLapDeskState {
                 central_rect: ui.available_rect_before_wrap(),
                 thread_id: &conv.id,
                 msg_area_height: stream_h,
-                force_snap: false,
+                force_snap,
                 jump_active,
             },
             |_, _| {},
@@ -4887,28 +6771,31 @@ impl CitiLapDeskState {
                                             ""
                                         }
                                         "sent" => "Đã gửi",
-                                        "failed" | "uncertain" => "Không gửi được",
+                                        "failed" => "Không gửi được",
+                                        "uncertain" => "Chưa xác nhận · cần đối soát",
                                         "blocked" => "Đã chặn",
                                         _ => "",
                                     };
+                                    let safe_delivery_err =
+                                        sanitize_desk_error_text(&m.delivery_error, 180);
                                     if !status.is_empty() {
                                         ui.label(RichText::new(status).small().color(
                                             if matches!(
                                                 m.delivery_status.as_str(),
                                                 "failed" | "uncertain" | "blocked"
-                                            ) || !m.delivery_error.is_empty()
+                                            ) || !safe_delivery_err.is_empty()
                                             {
                                                 pal.danger_text
                                             } else {
                                                 meta
                                             },
                                         ))
-                                        .on_hover_text(&m.delivery_error);
+                                        .on_hover_text(&safe_delivery_err);
                                     }
-                                    if !m.delivery_error.trim().is_empty() {
+                                    if !safe_delivery_err.is_empty() {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(m.delivery_error.trim())
+                                                RichText::new(&safe_delivery_err)
                                                     .small()
                                                     .color(pal.danger_text),
                                             )
@@ -4920,6 +6807,9 @@ impl CitiLapDeskState {
                         if scroll_here {
                             bubble_resp.response.scroll_to_me(Some(egui::Align::Center));
                             scrolled_jump_target = true;
+                        } else if older_anchor_id.as_deref() == Some(m.id.as_str()) {
+                            bubble_resp.response.scroll_to_me(Some(egui::Align::TOP));
+                            scrolled_older_anchor = true;
                         }
                     });
                     ui.add_space(if clustered_with_next { 2.5 } else { 7.5 });
@@ -4927,6 +6817,13 @@ impl CitiLapDeskState {
                 ui.add_space(6.0);
             },
         );
+
+        if force_snap && !self.safety.active_messages.is_empty() {
+            self.snap_chat_bottom_conv = None;
+        }
+        if scrolled_older_anchor {
+            self.older_scroll_anchor = None;
+        }
 
         if scrolled_jump_target {
             if let Some(j) = self.quote_jump.as_mut() {
@@ -5131,6 +7028,7 @@ impl CitiLapDeskState {
                 }
 
                 let show_private_reply = conv.capabilities.private_reply;
+                let mut send_block_hint: Option<String> = None;
                 ui.horizontal(|ui| {
                     let btn_reserve = if show_private_reply { 184.0 } else { 88.0 };
                     let input_w = (ui.available_width() - btn_reserve).max(120.0);
@@ -5148,7 +7046,9 @@ impl CitiLapDeskState {
                                 egui::TextEdit::multiline(&mut draft.text)
                                     .frame(egui::Frame::NONE)
                                     .desired_rows(2)
-                                    .desired_width(f32::INFINITY).id_salt(("desk_draft",&conv.id)).return_key(Some(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter)))
+                                    .desired_width(f32::INFINITY)
+                                    .id_salt(("desk_draft", self.config_gen.capture(), &conv.id))
+                                    .return_key(Some(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter)))
                                     .hint_text(
                                         "Nhập tin nhắn... (Enter để gửi, Shift+Enter xuống dòng)",
                                     ),
@@ -5177,21 +7077,42 @@ impl CitiLapDeskState {
                             self.queue_images(&conv.id, paths);
                         }
                     }
-                    let enter_send = !is_sending && resp.has_focus()
-                        && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
                     let send_check = self.safety.check_send_message(&conv.id);
-                    let draft_non_empty = {
-                        let d = self.safety.draft(&conv.id);
-                        !d.text.trim().is_empty() || !d.media_asset_ids.is_empty()
-                    };
-                    let can_queue_native_zalo_send = is_native_zalo_conv_id(&conv.id)
+                    let draft_snap = self.safety.draft(&conv.id);
+                    let draft_non_empty =
+                        !draft_snap.text.trim().is_empty() || !draft_snap.media_asset_ids.is_empty();
+                    let auto_bind_conflict_msg = parse_native_zalo_conv_id(&conv.id)
+                        .and_then(|(conv_uin, _)| self.auto_bind_conflict_errors.get(conv_uin))
+                        .cloned();
+                    let can_queue_native_zalo_send = parse_native_zalo_conv_id(&conv.id)
+                        .is_some_and(|(conv_uin, _)| {
+                            self.native_zalo.logged_in
+                                && self.native_zalo.user_uin.trim() == conv_uin
+                                && !self.auto_bind_conflict_errors.contains_key(conv_uin)
+                                && !matches!(
+                                    native_zalo_routing_state(
+                                        conv_uin,
+                                        &self.connections,
+                                        &self.accounts,
+                                        self.safety.stop_all,
+                                    ),
+                                    NativeZaloRoutingState::AccountPaused
+                                        | NativeZaloRoutingState::StopAll
+                                )
+                        })
                         && self.safety.connected
                         && self.safety.bootstrap_loaded
                         && !self.safety.stop_all
-                        && draft_non_empty;
+                        && draft_non_empty
+                        && draft_snap.media_asset_ids.is_empty();
                     let can_click_send = send_check.is_ok() || can_queue_native_zalo_send;
                     let is_waiting_ensure =
                         self.pending_send_after_ensure.as_deref() == Some(conv.id.as_str());
+                    let enter_send = !is_sending
+                        && !is_waiting_ensure
+                        && can_click_send
+                        && resp.has_focus()
+                        && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
                     let send_label = if self.uploads.contains_key(&conv.id) {
                         "Tải ảnh…"
                     } else if is_sending || is_waiting_ensure {
@@ -5216,7 +7137,9 @@ impl CitiLapDeskState {
                         .add_enabled(!is_sending && !is_waiting_ensure && can_click_send, send_btn)
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let btn_resp = if !can_click_send {
-                        if let Err(ref reason) = send_check {
+                        if let Some(ref msg) = auto_bind_conflict_msg {
+                            btn_resp.on_disabled_hover_text(msg.as_str())
+                        } else if let Err(ref reason) = send_check {
                             btn_resp.on_disabled_hover_text(reason.vietnamese_message())
                         } else {
                             btn_resp
@@ -5252,7 +7175,32 @@ impl CitiLapDeskState {
                             private_requested = true;
                         }
                     }
+                    if !can_click_send && conv.send_block_reason.trim().is_empty() {
+                        if let Some(msg) = auto_bind_conflict_msg.clone() {
+                            send_block_hint = Some(msg);
+                        } else if let Err(ref reason) = send_check {
+                            if !matches!(
+                                reason,
+                                DeskSendBlockReason::EmptyPayload
+                                    | DeskSendBlockReason::UncertainPending
+                                    | DeskSendBlockReason::StopAllActive
+                            ) {
+                                send_block_hint = Some(reason.vietnamese_message().to_string());
+                            }
+                        }
+                    }
                 });
+                if let Some(hint) = send_block_hint {
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(hint)
+                                .color(pal.warning)
+                                .size(10.8),
+                        )
+                        .wrap(),
+                    );
+                }
             });
 
         if self.emoji_popover_open && !is_sending {
@@ -5353,10 +7301,47 @@ impl CitiLapDeskState {
                 && !self.safety.stop_all
             {
                 let d = self.safety.draft(&conv.id);
-                if !d.text.trim().is_empty() || !d.media_asset_ids.is_empty() {
-                    self.pending_send_after_ensure = Some(conv.id.clone());
-                    self.maybe_dispatch_auto_bind_zalo();
-                    self.maybe_dispatch_ensure_zalo_thread(&conv.id);
+                if !d.text.trim().is_empty() && d.media_asset_ids.is_empty() {
+                    if let Some((conv_uin, _)) = parse_native_zalo_conv_id(&conv.id) {
+                        let routing = native_zalo_routing_state(
+                            conv_uin,
+                            &self.connections,
+                            &self.accounts,
+                            self.safety.stop_all,
+                        );
+                        if !self.native_zalo.logged_in
+                            || self.native_zalo.user_uin.trim() != conv_uin
+                        {
+                            self.set_error("Phiên Zalo hiện tại không khớp hội thoại.".to_string());
+                        } else if routing == NativeZaloRoutingState::AccountPaused {
+                            self.set_error(
+                                "Tài khoản Zalo đang tạm dừng — chưa thể gửi tin.".to_string(),
+                            );
+                        } else if routing == NativeZaloRoutingState::StopAll {
+                            self.set_error(
+                                DeskSendBlockReason::StopAllActive
+                                    .vietnamese_message()
+                                    .to_string(),
+                            );
+                        } else if let Some(err) = self.auto_bind_conflict_errors.get(conv_uin) {
+                            self.pending_send_after_ensure = None;
+                            self.set_error(err.clone());
+                        } else {
+                            self.maybe_dispatch_auto_bind_zalo();
+                            self.maybe_dispatch_ensure_zalo_thread(&conv.id);
+                            if self.ensuring_native_zalo.contains(&conv.id)
+                                || self.auto_bind_in_flight_uins.contains(conv_uin)
+                            {
+                                self.pending_send_after_ensure = Some(conv.id.clone());
+                            } else {
+                                self.pending_send_after_ensure = None;
+                                self.set_error(
+                                    "Chưa thể đồng bộ kết nối Zalo với Bridge — hãy kiểm tra cấu hình hoặc bấm Làm mới."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
                 }
             } else {
                 match self
@@ -5364,9 +7349,13 @@ impl CitiLapDeskState {
                     .prepare_send_message(&conv.id, &self.sender_name)
                 {
                     Ok(req) => {
-                        if let Some(h) = &self.handle {
-                            let _ = h.cmd_tx.send(DeskCmd::SendMessage(req));
-                        }
+                        let req_id = req.client_request_id.clone();
+                        self.dispatch_send_cmd_or_rollback(
+                            &conv.id,
+                            DeskCmd::SendMessage(req),
+                            OutboundActionKind::SendMessage,
+                            &req_id,
+                        );
                     }
                     Err(DeskSendBlockReason::EmptyPayload) => {}
                     Err(reason) => {
@@ -5382,9 +7371,13 @@ impl CitiLapDeskState {
                 .prepare_private_reply(&conv.id, &self.sender_name)
             {
                 Ok(req) => {
-                    if let Some(h) = &self.handle {
-                        let _ = h.cmd_tx.send(DeskCmd::SendPrivateReply(req));
-                    }
+                    let req_id = req.client_request_id.clone();
+                    self.dispatch_send_cmd_or_rollback(
+                        &conv.id,
+                        DeskCmd::SendPrivateReply(req),
+                        OutboundActionKind::PrivateReply,
+                        &req_id,
+                    );
                 }
                 Err(reason) => {
                     self.set_error(reason.vietnamese_message().to_string());
@@ -5529,7 +7522,7 @@ impl CitiLapDeskState {
         });
 
         if open_settings {
-            self.show_settings = true;
+            self.open_settings();
         }
         if let Some(code) = set_who {
             self.who_filter = code.to_string();
@@ -5743,6 +7736,8 @@ impl CitiLapDeskState {
                     return;
                 }
 
+                let crm_ready = self.safety.connected && self.safety.bootstrap_loaded;
+                let crm_disabled_msg = "Bridge chưa kết nối — tạm khóa cập nhật CRM.";
                 egui::Frame::NONE
                     .fill(pal.bg_elevated)
                     .stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)))
@@ -5756,11 +7751,13 @@ impl CitiLapDeskState {
                                 .size(12.5),
                         );
                         ui.add_space(6.0);
-                        ui.add(
+                        ui.add_enabled(
+                            crm_ready,
                             egui::TextEdit::singleline(&mut self.order_code_input)
                                 .hint_text("Mã đơn (VD: CL-2026-01)...")
                                 .desired_width(ui.available_width()),
-                        );
+                        )
+                        .on_disabled_hover_text(crm_disabled_msg);
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
@@ -5770,14 +7767,29 @@ impl CitiLapDeskState {
                                 ("LOST", "Chưa chốt", pal.danger_text),
                             ] {
                                 let active = conv.lead_outcome == code;
-                                if filter_pill_button(ui, lbl, active, accent, pal, None).clicked()
-                                {
-                                    if let Some(h) = &self.handle {
-                                        let _ = h.cmd_tx.send(DeskCmd::SetOutcome {
-                                            conv_id: conv.id.clone(),
-                                            outcome: code.to_string(),
-                                            order_code: self.order_code_input.trim().to_string(),
-                                        });
+                                let resp = ui
+                                    .add_enabled_ui(crm_ready, |ui| {
+                                        filter_pill_button(ui, lbl, active, accent, pal, None)
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text(crm_disabled_msg);
+                                if resp.clicked() {
+                                    let sent = self.handle.as_ref().is_some_and(|h| {
+                                        h.cmd_tx
+                                            .send(DeskCmd::SetOutcome {
+                                                conv_id: conv.id.clone(),
+                                                outcome: code.to_string(),
+                                                order_code: self
+                                                    .order_code_input
+                                                    .trim()
+                                                    .to_string(),
+                                            })
+                                            .is_ok()
+                                    });
+                                    if !sent {
+                                        self.set_error(
+                                            "Đã mất kết nối tới tác vụ nền Bridge.".to_string(),
+                                        );
                                     }
                                 }
                             }
@@ -5806,35 +7818,50 @@ impl CitiLapDeskState {
                                     .size(11.5),
                             );
                         } else {
+                            let mut toggle_channel_lost = false;
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                                 for preset in &self.preset_tags {
                                     let active = self.tags.iter().any(|t| t.key == preset.key);
                                     let tag_color =
                                         parse_hex_color(&preset.color).unwrap_or(pal.primary_hover);
-                                    if filter_pill_button(
-                                        ui,
-                                        &preset.label,
-                                        active,
-                                        tag_color,
-                                        pal,
-                                        Some(tag_color),
-                                    )
-                                    .clicked()
-                                    {
-                                        if let Some(h) = &self.handle {
-                                            let _ = h.cmd_tx.send(DeskCmd::ToggleTag {
-                                                conv_id: conv.id.clone(),
-                                                action: if active { "remove" } else { "add" }
-                                                    .to_string(),
-                                                tag_key: preset.key.clone(),
-                                                tag_label: preset.label.clone(),
-                                                tag_color: preset.color.clone(),
-                                            });
+                                    let resp = ui
+                                        .add_enabled_ui(crm_ready, |ui| {
+                                            filter_pill_button(
+                                                ui,
+                                                &preset.label,
+                                                active,
+                                                tag_color,
+                                                pal,
+                                                Some(tag_color),
+                                            )
+                                        })
+                                        .inner
+                                        .on_disabled_hover_text(crm_disabled_msg);
+                                    if resp.clicked() {
+                                        let sent = self.handle.as_ref().is_some_and(|h| {
+                                            h.cmd_tx
+                                                .send(DeskCmd::ToggleTag {
+                                                    conv_id: conv.id.clone(),
+                                                    action: if active { "remove" } else { "add" }
+                                                        .to_string(),
+                                                    tag_key: preset.key.clone(),
+                                                    tag_label: preset.label.clone(),
+                                                    tag_color: preset.color.clone(),
+                                                })
+                                                .is_ok()
+                                        });
+                                        if !sent {
+                                            toggle_channel_lost = true;
                                         }
                                     }
                                 }
                             });
+                            if toggle_channel_lost {
+                                self.set_error(
+                                    "Đã mất kết nối tới tác vụ nền Bridge.".to_string(),
+                                );
+                            }
                         }
                     });
 
@@ -5854,15 +7881,21 @@ impl CitiLapDeskState {
                         );
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.note_input)
-                                    .hint_text("Thêm ghi chú bàn giao...")
-                                    .desired_width((ui.available_width() - 56.0).max(100.0)),
-                            );
-                            let enter_save =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                            let resp = ui
+                                .add_enabled(
+                                    crm_ready,
+                                    egui::TextEdit::singleline(&mut self.note_input)
+                                        .id_salt(("desk_note", self.config_gen.capture(), &conv.id))
+                                        .hint_text("Thêm ghi chú bàn giao...")
+                                        .desired_width((ui.available_width() - 56.0).max(100.0)),
+                                )
+                                .on_disabled_hover_text(crm_disabled_msg);
+                            let enter_save = crm_ready
+                                && resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(Key::Enter));
                             let btn_save = ui
-                                .add(
+                                .add_enabled(
+                                    crm_ready,
                                     egui::Button::new(
                                         RichText::new("Lưu")
                                             .strong()
@@ -5873,16 +7906,27 @@ impl CitiLapDeskState {
                                     .corner_radius(CornerRadius::same(6)),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_disabled_hover_text(crm_disabled_msg)
                                 .clicked();
-                            if (enter_save || btn_save) && !self.note_input.trim().is_empty() {
+                            if crm_ready && (enter_save || btn_save) && !self.note_input.trim().is_empty()
+                            {
                                 let txt = self.note_input.trim().to_string();
                                 self.note_input.clear();
-                                if let Some(h) = &self.handle {
-                                    let _ = h.cmd_tx.send(DeskCmd::AddNote {
-                                        conv_id: conv.id.clone(),
-                                        note_text: txt,
-                                        author: self.sender_name.clone(),
-                                    });
+                                self.note_drafts.remove(&conv.id);
+                                let sent = self.handle.as_ref().is_some_and(|h| {
+                                    h.cmd_tx
+                                        .send(DeskCmd::AddNote {
+                                            conv_id: conv.id.clone(),
+                                            note_text: txt.clone(),
+                                            author: self.sender_name.clone(),
+                                        })
+                                        .is_ok()
+                                });
+                                if !sent {
+                                    self.note_input = txt;
+                                    self.set_error(
+                                        "Đã mất kết nối tới tác vụ nền Bridge.".to_string(),
+                                    );
                                 }
                             }
                         });
@@ -6071,77 +8115,76 @@ impl CitiLapDeskState {
                                 );
                             }
                             ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(&item.price_display)
-                                        .strong()
-                                        .color(pal.accent_online)
-                                        .size(13.2),
-                                );
-                                if let Some(cid) = &active_cid {
-                                    let spec_check =
-                                        self.safety.check_send_spec_card(cid, &item.sku);
-                                    let is_sending = self.safety.is_sending(cid);
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        let card_btn = egui::Button::new(
-                                            RichText::new("Gửi Spec-Card")
-                                                .strong()
-                                                .color(pal.primary_fg)
-                                                .size(11.0),
+                            ui.label(
+                                RichText::new(&item.price_display)
+                                    .strong()
+                                    .color(pal.accent_online)
+                                    .size(13.2),
+                            );
+                            if let Some(cid) = &active_cid {
+                                ui.add_space(4.0);
+                                let spec_check =
+                                    self.safety.check_send_spec_card(cid, &item.sku);
+                                let is_sending = self.safety.is_sending(cid);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                                    let quote_btn = egui::Button::new(
+                                        RichText::new("Chèn giá")
+                                            .color(pal.text_primary)
+                                            .size(11.0),
+                                    )
+                                    .fill(pal.bg_hover)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .corner_radius(CornerRadius::same(6));
+                                    if ui
+                                        .add_enabled(!is_sending, quote_btn)
+                                        .on_hover_text(
+                                            "Chèn báo giá chuẩn từ kho vào khung soạn tin",
                                         )
-                                        .fill(if spec_check.is_ok() {
-                                            pal.primary
-                                        } else {
-                                            pal.primary.gamma_multiply(0.45)
-                                        })
-                                        .corner_radius(CornerRadius::same(6));
-                                        let card_resp = ui
-                                            .add_enabled(spec_check.is_ok(), card_btn)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        let card_resp = if let Err(ref reason) = spec_check {
-                                            card_resp
-                                                .on_disabled_hover_text(reason.vietnamese_message())
-                                        } else {
-                                            card_resp
-                                        };
-                                        if card_resp.clicked() {
-                                            send_spec_sku = Some((cid.clone(), item.sku.clone()));
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        let mut q = format!(
+                                            "{} ({}) — {}\n{}",
+                                            item.model_name,
+                                            item.sku,
+                                            item.price_display,
+                                            item.specs_summary
+                                        );
+                                        if !item.warranty_note.trim().is_empty() {
+                                            q.push_str(&format!(
+                                                "\nBH: {}",
+                                                item.warranty_note.trim()
+                                            ));
                                         }
-                                        let quote_btn = egui::Button::new(
-                                            RichText::new("Chèn giá")
-                                                .color(pal.text_primary)
-                                                .size(11.0),
-                                        )
-                                        .fill(pal.bg_hover)
-                                        .stroke(Stroke::new(1.0_f32, pal.border))
-                                        .corner_radius(CornerRadius::same(6));
-                                        if ui
-                                            .add_enabled(!is_sending, quote_btn)
-                                            .on_hover_text(
-                                                "Chèn báo giá chuẩn từ kho vào khung soạn tin",
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
-                                            let mut q = format!(
-                                                "{} ({}) — {}\n{}",
-                                                item.model_name,
-                                                item.sku,
-                                                item.price_display,
-                                                item.specs_summary
-                                            );
-                                            if !item.warranty_note.trim().is_empty() {
-                                                q.push_str(&format!(
-                                                    "\nBH: {}",
-                                                    item.warranty_note.trim()
-                                                ));
-                                            }
-                                            insert_quote = Some((cid.clone(), q));
-                                        }
-                                    });
-                                }
-                            });
+                                        insert_quote = Some((cid.clone(), q));
+                                    }
+                                    let card_btn = egui::Button::new(
+                                        RichText::new("Gửi Spec-Card")
+                                            .strong()
+                                            .color(pal.primary_fg)
+                                            .size(11.0),
+                                    )
+                                    .fill(if spec_check.is_ok() {
+                                        pal.primary
+                                    } else {
+                                        pal.primary.gamma_multiply(0.45)
+                                    })
+                                    .corner_radius(CornerRadius::same(6));
+                                    let card_resp = ui
+                                        .add_enabled(spec_check.is_ok(), card_btn)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let card_resp = if let Err(ref reason) = spec_check {
+                                        card_resp
+                                            .on_disabled_hover_text(reason.vietnamese_message())
+                                    } else {
+                                        card_resp
+                                    };
+                                    if card_resp.clicked() {
+                                        send_spec_sku = Some((cid.clone(), item.sku.clone()));
+                                    }
+                                });
+                            }
                         });
                     ui.add_space(6.0);
                 }
@@ -6153,9 +8196,13 @@ impl CitiLapDeskState {
                 .prepare_send_spec_card(&cid, &sku, &self.sender_name)
             {
                 Ok(req) => {
-                    if let Some(h) = &self.handle {
-                        let _ = h.cmd_tx.send(DeskCmd::SendSpecCard(req));
-                    }
+                    let req_id = req.client_request_id.clone();
+                    self.dispatch_send_cmd_or_rollback(
+                        &cid,
+                        DeskCmd::SendSpecCard(req),
+                        OutboundActionKind::SpecCard,
+                        &req_id,
+                    );
                 }
                 Err(reason) => {
                     self.set_error(reason.vietnamese_message().to_string());
@@ -6523,20 +8570,6 @@ fn looks_like_zalo_phone(raw: &str) -> bool {
     }
     let digits = cleaned.strip_prefix('+').unwrap_or(&cleaned);
     (8..=15).contains(&digits.len()) && digits.chars().all(|c| c.is_ascii_digit())
-}
-
-fn resolve_zalo_header_call_partner(conv: &DeskThread) -> Option<(String, String)> {
-    let tid = if !conv.native_zalo_thread_id.trim().is_empty() {
-        conv.native_zalo_thread_id.trim()
-    } else if conv.external_thread_id.starts_with("zalo:") {
-        conv.external_thread_id.split(':').nth(2).unwrap_or("").trim()
-    } else {
-        ""
-    };
-    if tid.is_empty() || tid == "0" || !tid.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    Some((tid.to_string(), conv.customer_name.clone()))
 }
 
 fn is_sticker_message(m: &crate::citilap_bridge::DeskMessage) -> bool {

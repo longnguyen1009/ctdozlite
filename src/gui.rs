@@ -10788,6 +10788,8 @@ impl ZaloGuiApp {
                 self.render_toast_overlay(ctx, &pal);
             }
         } else if self.citilap_desk.mode == citilap_desk::DeskWorkspaceMode::Omnichannel {
+            self.citilap_desk
+                .set_native_zalo_call_runtime(self.account_switch_in_flight, self.active_call.is_some());
             self.citilap_desk.render_workspace(ui, &pal);
             let pending_zalo_actions =
                 std::mem::take(&mut self.citilap_desk.pending_zalo_actions);
@@ -10824,12 +10826,43 @@ impl ZaloGuiApp {
                         partner_name,
                         is_video,
                     } => {
-                        let label = if is_video {
-                            "Đang gọi video…".to_string()
-                        } else {
-                            "Đang gọi thoại…".to_string()
-                        };
-                        self.start_outgoing_call(partner_id, partner_name, is_video, false, label);
+                        match self.citilap_desk.resolve_selected_zalo_call_target(
+                            self.is_logged_in,
+                            &self.user_uin,
+                            self.account_switch_in_flight,
+                            self.active_call.is_some(),
+                            &self.settings.hidden_threads,
+                        ) {
+                            Ok(target) if target.partner_id == partner_id => {
+                                let label = if is_video {
+                                    "Đang gọi video…".to_string()
+                                } else {
+                                    "Đang gọi thoại…".to_string()
+                                };
+                                self.start_outgoing_call(
+                                    target.partner_id,
+                                    if target.partner_name.is_empty() {
+                                        partner_name
+                                    } else {
+                                        target.partner_name
+                                    },
+                                    is_video,
+                                    false,
+                                    label,
+                                );
+                            }
+                            Ok(_) => {
+                                self.citilap_desk.set_error(
+                                    crate::citilap_bridge::DeskZaloCallBlockReason::UinOrConnectionMismatch
+                                        .vietnamese_message()
+                                        .to_string(),
+                                );
+                            }
+                            Err(reason) => {
+                                self.citilap_desk
+                                    .set_error(reason.vietnamese_message().to_string());
+                            }
+                        }
                     }
                 }
             }
@@ -11215,73 +11248,6 @@ pub fn render_zalo_utility_for_test(
 }
 
 impl ZaloGuiApp {
-    fn render_zalo_utility_screen(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        let ctx = ui.ctx().clone();
-        self.render_app_lock_setup_modal(&ctx, pal);
-        self.render_logout_confirm(&ctx, pal);
-        self.render_call_overlay(&ctx, pal);
-        #[cfg(windows)]
-        self.render_toast_overlay(&ctx, pal);
-
-        let call_target = self.citilap_desk.resolve_selected_zalo_call_target(
-            self.is_logged_in,
-            &self.user_uin,
-            self.account_switch_in_flight,
-            self.active_call.is_some(),
-            &self.settings.hidden_threads,
-        );
-
-        let saved_accounts: Vec<(String, String)> = self
-            .account_menu_accounts
-            .iter()
-            .filter(|a| !a.uin.trim().is_empty() && a.uin != self.user_uin)
-            .map(|a| (a.uin.clone(), a.display_name.clone()))
-            .collect();
-
-        let actions = egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(pal.bg_chat_canvas)
-                    .inner_margin(Margin::same(16)),
-            )
-            .show(ui, |ui| {
-                render_zalo_utility_card(
-                    ui,
-                    pal,
-                    &self.user_name,
-                    &self.user_uin,
-                    &saved_accounts,
-                    self.account_switch_in_flight,
-                    &call_target,
-                )
-            })
-            .inner;
-
-        if actions.back_to_desk {
-            self.citilap_desk.mode = citilap_desk::DeskWorkspaceMode::Omnichannel;
-        }
-        if actions.add_account {
-            self.begin_add_account();
-        }
-        if actions.open_logout {
-            self.logout_confirm_open = true;
-        }
-        if actions.refresh_accounts {
-            self.refresh_account_menu_accounts();
-        }
-        if let Some(target_uin) = actions.switch_target {
-            self.switch_to_saved_account(target_uin);
-        }
-        if let Some((partner_id, partner_name, is_video)) = actions.start_call {
-            let label = if is_video {
-                "Đang gọi video…".to_string()
-            } else {
-                "Đang gọi thoại…".to_string()
-            };
-            self.start_outgoing_call(partner_id, partner_name, is_video, false, label);
-        }
-    }
-
     fn sync_citilap_desk_native_zalo(&mut self) {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -11292,13 +11258,16 @@ impl ZaloGuiApp {
         for t in &self.threads {
             t.id.hash(&mut hasher);
             t.name.hash(&mut hasher);
+            t.avatar.hash(&mut hasher);
             t.is_group.hash(&mut hasher);
             t.presentation.hidden.hash(&mut hasher);
             t.messages.len().hash(&mut hasher);
             if let Some(last) = t.messages.last() {
                 last.id.hash(&mut hasher);
                 last.ts.hash(&mut hasher);
-                last.text.len().hash(&mut hasher);
+                last.text.hash(&mut hasher);
+                last.photo_original_url.hash(&mut hasher);
+                last.link_thumb.hash(&mut hasher);
             }
         }
         self.settings.pinned_threads.hash(&mut hasher);

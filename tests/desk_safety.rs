@@ -420,21 +420,30 @@ fn post_delivery_parsing_retains_draft_on_failure_and_uncertain_and_blocks_doubl
     assert!(matches!(eff_unc, SendResultEffect::Uncertain { .. }));
     assert_eq!(state.draft("c_post").text, "Bao gia T14");
     assert_eq!(state.draft("c_post").media_asset_ids, vec!["ast_t14"]);
-    assert!(!state.is_uncertain_blocked("c_post"));
+    assert_eq!(
+        state.prepare_send_message("c_post", "Minh"),
+        Err(DeskSendBlockReason::UncertainPending)
+    );
+    assert_eq!(
+        state.prepare_approve_draft("c_post", "Minh"),
+        Err(DeskSendBlockReason::UncertainPending)
+    );
+    assert!(state.is_uncertain_blocked("c_post"));
     match eff_unc {
         SendResultEffect::Uncertain { error, .. } => {
-            assert!(error.starts_with("Không gửi được tin nhắn"), "got {error}");
+            assert!(error.contains("UNCERTAIN"), "got {error}");
         }
         other => panic!("expected Uncertain, got {other:?}"),
     }
 
+    assert!(state.acknowledge_local_uncertain("c_post"));
     state.draft_mut("c_post").text = "Bao gia T14 moi".to_string();
     let req3 = state
         .prepare_send_message("c_post", "Minh")
-        .expect("subsequent send allowed immediately after uncertain");
+        .expect("edited draft allowed after explicit verification");
     assert_ne!(
         req3.client_request_id, req1.client_request_id,
-        "new send after uncertain must get a fresh client_request_id"
+        "edited draft must get a new client_request_id"
     );
 
     let sent_outcome = parse_post_delivery_outcome(
@@ -480,11 +489,11 @@ fn server_unresolved_send_cannot_be_locally_unlocked() {
     let mut state = ready_state_with(conv);
     state.draft_mut("c_server_unc").text = "Test".to_string();
 
-    assert!(!state.is_uncertain_blocked("c_server_unc"));
-    let req_ok = state
-        .prepare_send_message("c_server_unc", "Sale")
-        .expect("server unresolved send must not block new chat sends");
-    assert_eq!(req_ok.text, "Test");
+    assert!(state.is_uncertain_blocked("c_server_unc"));
+    assert_eq!(
+        state.prepare_send_message("c_server_unc", "Sale"),
+        Err(DeskSendBlockReason::UncertainPending)
+    );
     assert!(!state.acknowledge_local_uncertain("c_server_unc"));
 }
 
@@ -836,22 +845,71 @@ fn fanpage_local_uncertain_reconciles_only_on_exact_fresh_terminal_receipt_and_f
         timeout_out,
     );
     assert!(matches!(eff, SendResultEffect::Uncertain { .. }));
-    assert!(!state.is_uncertain_blocked("conv_fp_unc"));
-    match eff {
-        SendResultEffect::Uncertain { error, .. } => {
-            assert!(error.starts_with("Không gửi được tin nhắn"), "got {error}");
+    assert!(state.is_uncertain_blocked("conv_fp_unc"));
+    assert_eq!(
+        state.pending_uncertain_request_id("conv_fp_unc").as_deref(),
+        Some(req.client_request_id.as_str())
+    );
+
+    let q = build_fetch_messages_query_with_receipt(
+        120,
+        &DeskMessagesFetchMode::Initial,
+        state.pending_uncertain_request_id("conv_fp_unc").as_deref(),
+    );
+    assert!(q.contains(&("client_request_id", req.client_request_id.clone())));
+
+    let (_, seq_mismatch, mode_mismatch) = state.begin_delta_refresh_messages(10).unwrap();
+    let eff_mismatch = state.apply_messages_loaded_with_mode(
+        seq_mismatch,
+        &mode_mismatch,
+        DeskThreadDetailResponse {
+            ok: true,
+            conversation: conv.clone(),
+            request_receipt: Some(DeskRequestReceipt {
+                client_request_id: "other_req_id".into(),
+                created_task_id: Some("t1".into()),
+                message_id: Some("m1".into()),
+                delivery_status: "sent".into(),
+                delivery_error: String::new(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        eff_mismatch,
+        MessagesLoadedEffect::Applied {
+            reconciled: None,
+            ..
         }
-        other => panic!("expected Uncertain, got {other:?}"),
-    }
-    assert_eq!(state.draft("conv_fp_unc").text, "Bao gia ThinkPad");
+    ));
+    assert!(state.is_uncertain_blocked("conv_fp_unc"));
 
-    // 1) Next send immediately generates a fresh client_request_id (never replays dead uncertain send)
-    let req2 = state
-        .prepare_send_message("conv_fp_unc", "Sale")
-        .expect("new send allowed immediately after uncertain timeout");
-    assert_ne!(req2.client_request_id, req.client_request_id);
+    let (_, seq_nonterm, mode_nonterm) = state.begin_delta_refresh_messages(10).unwrap();
+    let eff_nonterm = state.apply_messages_loaded_with_mode(
+        seq_nonterm,
+        &mode_nonterm,
+        DeskThreadDetailResponse {
+            ok: true,
+            conversation: conv.clone(),
+            request_receipt: Some(DeskRequestReceipt {
+                client_request_id: req.client_request_id.clone(),
+                created_task_id: Some("t1".into()),
+                message_id: Some("m1".into()),
+                delivery_status: "uncertain".into(),
+                delivery_error: String::new(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        eff_nonterm,
+        MessagesLoadedEffect::Applied {
+            reconciled: None,
+            ..
+        }
+    ));
+    assert!(state.is_uncertain_blocked("conv_fp_unc"));
 
-    // 2) Server previous_send_uncertain still prevents manual local unlock call from mutating state
     let mut server_unc = conv.clone();
     server_unc.previous_send_uncertain = true;
     server_unc.has_unresolved_send = true;
@@ -866,7 +924,72 @@ fn fanpage_local_uncertain_reconciles_only_on_exact_fresh_terminal_receipt_and_f
         },
     );
     assert!(!state.acknowledge_local_uncertain("conv_fp_unc"));
+
+    let (_, seq_24h, mode_24h) = state.begin_delta_refresh_messages(10).unwrap();
+    let eff_24h = state.apply_messages_loaded_with_mode(
+        seq_24h,
+        &mode_24h,
+        DeskThreadDetailResponse {
+            ok: true,
+            conversation: conv.clone(),
+            request_receipt: Some(DeskRequestReceipt {
+                client_request_id: req.client_request_id.clone(),
+                created_task_id: Some("t_24h".into()),
+                message_id: Some("m_24h".into()),
+                delivery_status: "failed".into(),
+                delivery_error: "Đã quá 24 giờ kể từ tin cuối khách nhắn cho Page".into(),
+            }),
+            ..Default::default()
+        },
+    );
+    match eff_24h {
+        MessagesLoadedEffect::Applied {
+            reconciled: Some(UncertainReconcileEffect::ReconciledTerminalError { error }),
+            ..
+        } => {
+            assert!(error.contains("24 giờ"), "got {error}");
+        }
+        other => panic!("expected terminal error reconciliation, got {other:?}"),
+    }
     assert!(!state.is_uncertain_blocked("conv_fp_unc"));
+    assert_eq!(state.draft("conv_fp_unc").text, "Bao gia ThinkPad");
+
+    let req2 = state
+        .prepare_send_message("conv_fp_unc", "Sale")
+        .expect("new send after failed receipt");
+    assert_ne!(req2.client_request_id, req.client_request_id);
+    state.apply_send_result(
+        "conv_fp_unc",
+        OutboundActionKind::SendMessage,
+        &req2.client_request_id,
+        classify_transport_error(true, false, "timeout 2"),
+    );
+    let (_, seq_sent, mode_sent) = state.begin_delta_refresh_messages(10).unwrap();
+    let eff_sent = state.apply_messages_loaded_with_mode(
+        seq_sent,
+        &mode_sent,
+        DeskThreadDetailResponse {
+            ok: true,
+            conversation: conv,
+            request_receipt: Some(DeskRequestReceipt {
+                client_request_id: req2.client_request_id.clone(),
+                created_task_id: Some("t_sent".into()),
+                message_id: Some("m_sent".into()),
+                delivery_status: "sent".into(),
+                delivery_error: String::new(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        eff_sent,
+        MessagesLoadedEffect::Applied {
+            reconciled: Some(UncertainReconcileEffect::ReconciledSent { .. }),
+            ..
+        }
+    ));
+    assert!(!state.is_uncertain_blocked("conv_fp_unc"));
+    assert!(state.draft("conv_fp_unc").is_empty());
 }
 
 #[test]
@@ -1650,6 +1773,7 @@ fn unresolved_fanpage_task_info_safe_bridge_link_and_refresh_flow_never_unlock_o
         created_at_vn: "09:00 22/12".into(),
         error_message: "META_TEXT_SEND_UNCERTAIN:ReadTimeout".into(),
         has_provider_receipt: false,
+        lease_generation: None,
     };
     assert_eq!(
         build_bridge_reconcile_action("http://127.0.0.1:8080", Some(&uncertain_task)),
@@ -1667,6 +1791,7 @@ fn unresolved_fanpage_task_info_safe_bridge_link_and_refresh_flow_never_unlock_o
         created_at_vn: "09:05 22/12".into(),
         error_message: String::new(),
         has_provider_receipt: false,
+        lease_generation: None,
     };
     assert_eq!(
         build_bridge_reconcile_action("http://127.0.0.1:8080", Some(&pending_task)),
@@ -1684,6 +1809,7 @@ fn unresolved_fanpage_task_info_safe_bridge_link_and_refresh_flow_never_unlock_o
         created_at_vn: "09:06 22/12".into(),
         error_message: String::new(),
         has_provider_receipt: false,
+        lease_generation: None,
     };
     assert_eq!(
         build_bridge_reconcile_action("http://127.0.0.1:8080", Some(&leased_task)),
@@ -1701,6 +1827,7 @@ fn unresolved_fanpage_task_info_safe_bridge_link_and_refresh_flow_never_unlock_o
         created_at_vn: "09:07 22/12".into(),
         error_message: String::new(),
         has_provider_receipt: false,
+        lease_generation: None,
     };
     assert_eq!(
         build_bridge_reconcile_action("http://127.0.0.1:8080", Some(&sending_task)),
@@ -1738,16 +1865,15 @@ fn unresolved_fanpage_task_info_safe_bridge_link_and_refresh_flow_never_unlock_o
     let mut state = ready_state_with(conv_blocked.clone());
     state.draft_mut("conv_fp_old_crash").text = "Tin nhắn mới từ Sale".to_string();
 
-    assert!(!state.is_uncertain_blocked("conv_fp_old_crash"));
+    assert!(state.is_uncertain_blocked("conv_fp_old_crash"));
+    assert_eq!(
+        state.prepare_send_message("conv_fp_old_crash", "Sale"),
+        Err(DeskSendBlockReason::UncertainPending)
+    );
     assert!(
         !state.acknowledge_local_uncertain("conv_fp_old_crash"),
         "server UNCERTAIN task without evidence must never be unlocked locally"
     );
-    let new_req_now = state
-        .prepare_send_message("conv_fp_old_crash", "Sale")
-        .expect("chat send must never be locked by old server UNCERTAIN task");
-    assert_eq!(new_req_now.text, "Tin nhắn mới từ Sale");
-    assert!(is_valid_client_request_id(&new_req_now.client_request_id));
 
     // 5. After operator reconciles on Bridge, refresh (GET) verifies cleared state and allows a new send
     let (cid, seq, mode) = state
@@ -1800,14 +1926,14 @@ fn acknowledge_local_uncertain_fails_closed_when_inactive_or_server_unresolved()
         &req_a.client_request_id,
         classify_transport_error(true, false, "timeout"),
     );
-    assert!(!state.is_uncertain_blocked("conv_ack_a"));
+    assert!(state.is_uncertain_blocked("conv_ack_a"));
 
     let _seq_b = state.select_thread("conv_ack_b".to_string());
     assert!(
         !state.acknowledge_local_uncertain("conv_ack_a"),
         "must fail closed when active_conv != Some(conv_id)"
     );
-    assert!(!state.is_uncertain_blocked("conv_ack_a"));
+    assert!(state.is_uncertain_blocked("conv_ack_a"));
 
     let mut conv_a_srv = conv_a.clone();
     conv_a_srv.has_unresolved_send = true;
@@ -1827,7 +1953,7 @@ fn acknowledge_local_uncertain_fails_closed_when_inactive_or_server_unresolved()
         !state.acknowledge_local_uncertain("conv_ack_a"),
         "must fail closed when known server thread state is unresolved even if active_conv is stale"
     );
-    assert!(!state.is_uncertain_blocked("conv_ack_a"));
+    assert!(state.is_uncertain_blocked("conv_ack_a"));
 
     state.apply_messages_loaded(
         seq_a_stale,
@@ -1837,6 +1963,7 @@ fn acknowledge_local_uncertain_fails_closed_when_inactive_or_server_unresolved()
             ..Default::default()
         },
     );
+    assert!(state.acknowledge_local_uncertain("conv_ack_a"));
     assert!(!state.is_uncertain_blocked("conv_ack_a"));
 }
 
@@ -2110,6 +2237,10 @@ fn zalo_thread_ensured_upserts_migrates_draft_and_switches_selection_and_failure
                 note_text: "Ưu tiên gửi video".into(),
                 created_at_vn: "12:00 22/12".into(),
             }],
+            has_more: false,
+            next_cursor: None,
+            latest_cursor: None,
+            delivery_updates: HashMap::new(),
         },
     );
 
@@ -2215,6 +2346,10 @@ fn ensure_zalo_generation_fencing_disconnect_cleanup_and_background_upsert() {
             messages: Vec::new(),
             tags: Vec::new(),
             notes: Vec::new(),
+            has_more: false,
+            next_cursor: None,
+            latest_cursor: None,
+            delivery_updates: HashMap::new(),
         },
     );
     harness.apply_event_for_test(
@@ -2256,6 +2391,10 @@ fn ensure_zalo_generation_fencing_disconnect_cleanup_and_background_upsert() {
             messages: Vec::new(),
             tags: Vec::new(),
             notes: Vec::new(),
+            has_more: false,
+            next_cursor: None,
+            latest_cursor: None,
+            delivery_updates: HashMap::new(),
         },
     );
     harness.apply_event_for_test(
@@ -2306,6 +2445,10 @@ fn ensure_zalo_generation_fencing_disconnect_cleanup_and_background_upsert() {
             messages: Vec::new(),
             tags: Vec::new(),
             notes: Vec::new(),
+            has_more: false,
+            next_cursor: None,
+            latest_cursor: None,
+            delivery_updates: HashMap::new(),
         },
     );
     assert!(!harness.is_ensuring_native_zalo(&native_id));
