@@ -29,6 +29,7 @@ pub use citilap_desk::{
     DeskNativeZaloTestHarness,
 };
 mod color_emoji;
+mod extension_ui;
 pub mod i18n;
 pub mod emoji_suggest;
 pub(crate) mod messages;
@@ -466,6 +467,7 @@ mod win32_frameless {
         fn IsWindowVisible(hwnd: usize) -> i32;
         fn IsZoomed(hwnd: usize) -> i32;
         fn ShowWindow(hwnd: usize, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: usize) -> i32;
         fn GetWindowLongW(hwnd: usize, n_index: i32) -> i32;
         fn SetWindowLongW(hwnd: usize, n_index: i32, dw_new_long: i32) -> i32;
         #[cfg(target_pointer_width = "64")]
@@ -1095,6 +1097,16 @@ mod win32_frameless {
             let _ = ShowWindow(hwnd, cmd);
         }
         true
+    }
+
+    pub(super) fn restore_and_focus_window(hwnd: usize) {
+        if !is_valid_window(hwnd) {
+            return;
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
 
     pub(super) fn get_window_rect(hwnd: usize) -> Option<WinRect> {
@@ -2504,6 +2516,10 @@ pub fn format_windows_tray_notification(
     }
 }
 
+fn default_theme_plugin_id() -> String {
+    crate::theme_plugin::DEFAULT_THEME_ID.to_string()
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct AppSettings {
@@ -2530,6 +2546,10 @@ pub(crate) struct AppSettings {
     friend_src_group: bool,
     friend_src_card: bool,
     pub(crate) theme_mode: String, // "light" | "dark" | "system"
+    #[serde(default = "default_theme_plugin_id")]
+    pub(crate) active_theme_id: String,
+    #[serde(default = "settings_default_true")]
+    pub(crate) theme_effects_enabled: bool,
     pub(crate) use_avatar_as_wallpaper: bool,
     pub(crate) font_family: String,
     pub(crate) font_scale: f32,
@@ -2650,6 +2670,8 @@ impl Default for AppSettings {
             friend_src_group: true,
             friend_src_card: true,
             theme_mode: "dark".into(),
+            active_theme_id: default_theme_plugin_id(),
+            theme_effects_enabled: true,
             use_avatar_as_wallpaper: false,
             font_family: "default".into(),
             font_scale: 1.0,
@@ -3264,6 +3286,23 @@ pub struct ZaloGuiApp {
     dark_mode: bool,
     theme_dirty: bool,
     cached_palette: ThemePalette,
+    theme_registry: crate::theme_plugin::ThemeRegistry,
+    extension_state: crate::extension_manifest::ExtensionStateStore,
+    extension_registry: crate::extension_manifest::ExtensionRegistry,
+    extension_host: Option<crate::extension_host::ExtensionHostManager>,
+    extension_events_rx: Receiver<crate::extension_host::HostInboundEvent>,
+    extension_statuses: HashMap<String, crate::extension_host::ExtensionRuntimeStatus>,
+    extension_ui_trees: HashMap<(String, String), crate::extension_host::UiNode>,
+    extension_fields: HashMap<String, HashMap<String, String>>,
+    extension_tab_badges: HashMap<(String, String), u32>,
+    extension_active_tab: Option<(String, String)>,
+    extension_consent_pending: Option<String>,
+    extension_store_index: Option<crate::extension_store::StoreIndex>,
+    extension_store_loading: bool,
+    extension_store_tx: Sender<Result<crate::extension_store::StoreIndex, String>>,
+    extension_store_rx: Receiver<Result<crate::extension_store::StoreIndex, String>>,
+    extension_install_tx: Sender<Result<String, String>>,
+    extension_install_rx: Receiver<Result<String, String>>,
 
     is_logged_in: bool,
     user_name: String,
@@ -3514,7 +3553,7 @@ pub struct ZaloGuiApp {
     #[cfg(windows)]
     windows_tray: Option<windows_tray::Tray>,
     #[cfg(windows)]
-    windows_quit_deadline_secs: Option<f64>,
+    windows_quit_deadline: Option<std::time::Instant>,
     #[cfg(windows)]
     windows_quit_ready: bool,
     settings_modal_open: bool,
@@ -3783,7 +3822,22 @@ impl ZaloGuiApp {
         crate::os_theme::set_change_callback(Box::new(move || repaint_ctx.request_repaint()));
         crate::os_theme::set_system_active(loaded_settings.theme_mode == "system");
         let dark_mode = resolve_dark_mode(&loaded_settings.theme_mode, &cc.egui_ctx);
-        let mut initial_palette = ThemePalette::load_with_custom_override(dark_mode);
+        let theme_registry = crate::theme_plugin::ThemeRegistry::load(std::path::Path::new("themes"));
+        let mut extension_state =
+            crate::extension_manifest::ExtensionStateStore::load(std::path::Path::new("extensions_state.json"));
+        let extension_registry = crate::extension_manifest::ExtensionRegistry::discover(
+            std::path::Path::new("extensions"),
+            std::path::Path::new("themes"),
+            &mut extension_state,
+        );
+        let (ext_ev_tx, extension_events_rx) = channel();
+        let extension_host = crate::extension_host::ExtensionHostManager::new(ext_ev_tx).ok();
+        let (extension_store_tx, extension_store_rx) = channel();
+        let (extension_install_tx, extension_install_rx) = channel();
+        let active_manifest = theme_registry
+            .find_or_default(&loaded_settings.active_theme_id)
+            .map(|e| &e.manifest);
+        let mut initial_palette = ThemePalette::load_for_plugin(dark_mode, active_manifest);
         initial_palette.apply_custom_colors(
             loaded_settings.custom_primary_color.as_deref(),
             loaded_settings.custom_accent_color.as_deref(),
@@ -3890,6 +3944,23 @@ impl ZaloGuiApp {
             dark_mode,
             theme_dirty: false,
             cached_palette: initial_palette,
+            theme_registry,
+            extension_state,
+            extension_registry,
+            extension_host,
+            extension_events_rx,
+            extension_statuses: HashMap::new(),
+            extension_ui_trees: HashMap::new(),
+            extension_fields: HashMap::new(),
+            extension_tab_badges: HashMap::new(),
+            extension_active_tab: None,
+            extension_consent_pending: None,
+            extension_store_index: None,
+            extension_store_loading: false,
+            extension_store_tx,
+            extension_store_rx,
+            extension_install_tx,
+            extension_install_rx,
             is_logged_in,
             user_name,
             user_uin,
@@ -4081,7 +4152,7 @@ impl ZaloGuiApp {
             #[cfg(windows)]
             windows_tray: None,
             #[cfg(windows)]
-            windows_quit_deadline_secs: None,
+            windows_quit_deadline: None,
             #[cfg(windows)]
             windows_quit_ready: false,
             settings_modal_open: false,
@@ -5096,7 +5167,11 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn refresh_cached_palette(&mut self) {
-        let mut pal = ThemePalette::load_with_custom_override(self.dark_mode);
+        let active_manifest = self
+            .theme_registry
+            .find_or_default(&self.settings.active_theme_id)
+            .map(|e| &e.manifest);
+        let mut pal = ThemePalette::load_for_plugin(self.dark_mode, active_manifest);
         pal.apply_custom_colors(
             self.settings.custom_primary_color.as_deref(),
             self.settings.custom_accent_color.as_deref(),
@@ -5104,6 +5179,25 @@ impl ZaloGuiApp {
             self.settings.custom_bubble_in_bg.as_deref(),
         );
         self.cached_palette = pal;
+    }
+
+    /// Return the active plugin's ambient spec and decorative scene elements when effects are enabled.
+    pub(super) fn active_theme_scene(
+        &self,
+    ) -> Option<(
+        &crate::theme_plugin::AmbientSpec,
+        &[crate::theme_plugin::DecorationSpec],
+    )> {
+        if !self.settings.theme_effects_enabled {
+            return None;
+        }
+        let m = &self
+            .theme_registry
+            .find_or_default(&self.settings.active_theme_id)?
+            .manifest;
+        let has_ambient = m.ambient.kind != crate::theme_plugin::AmbientKind::None && m.ambient.density > 0;
+        let has_decor = !m.decorations.is_empty();
+        (has_ambient || has_decor).then_some((&m.ambient, m.decorations.as_slice()))
     }
 
     fn palette(&self) -> ThemePalette {
@@ -6459,9 +6553,67 @@ impl ZaloGuiApp {
             &self.failed_stickers,
             |last_fail| last_fail.elapsed(),
         );
+        while let Ok(ev) = self.extension_events_rx.try_recv() {
+            match ev {
+                crate::extension_host::HostInboundEvent::UiUpdate {
+                    ext_id,
+                    tab_id,
+                    tree,
+                } => {
+                    self.extension_ui_trees.insert((ext_id, tab_id), tree);
+                }
+                crate::extension_host::HostInboundEvent::Toast { message, .. } => {
+                    self.show_toast(message);
+                }
+                crate::extension_host::HostInboundEvent::TabBadge {
+                    ext_id,
+                    tab_id,
+                    count,
+                } => {
+                    if count == 0 {
+                        self.extension_tab_badges.remove(&(ext_id, tab_id));
+                    } else {
+                        self.extension_tab_badges.insert((ext_id, tab_id), count);
+                    }
+                }
+                crate::extension_host::HostInboundEvent::DraftText { text, .. } => {
+                    self.input_message = text;
+                }
+                crate::extension_host::HostInboundEvent::StatusChanged { ext_id, status } => {
+                    self.extension_statuses.insert(ext_id, status);
+                }
+            }
+        }
+        while let Ok(store_res) = self.extension_store_rx.try_recv() {
+            self.extension_store_loading = false;
+            match store_res {
+                Ok(idx) => {
+                    let n = idx.extensions.len();
+                    self.extension_store_index = Some(idx);
+                    self.show_toast(format!("Đã tải kho cộng đồng ({n} tiện ích)"));
+                }
+                Err(e) => self.show_toast(format!("Không tải được kho cộng đồng: {e}")),
+            }
+        }
+        while let Ok(inst_res) = self.extension_install_rx.try_recv() {
+            match inst_res {
+                Ok(name) => {
+                    self.extension_registry = crate::extension_manifest::ExtensionRegistry::discover(
+                        std::path::Path::new("extensions"),
+                        std::path::Path::new("themes"),
+                        &mut self.extension_state,
+                    );
+                    self.theme_registry =
+                        crate::theme_plugin::ThemeRegistry::load(std::path::Path::new("themes"));
+                    self.theme_dirty = true;
+                    self.show_toast(format!("Đã cài đặt tiện ích \"{name}\""));
+                }
+                Err(e) => self.show_toast(format!("Cài đặt tiện ích thất bại: {e}")),
+            }
+        }
         while let Ok(event) = self.event_rx.try_recv() {
             #[cfg(windows)]
-            if self.windows_quit_deadline_secs.is_some()
+            if self.windows_quit_deadline.is_some()
                 && !matches!(&event, GuiEvent::SettingsSaveFailed | GuiEvent::SettingsFlushed)
             {
                 continue;
@@ -10380,6 +10532,16 @@ impl eframe::App for ZaloGuiApp {
         }
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe calls `logic` on every shown frame and on logic-only ticks while the window is
+        // hidden or minimized. Tray actions, second-launch show requests and close requests must
+        // be handled here so they still work while the window is parked or minimized.
+        #[cfg(windows)]
+        self.update_windows_close(ctx);
+        #[cfg(not(windows))]
+        let _ = ctx;
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(target_os = "linux")]
         crate::window_activate::clear_wayland_handles();
@@ -10422,8 +10584,6 @@ impl ZaloGuiApp {
             self.app_locked,
             self.app_lock_config.hide_notifications_when_locked,
         );
-        #[cfg(windows)]
-        self.update_windows_close(ctx);
         if !self.is_parked_in_windows_tray() {
             self.ensure_windows_frameless_subclass(ctx);
         }
@@ -13859,12 +14019,16 @@ impl ZaloGuiApp {
             .as_ref()
             .and_then(windows_tray::Tray::take_action);
         match action {
-            Some(Action::Open) if !self.allow_quit => self.restore_windows_tray(ctx),
+            Some(Action::Open) if !self.allow_quit => {
+                self.restore_windows_tray(ctx);
+                ctx.request_repaint();
+            }
             Some(Action::ExplorerRestarted)
                 if !self.allow_quit
                     && !self.windows_tray.as_ref().is_some_and(windows_tray::Tray::register) =>
             {
                 self.restore_windows_tray(ctx);
+                ctx.request_repaint();
                 self.show_toast("Không thể khôi phục biểu tượng khay hệ thống.");
             }
             _ => {}
@@ -13879,17 +14043,23 @@ impl ZaloGuiApp {
                 if self.app_locked {
                     self.app_lock_ui.focus_requested = true;
                 }
+                let hwnd = self.resolve_windows_hwnd();
+                win32_frameless::restore_and_focus_window(hwnd);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
+            ctx.request_repaint();
         }
 
-        let (close_requested, ctrl_q, now_ui) = ctx.input(|i| {
+        let (close_requested, ctrl_q) = ctx.input(|i| {
             (
                 i.viewport().close_requested(),
-                i.modifiers.ctrl && i.key_pressed(Key::Q),
-                i.time,
+                // Keyboard shortcut uses fresh UI input; ignore stale logic-only state.
+                !self.is_parked_in_windows_tray()
+                    && i.viewport().focused.unwrap_or(false)
+                    && i.modifiers.ctrl
+                    && i.key_pressed(Key::Q),
             )
         });
         let quit = self.allow_quit || action == Some(Action::Quit) || ctrl_q;
@@ -13923,8 +14093,8 @@ impl ZaloGuiApp {
             }
         }
         if self
-            .windows_quit_deadline_secs
-            .is_some_and(|deadline| now_ui >= deadline)
+            .windows_quit_deadline
+            .is_some_and(|deadline| crate::clock::monotonic_now() >= deadline)
         {
             self.finish_windows_quit(ctx);
         }
@@ -13933,7 +14103,7 @@ impl ZaloGuiApp {
     /// Begin Windows app shutdown with best-effort call cleanup and bounded settings flush.
     #[cfg(windows)]
     fn begin_windows_quit(&mut self, ctx: &egui::Context) {
-        if self.windows_quit_deadline_secs.is_some() {
+        if self.windows_quit_deadline.is_some() {
             return;
         }
         self.allow_quit = true;
@@ -13942,10 +14112,9 @@ impl ZaloGuiApp {
         }
         self.settings.save();
         if worker::flush_app_settings() {
-            let timeout_secs = 2.0_f64;
-            let now_ui = ctx.input(|i| i.time);
-            self.windows_quit_deadline_secs = Some(now_ui + timeout_secs);
-            ctx.request_repaint_after(Duration::from_secs_f64(timeout_secs));
+            let timeout = Duration::from_secs(2);
+            self.windows_quit_deadline = Some(crate::clock::monotonic_now() + timeout);
+            ctx.request_repaint_after(timeout);
         } else {
             self.finish_windows_quit(ctx);
         }
@@ -13953,7 +14122,7 @@ impl ZaloGuiApp {
 
     #[cfg(windows)]
     fn finish_windows_quit(&mut self, ctx: &egui::Context) {
-        self.windows_quit_deadline_secs = None;
+        self.windows_quit_deadline = None;
         self.windows_quit_ready = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         ctx.request_repaint();

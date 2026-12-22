@@ -1,0 +1,13 @@
+{
+  "manifest_version": 1,
+  "id": "quick-replies-vi",
+  "name": "Trả lời nhanh Tiếng Việt",
+  "version": "1.0.0",
+  "author": "ctdozlite",
+  "description": "Bộ mẫu trả lời nhanh Tier-1 (0 tiến trình, 0 MB RAM) dùng qua lệnh / trong ô chat.",
+  "tier": "declarative",
+  "permissions": [],
+  "contributes": {
+    "quick_replies": "quick_replies.json"
+  }
+}

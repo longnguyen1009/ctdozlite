@@ -463,12 +463,23 @@ pub fn cancel_scheduled_message(db_path: &str, id: i64) -> Result<bool> {
     cancel_scheduled_message_on(&conn, id)
 }
 
+/// Delete scheduled message `id` while it is still `pending` or `failed`. A `sending` row is
+/// being delivered by the worker and a `sent` row is gone, so both answer `false`.
 pub(crate) fn cancel_scheduled_message_on(conn: &Connection, id: i64) -> Result<bool> {
     let changed = conn.execute(
-        "DELETE FROM scheduled_messages WHERE id = ?1 AND status != 'sent'",
+        "DELETE FROM scheduled_messages WHERE id = ?1 AND status IN ('pending', 'failed')",
         params![id],
     )?;
     Ok(changed > 0)
+}
+
+/// Toast text for the result of [`cancel_scheduled_message`].
+pub fn cancel_result_message(result: &Result<bool>) -> String {
+    match result {
+        Ok(true) => "Đã hủy tin nhắn hẹn giờ".to_string(),
+        Ok(false) => "Tin nhắn hẹn giờ đang được gửi hoặc đã gửi, không thể hủy".to_string(),
+        Err(e) => format!("⚠️ Lỗi hủy tin nhắn hẹn giờ: {e}"),
+    }
 }
 
 /// Atomically claim all scheduled messages whose `deliver_at <= now_ts` and `status = 'pending'`.

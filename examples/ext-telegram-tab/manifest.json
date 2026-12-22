@@ -1,0 +1,29 @@
+{
+  "manifest_version": 1,
+  "id": "telegram-chat",
+  "name": "Telegram Chat (Rust Reference)",
+  "version": "1.0.0",
+  "author": "ctdozlite",
+  "description": "Extension mẫu thuần Rust thêm tab Telegram Chat 2 cột vào thanh bên của ctdozlite.",
+  "tier": "sidecar",
+  "permissions": ["ui.tab", "ui.toast", "storage.local", "network"],
+  "contributes": {
+    "sidebar_tabs": [
+      {
+        "id": "tg-main",
+        "title": "Telegram",
+        "icon": "send"
+      }
+    ],
+    "slash_commands": [
+      {
+        "name": "tg",
+        "description": "Mở nhanh tab Telegram Chat"
+      }
+    ]
+  },
+  "runtime": {
+    "command": "./bin/ext-telegram-tab",
+    "args": []
+  }
+}

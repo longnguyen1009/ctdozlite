@@ -162,25 +162,23 @@ pub fn parse_search_query(raw: &str) -> SearchQuery {
 
 /// SQL of [`MessageStore::list_unread_threads`] with an extra `WHERE` filter and a `LIMIT`
 /// expression, so the one-thread lookup [`MessageStore::unread_thread`] counts exactly the same way.
+///
+/// The preview text and sender are bare columns beside the only `MAX(m.ts)` aggregate, so SQLite
+/// takes them from the newest row of the group, which is always an unread message. Ids compare as
+/// numbers: leading zeros dropped, then length first, then lexicographically.
 macro_rules! unread_threads_sql {
     ($filter:literal, $limit:literal) => {
         concat!(
             "SELECT t.thread_id, COALESCE(t.name, ''), COALESCE(t.is_group, 0), t.last_read_msg_id,
-                    COUNT(m.msg_id), MAX(m.ts),
-                    (SELECT COALESCE(l.text, '') FROM messages l
-                      WHERE l.thread_id = t.thread_id AND l.is_outgoing = 0
-                      ORDER BY l.ts DESC LIMIT 1),
-                    (SELECT COALESCE(l.sender_name, '') FROM messages l
-                      WHERE l.thread_id = t.thread_id AND l.is_outgoing = 0
-                      ORDER BY l.ts DESC LIMIT 1)
+                    COUNT(m.msg_id), MAX(m.ts), COALESCE(m.text, ''), COALESCE(m.sender_name, '')
              FROM threads t
              JOIN messages m ON m.thread_id = t.thread_id
              WHERE t.last_read_msg_id != '' AND t.last_read_msg_id NOT GLOB '*[^0-9]*'
                AND COALESCE(m.is_outgoing, 0) = 0
                AND m.msg_id != '' AND m.msg_id NOT GLOB '*[^0-9]*'
-               AND (length(m.msg_id) > length(t.last_read_msg_id)
-                    OR (length(m.msg_id) = length(t.last_read_msg_id)
-                        AND m.msg_id > t.last_read_msg_id)) ",
+               AND (length(ltrim(m.msg_id, '0')) > length(ltrim(t.last_read_msg_id, '0'))
+                    OR (length(ltrim(m.msg_id, '0')) = length(ltrim(t.last_read_msg_id, '0'))
+                        AND ltrim(m.msg_id, '0') > ltrim(t.last_read_msg_id, '0'))) ",
             $filter,
             " GROUP BY t.thread_id
              ORDER BY MAX(m.ts) DESC

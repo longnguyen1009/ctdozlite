@@ -1,6 +1,10 @@
 //! Shared timestamp presentation in the OS timezone; wire epochs stay unchanged.
 use chrono::{DateTime, Datelike, Local, TimeZone};
 
+pub fn monotonic_now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
 pub fn normalize_ts_ms(ts: i64) -> i64 {
     if ts <= 0 {
         0

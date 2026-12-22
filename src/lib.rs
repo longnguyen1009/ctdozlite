@@ -50,6 +50,14 @@ pub mod proxy_tunnel;
 pub mod socket;
 pub mod storage_manager;
 pub mod store;
+/// Declarative Theme Plugin engine (built-in Christmas, Tet + community `themes/` plugins).
+pub mod theme_plugin;
+/// Unified Chrome/Obsidian-style Extension Manifest, Registry, and CLI validator.
+pub mod extension_manifest;
+/// Cookieless GitHub Community Extension Store client & zip-slip-safe installer.
+pub mod extension_store;
+/// Pure-Rust async JSON-RPC 2.0 Sidecar Host & `UiNode` protocol for Tier-2 extensions.
+pub mod extension_host;
 /// Pure Sync V2 protobuf decoder, message/conversation normalizer, and bounded decompression.
 pub mod sync_proto;
 /// Typed, `sync_id`-keyed Sync V2 session state machine and Idle/Active timer engine.

@@ -1,0 +1,12 @@
+[
+  {
+    "trigger": "/busy",
+    "label": "Đang bận",
+    "text": "Hiện mình đang bận một chút, sẽ phản hồi lại ngay nhé!"
+  },
+  {
+    "trigger": "/ok",
+    "label": "Đã nhận",
+    "text": "Mình đã nhận thông tin rồi nhé, cảm ơn bạn!"
+  }
+]

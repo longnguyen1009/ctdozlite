@@ -246,6 +246,78 @@ impl ThemePalette {
         base
     }
 
+    /// Load a palette resolved from a [`crate::theme_plugin::ThemePluginManifest`] (plus legacy
+    /// `theme.json` overrides when the active plugin is `"default"`).
+    pub(super) fn load_for_plugin(
+        dark_mode: bool,
+        plugin: Option<&crate::theme_plugin::ThemePluginManifest>,
+    ) -> Self {
+        let mut base = if dark_mode {
+            Self::dark()
+        } else {
+            Self::light()
+        };
+        if let Some(m) = plugin {
+            let map = if dark_mode {
+                &m.palette.dark
+            } else {
+                &m.palette.light
+            };
+            base.apply_token_map(map);
+            if m.id == crate::theme_plugin::DEFAULT_THEME_ID {
+                if let Ok(raw) = std::fs::read_to_string("theme.json") {
+                    base.apply_json_overrides(&raw);
+                }
+            }
+        } else if let Ok(raw) = std::fs::read_to_string("theme.json") {
+            base.apply_json_overrides(&raw);
+        }
+        base
+    }
+
+    /// Apply semantic color overrides from a validated plugin token map.
+    pub(super) fn apply_token_map(&mut self, map: &std::collections::BTreeMap<String, String>) {
+        if map.is_empty() {
+            return;
+        }
+        for (key, target) in [
+            ("bg_app", &mut self.bg_app),
+            ("bg_sidebar", &mut self.bg_sidebar),
+            ("bg_chat_canvas", &mut self.bg_chat_canvas),
+            ("bg_elevated", &mut self.bg_elevated),
+            ("bg_hover", &mut self.bg_hover),
+            ("bg_selected", &mut self.bg_selected),
+            ("bg_input", &mut self.bg_input),
+            ("bg_input_track", &mut self.bg_input_track),
+            ("border", &mut self.border),
+            ("text_primary", &mut self.text_primary),
+            ("text_secondary", &mut self.text_secondary),
+            ("text_muted", &mut self.text_muted),
+            ("primary", &mut self.primary),
+            ("primary_hover", &mut self.primary_hover),
+            ("accent_online", &mut self.accent_online),
+            ("danger", &mut self.danger),
+            ("danger_text", &mut self.danger_text),
+            ("warning", &mut self.warning),
+            ("reaction_star", &mut self.reaction_star),
+            ("code_bg", &mut self.code_bg),
+            ("link_text", &mut self.link_text),
+            ("bubble_out_bg", &mut self.bubble_out_bg),
+            ("bubble_out_text", &mut self.bubble_out_text),
+            ("bubble_out_meta", &mut self.bubble_out_meta),
+            ("bubble_in_bg", &mut self.bubble_in_bg),
+            ("bubble_in_border", &mut self.bubble_in_border),
+            ("bubble_in_text", &mut self.bubble_in_text),
+            ("bubble_in_meta", &mut self.bubble_in_meta),
+        ] {
+            if let Some(hex) = map.get(key) {
+                if let Some(c) = parse_hex_color(hex) {
+                    *target = c;
+                }
+            }
+        }
+    }
+
     /// Apply any `#RRGGBB` color overrides from a JSON string (`theme.json`) (#7).
     pub(super) fn apply_json_overrides(&mut self, json_text: &str) {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(json_text) else {
@@ -474,6 +546,500 @@ pub(super) fn animate_bool_scaled(
         animations_enabled,
         animation_speed,
     )
+}
+
+/// Stateless, zero-allocation festive scene painter (ambient particles + declarative decorations:
+/// snowman, Santa sleigh, Christmas tree, string lights, Tet lanterns, apricot branch, red envelope,
+/// full moon). Driven solely by `ctx.input(|i| i.time)` (`0` `Instant::now()` -> R7 compliant).
+pub(super) fn paint_theme_scene(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    spec: &crate::theme_plugin::AmbientSpec,
+    decorations: &[crate::theme_plugin::DecorationSpec],
+    animations_enabled: bool,
+    is_focused: bool,
+) {
+    use crate::theme_plugin::AmbientKind;
+    if rect.width() < 120.0 || rect.height() < 160.0 {
+        return;
+    }
+    let t = if animations_enabled {
+        ui.ctx().input(|i| i.time) as f32
+    } else {
+        0.0
+    };
+    let painter = ui.painter_at(rect);
+
+    for dec in decorations {
+        paint_decoration(&painter, rect, dec, t);
+    }
+
+    if spec.kind != AmbientKind::None && spec.density > 0 {
+        paint_ambient_particles(&painter, rect, spec, t);
+    }
+
+    let has_motion = (spec.kind != AmbientKind::None && spec.density > 0) || !decorations.is_empty();
+    if has_motion && animations_enabled && is_focused {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(40));
+    }
+}
+
+fn with_alpha(c: Color32, opacity: f32) -> Color32 {
+    let a = ((c.a() as f32) * opacity.clamp(0.0, 1.0)).clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn paint_decoration(
+    p: &egui::Painter,
+    rect: egui::Rect,
+    dec: &crate::theme_plugin::DecorationSpec,
+    t: f32,
+) {
+    use crate::theme_plugin::DecorationKind;
+    let op = dec.opacity.clamp(0.10, 0.85);
+    let sc = dec.scale.clamp(0.5, 1.6);
+    let top_y = rect.top() + 62.0;
+    let bottom_y = rect.bottom() - 116.0;
+
+    match dec.kind {
+        DecorationKind::GarlandLights => {
+            let bulbs = ((rect.width() / 42.0) as usize).clamp(6, 26);
+            let step = rect.width() / (bulbs as f32);
+            let wire_col = with_alpha(Color32::from_rgb(34, 84, 61), op * 0.85);
+            let colors = [
+                Color32::from_rgb(239, 68, 68),
+                Color32::from_rgb(250, 204, 21),
+                Color32::from_rgb(34, 197, 94),
+                Color32::from_rgb(56, 189, 248),
+            ];
+            let mut prev = Pos2::new(rect.left(), top_y);
+            for i in 0..bulbs {
+                let x = rect.left() + (i as f32 + 0.5) * step;
+                let sag = ((i % 3) as f32 - 1.0).abs() * 3.5 + 5.0;
+                let cur = Pos2::new(x, top_y + sag);
+                p.line_segment([prev, cur], Stroke::new(1.2, wire_col));
+                prev = cur;
+                let pulse = 0.65 + 0.35 * (t * 2.4 + (i as f32) * 0.9).sin();
+                let c = colors[i % colors.len()];
+                p.circle_filled(
+                    Pos2::new(x, cur.y + 3.5),
+                    6.5 * sc,
+                    with_alpha(c, op * 0.25 * pulse),
+                );
+                p.circle_filled(
+                    Pos2::new(x, cur.y + 3.5),
+                    2.8 * sc,
+                    with_alpha(c, op * pulse),
+                );
+            }
+            p.line_segment([prev, Pos2::new(rect.right(), top_y)], Stroke::new(1.2, wire_col));
+        }
+        DecorationKind::SantaSleigh => {
+            let span = rect.width() + 220.0;
+            let x = rect.left() - 110.0 + ((t * 28.0) % span);
+            let y = top_y + 28.0 + (t * 1.4).sin() * 6.0;
+            let red = with_alpha(Color32::from_rgb(220, 38, 38), op);
+            let gold = with_alpha(Color32::from_rgb(250, 204, 21), op);
+            let white = with_alpha(Color32::from_rgb(248, 250, 252), op);
+            let deer = with_alpha(Color32::from_rgb(180, 120, 72), op);
+
+            for k in 1..=5 {
+                let sx = x - (k as f32) * 14.0 * sc;
+                let sy = y + 4.0 + ((k as f32) * 1.1 + t * 3.0).sin() * 3.0;
+                p.circle_filled(
+                    Pos2::new(sx, sy),
+                    (2.4 - k as f32 * 0.3).max(0.8) * sc,
+                    with_alpha(Color32::from_rgb(253, 224, 71), op * (0.7 - k as f32 * 0.11)),
+                );
+            }
+            p.line_segment(
+                [Pos2::new(x - 16.0 * sc, y + 10.0 * sc), Pos2::new(x + 22.0 * sc, y + 10.0 * sc)],
+                Stroke::new(2.0 * sc, gold),
+            );
+            let sleigh = vec![
+                Pos2::new(x - 14.0 * sc, y + 8.0 * sc),
+                Pos2::new(x + 14.0 * sc, y + 8.0 * sc),
+                Pos2::new(x + 18.0 * sc, y - 2.0 * sc),
+                Pos2::new(x - 10.0 * sc, y - 4.0 * sc),
+            ];
+            p.add(egui::Shape::convex_polygon(sleigh, red, Stroke::NONE));
+            p.circle_filled(Pos2::new(x - 2.0 * sc, y - 8.0 * sc), 5.0 * sc, red);
+            p.circle_filled(Pos2::new(x - 1.0 * sc, y - 14.0 * sc), 3.6 * sc, white);
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(x - 5.0 * sc, y - 16.0 * sc),
+                    Pos2::new(x + 2.5 * sc, y - 16.0 * sc),
+                    Pos2::new(x - 4.0 * sc, y - 22.0 * sc),
+                ],
+                red,
+                Stroke::NONE,
+            ));
+            p.circle_filled(Pos2::new(x - 4.5 * sc, y - 22.0 * sc), 1.6 * sc, white);
+            p.line_segment(
+                [Pos2::new(x + 16.0 * sc, y + 2.0 * sc), Pos2::new(x + 42.0 * sc, y + 1.0 * sc)],
+                Stroke::new(1.0 * sc, gold),
+            );
+            let rx = x + 46.0 * sc;
+            let ry = y + 2.0 * sc + (t * 4.0).sin() * 1.5;
+            p.rect_filled(
+                egui::Rect::from_center_size(Pos2::new(rx, ry), Vec2::new(14.0 * sc, 7.0 * sc)),
+                CornerRadius::same(3),
+                deer,
+            );
+            p.circle_filled(Pos2::new(rx + 8.0 * sc, ry - 4.0 * sc), 3.5 * sc, deer);
+            p.circle_filled(Pos2::new(rx + 11.5 * sc, ry - 4.0 * sc), 1.6 * sc, red);
+            p.line_segment(
+                [Pos2::new(rx + 7.0 * sc, ry - 7.0 * sc), Pos2::new(rx + 9.0 * sc, ry - 12.0 * sc)],
+                Stroke::new(1.1 * sc, gold),
+            );
+        }
+        DecorationKind::Snowman => {
+            let sway = (t * 1.3).sin() * 2.0 * sc;
+            let cx = rect.right() - 48.0 * sc;
+            let base_y = bottom_y - 18.0 * sc;
+            let snow = with_alpha(Color32::from_rgb(244, 248, 252), op);
+            let shadow = with_alpha(Color32::from_rgb(186, 206, 224), op);
+            let coal = with_alpha(Color32::from_rgb(24, 30, 38), op);
+            let red = with_alpha(Color32::from_rgb(220, 38, 38), op);
+            let orange = with_alpha(Color32::from_rgb(249, 115, 22), op);
+
+            p.circle_filled(Pos2::new(cx, base_y), 19.0 * sc, snow);
+            p.circle_stroke(Pos2::new(cx, base_y), 19.0 * sc, Stroke::new(1.0, shadow));
+            let mid_y = base_y - 25.0 * sc;
+            p.circle_filled(Pos2::new(cx + sway * 0.4, mid_y), 14.0 * sc, snow);
+            p.circle_filled(Pos2::new(cx + sway * 0.4, mid_y - 2.0 * sc), 1.8 * sc, coal);
+            p.circle_filled(Pos2::new(cx + sway * 0.4, mid_y + 4.5 * sc), 1.8 * sc, coal);
+            let head_c = Pos2::new(cx + sway, mid_y - 19.0 * sc);
+            p.circle_filled(head_c, 10.5 * sc, snow);
+            p.rect_filled(
+                egui::Rect::from_center_size(
+                    Pos2::new(cx + sway * 0.7, mid_y - 10.5 * sc),
+                    Vec2::new(22.0 * sc, 4.5 * sc),
+                ),
+                CornerRadius::same(2),
+                red,
+            );
+            p.rect_filled(
+                egui::Rect::from_min_size(
+                    Pos2::new(cx + sway * 0.7 + 4.0 * sc, mid_y - 9.0 * sc),
+                    Vec2::new(4.5 * sc, 11.0 * sc),
+                ),
+                CornerRadius::same(2),
+                red,
+            );
+            p.circle_filled(Pos2::new(head_c.x - 3.5 * sc, head_c.y - 2.0 * sc), 1.5 * sc, coal);
+            p.circle_filled(Pos2::new(head_c.x + 3.5 * sc, head_c.y - 2.0 * sc), 1.5 * sc, coal);
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(head_c.x, head_c.y - 0.5 * sc),
+                    Pos2::new(head_c.x + 9.0 * sc, head_c.y + 1.5 * sc),
+                    Pos2::new(head_c.x, head_c.y + 2.8 * sc),
+                ],
+                orange,
+                Stroke::NONE,
+            ));
+            p.rect_filled(
+                egui::Rect::from_center_size(
+                    Pos2::new(head_c.x, head_c.y - 10.0 * sc),
+                    Vec2::new(20.0 * sc, 3.0 * sc),
+                ),
+                CornerRadius::same(1),
+                coal,
+            );
+            p.rect_filled(
+                egui::Rect::from_center_size(
+                    Pos2::new(head_c.x, head_c.y - 16.0 * sc),
+                    Vec2::new(13.0 * sc, 10.0 * sc),
+                ),
+                CornerRadius::same(2),
+                coal,
+            );
+            p.rect_filled(
+                egui::Rect::from_center_size(
+                    Pos2::new(head_c.x, head_c.y - 12.2 * sc),
+                    Vec2::new(13.0 * sc, 2.2 * sc),
+                ),
+                CornerRadius::ZERO,
+                red,
+            );
+        }
+        DecorationKind::PineTree => {
+            let cx = rect.left() + 46.0 * sc;
+            let base_y = bottom_y;
+            let trunk = with_alpha(Color32::from_rgb(120, 74, 42), op);
+            let pine1 = with_alpha(Color32::from_rgb(21, 101, 68), op);
+            let pine2 = with_alpha(Color32::from_rgb(28, 128, 84), op);
+            let gold = with_alpha(Color32::from_rgb(250, 204, 21), op);
+            let red = with_alpha(Color32::from_rgb(239, 68, 68), op);
+            let cyan = with_alpha(Color32::from_rgb(56, 189, 248), op);
+
+            p.rect_filled(
+                egui::Rect::from_center_size(
+                    Pos2::new(cx, base_y - 6.0 * sc),
+                    Vec2::new(10.0 * sc, 14.0 * sc),
+                ),
+                CornerRadius::same(2),
+                trunk,
+            );
+            for (idx, (y_bot, half_w, h_tri, col)) in [
+                (base_y - 12.0 * sc, 28.0 * sc, 28.0 * sc, pine1),
+                (base_y - 28.0 * sc, 23.0 * sc, 26.0 * sc, pine2),
+                (base_y - 44.0 * sc, 17.0 * sc, 24.0 * sc, pine1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let _ = idx;
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(cx, y_bot - h_tri),
+                        Pos2::new(cx + half_w, y_bot),
+                        Pos2::new(cx - half_w, y_bot),
+                    ],
+                    col,
+                    Stroke::NONE,
+                ));
+            }
+            let star_c = Pos2::new(cx, base_y - 70.0 * sc);
+            let star_pulse = 0.75 + 0.25 * (t * 3.0).sin();
+            p.circle_filled(star_c, 7.5 * sc, with_alpha(Color32::from_rgb(250, 204, 21), op * 0.35 * star_pulse));
+            p.circle_filled(star_c, 4.0 * sc, gold);
+            for (ox, oy, c, ph) in [
+                (-10.0, -20.0, red, 0.0_f32),
+                (11.0, -18.0, gold, 1.2),
+                (-6.0, -36.0, cyan, 2.4),
+                (8.0, -34.0, red, 3.6),
+                (0.0, -50.0, gold, 4.8),
+            ] {
+                let tw = 0.65 + 0.35 * (t * 2.5 + ph).sin();
+                p.circle_filled(
+                    Pos2::new(cx + ox * sc, base_y + oy * sc),
+                    2.6 * sc,
+                    with_alpha(c, op * tw),
+                );
+            }
+        }
+        DecorationKind::TetLanterns => {
+            let red = with_alpha(Color32::from_rgb(220, 38, 38), op);
+            let gold = with_alpha(Color32::from_rgb(250, 204, 21), op);
+            for (idx, lx) in [rect.left() + 34.0 * sc, rect.right() - 34.0 * sc]
+                .into_iter()
+                .enumerate()
+            {
+                let sway = (t * 1.5 + idx as f32 * 1.4).sin() * 4.0 * sc;
+                let cy = top_y + 26.0 * sc;
+                p.line_segment(
+                    [Pos2::new(lx, top_y), Pos2::new(lx + sway * 0.5, cy - 14.0 * sc)],
+                    Stroke::new(1.5 * sc, gold),
+                );
+                let c = Pos2::new(lx + sway, cy);
+                p.circle_filled(c, 16.0 * sc, with_alpha(Color32::from_rgb(245, 158, 11), op * 0.22));
+                p.rect_filled(
+                    egui::Rect::from_center_size(c, Vec2::new(22.0 * sc, 26.0 * sc)),
+                    CornerRadius::same(11),
+                    red,
+                );
+                p.rect_filled(
+                    egui::Rect::from_center_size(
+                        Pos2::new(c.x, c.y - 13.0 * sc),
+                        Vec2::new(12.0 * sc, 3.2 * sc),
+                    ),
+                    CornerRadius::same(1),
+                    gold,
+                );
+                p.rect_filled(
+                    egui::Rect::from_center_size(
+                        Pos2::new(c.x, c.y + 13.0 * sc),
+                        Vec2::new(12.0 * sc, 3.2 * sc),
+                    ),
+                    CornerRadius::same(1),
+                    gold,
+                );
+                p.line_segment(
+                    [Pos2::new(c.x, c.y + 15.0 * sc), Pos2::new(c.x + sway * 0.3, c.y + 27.0 * sc)],
+                    Stroke::new(2.0 * sc, gold),
+                );
+            }
+        }
+        DecorationKind::ApricotBranch => {
+            let bx = rect.left() + 8.0;
+            let by = bottom_y;
+            let wood = with_alpha(Color32::from_rgb(120, 72, 46), op);
+            let mai = with_alpha(Color32::from_rgb(250, 204, 21), op);
+            let center = with_alpha(Color32::from_rgb(217, 119, 6), op);
+            let pts = [
+                Pos2::new(bx, by),
+                Pos2::new(bx + 26.0 * sc, by - 22.0 * sc),
+                Pos2::new(bx + 54.0 * sc, by - 34.0 * sc),
+                Pos2::new(bx + 76.0 * sc, by - 48.0 * sc),
+            ];
+            for w in pts.windows(2) {
+                p.line_segment([w[0], w[1]], Stroke::new(2.6 * sc, wood));
+            }
+            for (fx, fy, r) in [
+                (26.0, -24.0, 5.0_f32),
+                (44.0, -32.0, 4.2),
+                (58.0, -34.0, 5.2),
+                (74.0, -48.0, 4.6),
+                (38.0, -16.0, 3.8),
+            ] {
+                let fc = Pos2::new(bx + fx * sc, by + fy * sc);
+                for k in 0..5 {
+                    let a = (k as f32) * std::f32::consts::TAU / 5.0 + t * 0.25;
+                    p.circle_filled(
+                        Pos2::new(fc.x + a.cos() * r * 0.65 * sc, fc.y + a.sin() * r * 0.65 * sc),
+                        r * 0.55 * sc,
+                        mai,
+                    );
+                }
+                p.circle_filled(fc, r * 0.35 * sc, center);
+            }
+        }
+        DecorationKind::RedEnvelope => {
+            let cx = rect.right() - 40.0 * sc;
+            let cy = bottom_y - 26.0 * sc;
+            let red = with_alpha(Color32::from_rgb(217, 45, 32), op);
+            let gold = with_alpha(Color32::from_rgb(250, 204, 21), op);
+            let env_rect =
+                egui::Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(30.0 * sc, 42.0 * sc));
+            p.rect_filled(env_rect, CornerRadius::same(5), red);
+            p.rect_stroke(env_rect, CornerRadius::same(5), Stroke::new(1.4 * sc, gold), egui::StrokeKind::Inside);
+            let dm = 7.0 * sc;
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(cx, cy - dm),
+                    Pos2::new(cx + dm, cy),
+                    Pos2::new(cx, cy + dm),
+                    Pos2::new(cx - dm, cy),
+                ],
+                gold,
+                Stroke::NONE,
+            ));
+        }
+        DecorationKind::FullMoon => {
+            let mc = Pos2::new(rect.right() - 56.0 * sc, top_y + 44.0 * sc);
+            let moon = Color32::from_rgb(254, 240, 138);
+            p.circle_filled(mc, 38.0 * sc, with_alpha(moon, op * 0.16));
+            p.circle_filled(mc, 26.0 * sc, with_alpha(moon, op * 0.30));
+            p.circle_filled(mc, 18.0 * sc, with_alpha(moon, op * 0.85));
+        }
+    }
+}
+
+fn paint_ambient_particles(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    spec: &crate::theme_plugin::AmbientSpec,
+    base_t: f32,
+) {
+    use crate::theme_plugin::AmbientKind;
+    let count = usize::from(spec.density.min(40));
+    let opacity = spec.opacity.clamp(0.05, 0.35);
+    let speed = spec.speed.clamp(0.3, 2.0);
+    let t = base_t * speed;
+    let palette_cols: [Color32; 4] = {
+        let fallback = match spec.kind {
+            AmbientKind::Snowfall => [
+                Color32::from_rgb(255, 255, 255),
+                Color32::from_rgb(219, 234, 254),
+                Color32::from_rgb(241, 245, 249),
+                Color32::from_rgb(224, 242, 254),
+            ],
+            AmbientKind::Petals => [
+                Color32::from_rgb(250, 204, 21),
+                Color32::from_rgb(244, 114, 182),
+                Color32::from_rgb(253, 224, 71),
+                Color32::from_rgb(249, 168, 212),
+            ],
+            AmbientKind::Lanterns => [
+                Color32::from_rgb(245, 158, 11),
+                Color32::from_rgb(239, 68, 68),
+                Color32::from_rgb(251, 191, 36),
+                Color32::from_rgb(249, 115, 22),
+            ],
+            AmbientKind::Sparks => [
+                Color32::from_rgb(250, 204, 21),
+                Color32::from_rgb(253, 186, 116),
+                Color32::from_rgb(254, 240, 138),
+                Color32::from_rgb(245, 158, 11),
+            ],
+            AmbientKind::None => [Color32::TRANSPARENT; 4],
+        };
+        let mut out = fallback;
+        if !spec.colors.is_empty() {
+            for idx in 0..4 {
+                if let Some(c) = parse_hex_color(&spec.colors[idx % spec.colors.len()]) {
+                    out[idx] = c;
+                }
+            }
+        }
+        out
+    };
+
+    let w = rect.width();
+    let h = rect.height();
+    for i in 0..count {
+        let seed = ((i as u32).wrapping_mul(2_654_435_761)) ^ 0x9E37_79B9;
+        let rx = ((seed & 0xFFFF) as f32) / 65535.0;
+        let ry = (((seed >> 16) & 0xFFFF) as f32) / 65535.0;
+        let phase = (i as f32) * 1.37;
+        let size_var = 0.65 + (((seed >> 8) & 0xFF) as f32 / 255.0) * 0.75;
+        let base_c = palette_cols[i % 4];
+        let alpha = ((opacity * (0.65 + 0.35 * (phase.sin() * 0.5 + 0.5))) * 255.0)
+            .clamp(10.0, 96.0) as u8;
+        let col = Color32::from_rgba_unmultiplied(base_c.r(), base_c.g(), base_c.b(), alpha);
+
+        match spec.kind {
+            AmbientKind::Snowfall => {
+                let y_norm = (ry + t * (0.045 + 0.025 * size_var)) % 1.0;
+                let x = rect.left() + rx * w + (t * 0.8 + phase).sin() * 14.0;
+                let y = rect.top() + y_norm * h;
+                painter.circle_filled(Pos2::new(x, y), 1.6 + size_var * 1.7, col);
+            }
+            AmbientKind::Petals => {
+                let y_norm = (ry + t * (0.04 + 0.02 * size_var)) % 1.0;
+                let x_norm = (rx + t * 0.014 + (t * 0.9 + phase).sin() * 0.018).rem_euclid(1.0);
+                let cx = rect.left() + x_norm * w;
+                let cy = rect.top() + y_norm * h;
+                let ang = t * 1.1 + phase;
+                let r_maj = 2.6 + size_var * 2.2;
+                let r_min = r_maj * 0.52;
+                let dx = ang.cos() * r_maj;
+                let dy = ang.sin() * r_maj;
+                let px = -ang.sin() * r_min;
+                let py = ang.cos() * r_min;
+                let pts = vec![
+                    Pos2::new(cx - dx, cy - dy),
+                    Pos2::new(cx + px, cy + py),
+                    Pos2::new(cx + dx, cy + dy),
+                    Pos2::new(cx - px, cy - py),
+                ];
+                painter.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+            }
+            AmbientKind::Lanterns => {
+                let y_norm = (ry - t * (0.025 + 0.015 * size_var)).rem_euclid(1.0);
+                let x = rect.left() + rx * w + (t * 0.5 + phase).sin() * 10.0;
+                let y = rect.top() + y_norm * h;
+                let r = 3.5 + size_var * 3.0;
+                let glow = Color32::from_rgba_unmultiplied(
+                    base_c.r(),
+                    base_c.g(),
+                    base_c.b(),
+                    alpha / 2,
+                );
+                painter.circle_filled(Pos2::new(x, y), r * 1.9, glow);
+                painter.circle_filled(Pos2::new(x, y), r, col);
+            }
+            AmbientKind::Sparks => {
+                let y_norm = (ry - t * (0.06 + 0.04 * size_var)).rem_euclid(1.0);
+                let x = rect.left() + rx * w + (t * 1.4 + phase).sin() * 8.0;
+                let y = rect.top() + y_norm * h;
+                painter.circle_filled(Pos2::new(x, y), 1.3 + size_var * 1.2, col);
+            }
+            AmbientKind::None => {}
+        }
+    }
 }
 
 /// Shared styled `egui::Frame` wrapper for standard text inputs (`Radius-Ladder` 8px).

@@ -1,0 +1,9 @@
+[package]
+name = "ext-telegram-tab"
+version = "1.0.0"
+edition = "2021"
+description = "Reference pure-Rust Tier-2 sidecar extension adding a Telegram Chat tab to ctdozlite"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

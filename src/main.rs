@@ -33,6 +33,31 @@ fn main() -> Result<()> {
         println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if let Some(pos) = args.iter().position(|a| a == "--validate-extension") {
+        let Some(dir_arg) = args.get(pos + 1) else {
+            eprintln!("Usage: ctdozlite --validate-extension <extension-dir>");
+            std::process::exit(2);
+        };
+        match zalo_rust::extension_manifest::validate_extension_dir(std::path::Path::new(dir_arg)) {
+            Ok(rep) => {
+                println!(
+                    "PASS: extension '{}' ({}) [{:?}]",
+                    rep.id, rep.name, rep.tier
+                );
+                for w in &rep.warnings {
+                    println!("  WARN: {w}");
+                }
+                return Ok(());
+            }
+            Err(errs) => {
+                eprintln!("FAIL: extension validation failed:");
+                for e in &errs {
+                    eprintln!("  - {e}");
+                }
+                std::process::exit(1);
+            }
+        }
+    }
     if args.iter().any(|a| a == "--check-update") {
         return run_async(async {
             match gui::check_github_release_cli().await {

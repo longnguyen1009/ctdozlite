@@ -963,9 +963,9 @@ async fn execute_tool_call(
                 return reject;
             }
             let s = session.lock().await.clone();
-            if s.login.is_none() {
+            let Some(account) = s.login.as_ref().map(|login| login.uin.clone()) else {
                 return (400, json!({ "error": "Chưa đăng nhập phiên Zalo" }));
-            }
+            };
             let explicit_msg = args
                 .get("msg_id")
                 .and_then(Value::as_str)
@@ -980,7 +980,7 @@ async fn execute_tool_call(
             }
             let lookup_tid = tid.to_owned();
             let latest = match with_history(
-                session_account(session).await,
+                account.clone(),
                 db_path,
                 HistoryAccess::ReadMessages,
                 move |store, _| store.latest_server_message(&lookup_tid),
@@ -1003,12 +1003,17 @@ async fn execute_tool_call(
                 .or_else(|| latest.as_ref().map(|(_, group)| *group))
                 .unwrap_or(false);
             let seen_blocked = crate::session::privacy_blocker_state().2;
-            if let Err(error) = chat::send_seen_v2(&s, tid, is_group, &msg_id).await {
-                return (502, json!({ "error": format!("Gửi xác nhận đã xem thất bại: {error}") }));
+            if !seen_blocked {
+                let receipt = chat::send_seen_v2(&s, tid, is_group, &msg_id)
+                    .await
+                    .and_then(Session::check_api_error);
+                if let Err(error) = receipt {
+                    return (502, json!({ "error": format!("Gửi xác nhận đã xem thất bại: {error}") }));
+                }
             }
             let (store_tid, store_msg) = (tid.to_owned(), msg_id.clone());
             let saved = with_history(
-                session_account(session).await,
+                account,
                 db_path,
                 HistoryAccess::WriteMessages,
                 move |store, _| store.set_thread_read(&store_tid, &store_msg),

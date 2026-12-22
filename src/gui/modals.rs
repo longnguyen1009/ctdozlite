@@ -4954,6 +4954,436 @@ impl ZaloGuiApp {
                                             settings_section_header(
                                                 ui,
                                                 inner_w,
+                                                "Chủ đề theo mùa & Theme Plugin",
+                                                Some("Hỗ trợ Giáng Sinh, Tết và tự thêm plugin JSON trong thư mục themes/"),
+                                                None,
+                                                pal,
+                                            );
+                                            settings_card_frame(pal).show(ui, |ui| {
+                                                ui.set_min_width(card_w);
+                                                ui.set_max_width(card_w);
+                                                let mut picked_theme_id: Option<(String, String)> = None;
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                                                    let pcard_w = ((card_w - 20.0) / 3.0).clamp(130.0, 210.0);
+                                                    for entry in &self.theme_registry.plugins {
+                                                        let is_sel = self.settings.active_theme_id == entry.manifest.id;
+                                                        let (rect, resp) = ui.allocate_exact_size(
+                                                            Vec2::new(pcard_w, 72.0),
+                                                            Sense::click(),
+                                                        );
+                                                        let fill = if is_sel {
+                                                            pal.soft_tint(pal.primary)
+                                                        } else if resp.hovered() {
+                                                            pal.bg_hover
+                                                        } else {
+                                                            pal.bg_input
+                                                        };
+                                                        let stroke = Stroke::new(
+                                                            if is_sel { 1.8_f32 } else { 1.0_f32 },
+                                                            if is_sel { pal.primary } else { pal.border },
+                                                        );
+                                                        ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
+                                                        ui.painter().rect_stroke(
+                                                            rect,
+                                                            CornerRadius::same(10),
+                                                            stroke,
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                        let mut dot_x = rect.left() + 14.0;
+                                                        let dot_y = rect.top() + 18.0;
+                                                        for hex in entry.manifest.preview_colors.iter().take(3) {
+                                                            let c = parse_hex_color(hex).unwrap_or(pal.primary);
+                                                            ui.painter().circle_filled(Pos2::new(dot_x, dot_y), 6.0, c);
+                                                            ui.painter().circle_stroke(
+                                                                Pos2::new(dot_x, dot_y),
+                                                                6.0,
+                                                                Stroke::new(0.8_f32, pal.border),
+                                                            );
+                                                            dot_x += 16.0;
+                                                        }
+                                                        let badge = if entry.builtin { "Tích hợp" } else { "Plugin" };
+                                                        ui.painter().text(
+                                                            Pos2::new(rect.right() - 10.0, dot_y),
+                                                            egui::Align2::RIGHT_CENTER,
+                                                            badge,
+                                                            FontId::proportional(10.0),
+                                                            pal.text_muted,
+                                                        );
+                                                        ui.painter().text(
+                                                            Pos2::new(rect.left() + 10.0, rect.top() + 40.0),
+                                                            egui::Align2::LEFT_CENTER,
+                                                            truncate_chars(&entry.manifest.name, 20),
+                                                            FontId::new(13.0, font_family_semibold()),
+                                                            if is_sel { pal.primary_hover } else { pal.text_primary },
+                                                        );
+                                                        let sub = if entry.manifest.description.is_empty() {
+                                                            entry.manifest.id.as_str()
+                                                        } else {
+                                                            entry.manifest.description.as_str()
+                                                        };
+                                                        ui.painter().text(
+                                                            Pos2::new(rect.left() + 10.0, rect.top() + 58.0),
+                                                            egui::Align2::LEFT_CENTER,
+                                                            truncate_chars(sub, 24),
+                                                            FontId::proportional(10.5),
+                                                            pal.text_secondary,
+                                                        );
+                                                        let tip = if entry.manifest.description.is_empty() {
+                                                            entry.manifest.name.clone()
+                                                        } else {
+                                                            format!(
+                                                                "{} ({})\n{}",
+                                                                entry.manifest.name,
+                                                                entry.manifest.author,
+                                                                entry.manifest.description
+                                                            )
+                                                        };
+                                                        if resp
+                                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                                            .on_hover_text(tip)
+                                                            .clicked()
+                                                        {
+                                                            picked_theme_id = Some((
+                                                                entry.manifest.id.clone(),
+                                                                entry.manifest.name.clone(),
+                                                            ));
+                                                        }
+                                                    }
+                                                });
+                                                if let Some((tid, tname)) = picked_theme_id {
+                                                    self.settings.active_theme_id = tid;
+                                                    self.settings.custom_primary_color = None;
+                                                    self.settings.custom_accent_color = None;
+                                                    self.settings.custom_bubble_out_bg = None;
+                                                    self.settings.custom_bubble_in_bg = None;
+                                                    self.theme_dirty = true;
+                                                    self.settings.save();
+                                                    self.show_toast(format!("Đã áp dụng chủ đề \"{tname}\""));
+                                                }
+                                                ui.add_space(10.0);
+                                                let prev_fx = self.settings.theme_effects_enabled;
+                                                settings_toggle_row(
+                                                    ui,
+                                                    card_w,
+                                                    "Hiệu ứng nền theo mùa (tuyết rơi, hoa mai/đào…)",
+                                                    Some("Tự dừng khi cửa sổ ẩn hoặc tắt chuyển động (0% CPU nền)"),
+                                                    &mut self.settings.theme_effects_enabled,
+                                                    pal,
+                                                );
+                                                if self.settings.theme_effects_enabled != prev_fx {
+                                                    self.settings.save();
+                                                }
+                                                ui.add_space(8.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                                    if settings_btn_secondary(ui, "Tải lại plugin themes/", pal).clicked() {
+                                                        self.theme_registry = crate::theme_plugin::ThemeRegistry::load(
+                                                            std::path::Path::new("themes"),
+                                                        );
+                                                        self.theme_dirty = true;
+                                                        self.show_toast(format!(
+                                                            "Đã nạp {} chủ đề (cảnh báo: {})",
+                                                            self.theme_registry.plugins.len(),
+                                                            self.theme_registry.warnings.len()
+                                                        ));
+                                                    }
+                                                    if settings_btn_secondary(ui, "Xuất plugin mẫu", pal).clicked() {
+                                                        let base = self
+                                                            .theme_registry
+                                                            .find_or_default(&self.settings.active_theme_id)
+                                                            .map(|e| e.manifest.clone())
+                                                            .unwrap_or_else(|| {
+                                                                crate::theme_plugin::builtin_manifests()
+                                                                    .into_iter()
+                                                                    .next()
+                                                                    .unwrap_or(crate::theme_plugin::ThemePluginManifest {
+                                                                        schema_version: 1,
+                                                                        id: "custom-theme".into(),
+                                                                        name: "Custom Theme".into(),
+                                                                        author: "Community".into(),
+                                                                        version: "1.0.0".into(),
+                                                                        description: String::new(),
+                                                                        preview_colors: Vec::new(),
+                                                                        palette: Default::default(),
+                                                                        ambient: Default::default(),
+                                                                        decorations: Vec::new(),
+                                                                    })
+                                                            });
+                                                        match crate::theme_plugin::ThemeRegistry::export_template(
+                                                            std::path::Path::new("themes"),
+                                                            &base,
+                                                            "my-custom-theme",
+                                                            "Chủ đề của tôi",
+                                                        ) {
+                                                            Ok(p) => {
+                                                                self.theme_registry =
+                                                                    crate::theme_plugin::ThemeRegistry::load(
+                                                                        std::path::Path::new("themes"),
+                                                                    );
+                                                                self.show_toast(format!(
+                                                                    "Đã xuất plugin mẫu tại {}",
+                                                                    p.display()
+                                                                ));
+                                                            }
+                                                            Err(e) => self.show_toast(format!(
+                                                                "Không thể xuất plugin mẫu: {e}"
+                                                            )),
+                                                        }
+                                                    }
+                                                    if settings_btn_secondary(ui, "Mở thư mục themes/", pal).clicked() {
+                                                        let dir = std::path::Path::new("themes");
+                                                        let _ = std::fs::create_dir_all(dir);
+                                                        if let Ok(abs) = std::fs::canonicalize(dir) {
+                                                            let _ = open_external_url(
+                                                                &abs.to_string_lossy(),
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                                if !self.theme_registry.warnings.is_empty() {
+                                                    ui.add_space(6.0);
+                                                    for w in self.theme_registry.warnings.iter().take(3) {
+                                                        ui.label(
+                                                            RichText::new(format!("⚠ {w}"))
+                                                                .size(11.0)
+                                                                .color(pal.warning),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(16.0);
+
+                                            settings_section_header(
+                                                ui,
+                                                inner_w,
+                                                "Tiện ích mở rộng (Extensions & App Modules)",
+                                                Some("Mô hình Chrome/Obsidian thuần Rust: cài/bật/tắt tiện ích (Telegram, Quick Replies, Theme) trong extensions/"),
+                                                None,
+                                                pal,
+                                            );
+                                            let mut ext_action: Option<super::extension_ui::ExtensionUiAction> = None;
+                                            settings_card_frame(pal).show(ui, |ui| {
+                                                ext_action = super::extension_ui::render_extensions_manager_section(
+                                                    ui,
+                                                    card_w,
+                                                    &self.extension_registry,
+                                                    &self.extension_statuses,
+                                                    self.extension_store_index.as_ref(),
+                                                    self.extension_store_loading,
+                                                    pal,
+                                                );
+                                            });
+                                            if let Some(act) = ext_action {
+                                                match act {
+                                                    super::extension_ui::ExtensionUiAction::ReloadAll => {
+                                                        self.extension_registry =
+                                                            crate::extension_manifest::ExtensionRegistry::discover(
+                                                                std::path::Path::new("extensions"),
+                                                                std::path::Path::new("themes"),
+                                                                &mut self.extension_state,
+                                                            );
+                                                        let _ = self.extension_state.save(
+                                                            std::path::Path::new("extensions_state.json"),
+                                                        );
+                                                        self.show_toast(format!(
+                                                            "Đã tải {} tiện ích mở rộng",
+                                                            self.extension_registry.extensions.len()
+                                                        ));
+                                                    }
+                                                    super::extension_ui::ExtensionUiAction::OpenExtensionsFolder => {
+                                                        let dir = std::path::Path::new("extensions");
+                                                        let _ = std::fs::create_dir_all(dir);
+                                                        if let Ok(abs) = std::fs::canonicalize(dir) {
+                                                            let _ = open_external_url(&abs.to_string_lossy());
+                                                        }
+                                                    }
+                                                    super::extension_ui::ExtensionUiAction::FetchStoreIndex => {
+                                                        self.extension_store_loading = true;
+                                                        let tx = self.extension_store_tx.clone();
+                                                        let repaint_ctx = ui.ctx().clone();
+                                                        std::thread::spawn(move || {
+                                                            let res = tokio::runtime::Builder::new_current_thread()
+                                                                .enable_all()
+                                                                .build()
+                                                                .map_err(|e| format!("{e}"))
+                                                                .and_then(|rt| {
+                                                                    let client = crate::extension_store::build_cookieless_store_client()?;
+                                                                    rt.block_on(crate::extension_store::fetch_store_index(
+                                                                        &client,
+                                                                        crate::extension_store::DEFAULT_STORE_REGISTRY_URL,
+                                                                    ))
+                                                                });
+                                                            let _ = tx.send(res);
+                                                            repaint_ctx.request_repaint();
+                                                        });
+                                                    }
+                                                    super::extension_ui::ExtensionUiAction::InstallFromStore { entry_id } => {
+                                                        if let Some(entry) = self
+                                                            .extension_store_index
+                                                            .as_ref()
+                                                            .and_then(|idx| idx.extensions.iter().find(|e| e.id == entry_id))
+                                                            .cloned()
+                                                        {
+                                                            self.show_toast(format!("⏳ Đang tải tiện ích \"{}\"…", entry.name));
+                                                            let tx = self.extension_install_tx.clone();
+                                                            let repaint_ctx = ui.ctx().clone();
+                                                            std::thread::spawn(move || {
+                                                                let res = tokio::runtime::Builder::new_current_thread()
+                                                                    .enable_all()
+                                                                    .build()
+                                                                    .map_err(|e| format!("{e}"))
+                                                                    .and_then(|rt| {
+                                                                        let client = crate::extension_store::build_cookieless_store_client()?;
+                                                                        let bytes = rt.block_on(
+                                                                            crate::extension_store::fetch_bounded_store_bytes(
+                                                                                &client,
+                                                                                &entry.download_url,
+                                                                                crate::extension_store::MAX_EXTENSION_ARCHIVE_BYTES,
+                                                                            ),
+                                                                        )?;
+                                                                        crate::extension_store::install_extension_archive(
+                                                                            std::path::Path::new("extensions"),
+                                                                            &entry,
+                                                                            &bytes,
+                                                                        )?;
+                                                                        Ok(entry.name.clone())
+                                                                    });
+                                                                let _ = tx.send(res);
+                                                                repaint_ctx.request_repaint();
+                                                            });
+                                                        }
+                                                    }
+                                                    super::extension_ui::ExtensionUiAction::RequestConsent { ext_id } => {
+                                                        self.extension_consent_pending = Some(ext_id);
+                                                    }
+                                                    super::extension_ui::ExtensionUiAction::ToggleEnable { ext_id, enable } => {
+                                                        if enable {
+                                                            if let Some(ext) = self
+                                                                .extension_registry
+                                                                .extensions
+                                                                .iter_mut()
+                                                                .find(|e| e.manifest.id == ext_id)
+                                                            {
+                                                                self.extension_state
+                                                                    .grant_and_enable(&ext_id, &ext.manifest.permissions);
+                                                                ext.enabled = true;
+                                                                ext.needs_reconsent = false;
+                                                            }
+                                                        } else {
+                                                            self.extension_state.disable(&ext_id);
+                                                            if let Some(host) = &self.extension_host {
+                                                                host.stop_extension(&ext_id);
+                                                            }
+                                                            if self
+                                                                .extension_active_tab
+                                                                .as_ref()
+                                                                .is_some_and(|(eid, _)| eid == &ext_id)
+                                                            {
+                                                                self.extension_active_tab = None;
+                                                            }
+                                                            if let Some(ext) = self
+                                                                .extension_registry
+                                                                .extensions
+                                                                .iter_mut()
+                                                                .find(|e| e.manifest.id == ext_id)
+                                                            {
+                                                                ext.enabled = false;
+                                                            }
+                                                        }
+                                                        let _ = self.extension_state.save(
+                                                            std::path::Path::new("extensions_state.json"),
+                                                        );
+                                                    }
+                                                    super::extension_ui::ExtensionUiAction::RestartSidecar { ext_id } => {
+                                                        if let Some(host) = &self.extension_host {
+                                                            host.stop_extension(&ext_id);
+                                                        }
+                                                        self.extension_ui_trees
+                                                            .retain(|(eid, _), _| eid != &ext_id);
+                                                        self.show_toast(format!("Đã khởi động lại tiện ích \"{ext_id}\""));
+                                                    }
+                                                    super::extension_ui::ExtensionUiAction::Uninstall { ext_id } => {
+                                                        if let Some(host) = &self.extension_host {
+                                                            host.stop_extension(&ext_id);
+                                                        }
+                                                        if self
+                                                            .extension_active_tab
+                                                            .as_ref()
+                                                            .is_some_and(|(eid, _)| eid == &ext_id)
+                                                        {
+                                                            self.extension_active_tab = None;
+                                                        }
+                                                        match crate::extension_store::uninstall_extension(
+                                                            std::path::Path::new("extensions"),
+                                                            &ext_id,
+                                                        ) {
+                                                            Ok(()) => {
+                                                                self.extension_state.entries.remove(&ext_id);
+                                                                let _ = self.extension_state.save(
+                                                                    std::path::Path::new("extensions_state.json"),
+                                                                );
+                                                                self.extension_registry =
+                                                                    crate::extension_manifest::ExtensionRegistry::discover(
+                                                                        std::path::Path::new("extensions"),
+                                                                        std::path::Path::new("themes"),
+                                                                        &mut self.extension_state,
+                                                                    );
+                                                                self.show_toast(format!("Đã gỡ tiện ích \"{ext_id}\""));
+                                                            }
+                                                            Err(e) => self.show_toast(format!("Không gỡ được: {e}")),
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if let Some(pending_id) = self.extension_consent_pending.clone() {
+                                                if let Some(ext) = self
+                                                    .extension_registry
+                                                    .extensions
+                                                    .iter()
+                                                    .find(|e| e.manifest.id == pending_id)
+                                                    .cloned()
+                                                {
+                                                    if let Some(approved) =
+                                                        super::extension_ui::render_permission_consent_modal(
+                                                            ui.ctx(),
+                                                            &ext,
+                                                            pal,
+                                                        )
+                                                    {
+                                                        self.extension_consent_pending = None;
+                                                        if approved {
+                                                            self.extension_state.grant_and_enable(
+                                                                &pending_id,
+                                                                &ext.manifest.permissions,
+                                                            );
+                                                            let _ = self.extension_state.save(
+                                                                std::path::Path::new("extensions_state.json"),
+                                                            );
+                                                            if let Some(e) = self
+                                                                .extension_registry
+                                                                .extensions
+                                                                .iter_mut()
+                                                                .find(|x| x.manifest.id == pending_id)
+                                                            {
+                                                                e.enabled = true;
+                                                                e.needs_reconsent = false;
+                                                            }
+                                                            self.show_toast(format!(
+                                                                "Đã bật tiện ích \"{}\"",
+                                                                ext.manifest.name
+                                                            ));
+                                                        }
+                                                    }
+                                                } else {
+                                                    self.extension_consent_pending = None;
+                                                }
+                                            }
+                                            ui.add_space(16.0);
+
+                                            settings_section_header(
+                                                ui,
+                                                inner_w,
                                                 "Phông chữ & Kích thước hiển thị",
                                                 Some("Tối ưu hóa hiển thị ký tự tiếng Việt và tỷ lệ giao diện"),
                                                 None,
@@ -5180,9 +5610,12 @@ impl ZaloGuiApp {
                                                         ("Zalo Blue", "#0068FF", Color32::from_rgb(0, 104, 255)),
                                                         ("Atom Blue", "#528BFF", Color32::from_rgb(82, 139, 255)),
                                                         ("Emerald", "#059669", Color32::from_rgb(5, 150, 105)),
+                                                        ("Teal", "#0D9488", Color32::from_rgb(13, 148, 136)),
                                                         ("Violet", "#7C3AED", Color32::from_rgb(124, 58, 237)),
                                                         ("Rose", "#E11D48", Color32::from_rgb(225, 29, 72)),
+                                                        ("Crimson", "#C81E3A", Color32::from_rgb(200, 30, 58)),
                                                         ("Amber", "#D97706", Color32::from_rgb(217, 119, 6)),
+                                                        ("Gold", "#EAB308", Color32::from_rgb(234, 179, 8)),
                                                         ("Slate", "#475569", Color32::from_rgb(71, 85, 105)),
                                                     ];
                                                     for (name, hex, col) in swatches {
@@ -8305,9 +8738,9 @@ impl ZaloGuiApp {
             }
         }
         if let Some(id) = action_cancel {
-            let _ = crate::scheduler::cancel_scheduled_message(&sched_db, id);
+            let cancelled = crate::scheduler::cancel_scheduled_message(&sched_db, id);
             self.refresh_scheduled_items();
-            self.show_toast("Đã hủy tin nhắn hẹn giờ");
+            self.show_toast(crate::scheduler::cancel_result_message(&cancelled));
         }
         if let Some(item) = action_edit {
             self.input_message = item.text;
@@ -8315,16 +8748,20 @@ impl ZaloGuiApp {
             self.schedule_custom_input = crate::scheduler::format_schedule_time(item.deliver_at);
         }
         if let Some(item) = action_send_now {
-            let _ = crate::scheduler::cancel_scheduled_message(&sched_db, item.id);
+            let taken_back = crate::scheduler::cancel_scheduled_message(&sched_db, item.id);
             self.refresh_scheduled_items();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SendMessage {
-                    to_id: item.thread_id,
-                    text: item.text,
-                    is_group: item.is_group,
-                });
+            if matches!(taken_back, Ok(true)) {
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::SendMessage {
+                        to_id: item.thread_id,
+                        text: item.text,
+                        is_group: item.is_group,
+                    });
+                }
+                self.show_toast("Đang gửi ngay tin nhắn hẹn giờ…");
+            } else {
+                self.show_toast(crate::scheduler::cancel_result_message(&taken_back));
             }
-            self.show_toast("Đang gửi ngay tin nhắn hẹn giờ…");
         }
         if !open {
             self.schedule_modal_open = false;

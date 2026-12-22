@@ -249,13 +249,17 @@ fn legacy_candidates(target: &Path, cwd: &Path, home: Option<&Path>) -> Vec<Path
 
 /// Top-level entries that make up a data folder. Logs and crash dumps stay behind.
 fn is_data_entry(name: &str) -> bool {
-    const NAMES: [&str; 16] = [
+    const NAMES: [&str; 20] = [
         "zalo_history.db",
         "zalo_history.db-wal",
         "zalo_history.db-shm",
         "app_settings.json",
         "app_lock.json",
         "theme.json",
+        "themes",
+        "plugins",
+        "extensions",
+        "extensions_state.json",
         "custom_stickers.json",
         "autoreply_rules.json",
         "sync_identity.json",

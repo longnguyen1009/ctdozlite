@@ -6470,6 +6470,114 @@ impl ZaloGuiApp {
                 let central_rect = ui.max_rect();
                 ui.set_clip_rect(central_rect);
                 ui.set_max_width(central_rect.width());
+                if let Some((active_ext_id, active_tab_id)) = self.extension_active_tab.clone() {
+                    if let Some(ext) = self
+                        .extension_registry
+                        .extensions
+                        .iter()
+                        .find(|e| e.manifest.id == active_ext_id && e.enabled)
+                        .cloned()
+                    {
+                        if let (Some(host), Some(rt), Some(root)) = (
+                            self.extension_host.as_ref(),
+                            ext.resolved_runtime.clone(),
+                            ext.root_dir.clone(),
+                        ) {
+                            if !host.is_running(&active_ext_id) {
+                                host.ensure_started(
+                                    active_ext_id.clone(),
+                                    root,
+                                    rt,
+                                    ext.manifest.permissions.clone(),
+                                );
+                            }
+                            if !self
+                                .extension_ui_trees
+                                .contains_key(&(active_ext_id.clone(), active_tab_id.clone()))
+                                && self.extension_statuses.get(&active_ext_id)
+                                    == Some(&crate::extension_host::ExtensionRuntimeStatus::Running)
+                            {
+                                host.request_render(
+                                    &active_ext_id,
+                                    &active_tab_id,
+                                    central_rect.width(),
+                                    self.dark_mode,
+                                );
+                            }
+                        }
+                        let mut close_ext_tab = false;
+                        egui::Frame::NONE
+                            .fill(pal.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .inner_margin(Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button("← Quay lại Zalo")
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        close_ext_tab = true;
+                                    }
+                                    ui.label(
+                                        RichText::new(&ext.manifest.name)
+                                            .font(FontId::new(14.5, font_family_semibold()))
+                                            .color(pal.text_primary),
+                                    );
+                                });
+                            });
+                        let status = self
+                            .extension_statuses
+                            .get(&active_ext_id)
+                            .cloned()
+                            .unwrap_or(crate::extension_host::ExtensionRuntimeStatus::Stopped);
+                        let tree = self
+                            .extension_ui_trees
+                            .get(&(active_ext_id.clone(), active_tab_id.clone()))
+                            .cloned();
+                        let fields = self
+                            .extension_fields
+                            .entry(active_ext_id.clone())
+                            .or_default();
+                        let (ui_act, restart) = super::extension_ui::render_extension_tab_view(
+                            ui,
+                            &ext.manifest.name,
+                            &status,
+                            tree.as_ref(),
+                            pal,
+                            fields,
+                        );
+                        if let Some(act_id) = ui_act {
+                            if let Some(host) = &self.extension_host {
+                                host.send_ui_event(&active_ext_id, &active_tab_id, &act_id, fields);
+                            }
+                        }
+                        if restart {
+                            if let Some(host) = &self.extension_host {
+                                host.stop_extension(&active_ext_id);
+                            }
+                            self.extension_ui_trees
+                                .retain(|(eid, _), _| eid != &active_ext_id);
+                        }
+                        if close_ext_tab {
+                            self.extension_active_tab = None;
+                        }
+                        return;
+                    } else {
+                        self.extension_active_tab = None;
+                    }
+                }
+                if let Some((ambient, decorations)) = self.active_theme_scene() {
+                    let focused = ui.ctx().input(|i| i.focused);
+                    super::theme::paint_theme_scene(
+                        ui,
+                        central_rect,
+                        ambient,
+                        decorations,
+                        self.settings.animations_enabled,
+                        focused,
+                    );
+                }
                 let header_narrow = central_rect.width() < 460.0;
                 let header_compact = central_rect.width() < 560.0;
                 let mut cancel_download = None;
@@ -10291,9 +10399,9 @@ impl ZaloGuiApp {
                             });
                         if let Some(cid) = cancel_sched_id {
                             let db = crate::store::db_path_for_account(&self.user_uin);
-                            let _ = crate::scheduler::cancel_scheduled_message(&db, cid);
+                            let cancelled = crate::scheduler::cancel_scheduled_message(&db, cid);
                             self.refresh_scheduled_items();
-                            self.show_toast("Đã hủy tin nhắn hẹn giờ");
+                            self.show_toast(crate::scheduler::cancel_result_message(&cancelled));
                         }
                         if open_sched_mgr {
                             self.schedule_modal_open = true;
@@ -11701,7 +11809,8 @@ impl ZaloGuiApp {
                                             let resp = ui.scope(|ui| {
                                                 if hide_vi_preedit_sel {
                                                     ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
-                                                    ui.visuals_mut().selection.stroke = Stroke::NONE;
+                                                    ui.visuals_mut().selection.stroke =
+                                                        ui.visuals().widgets.noninteractive.fg_stroke;
                                                 }
                                                 if vis_lines <= 1 {
                                                     ui.allocate_ui_with_layout(

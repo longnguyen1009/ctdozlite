@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "extensions": [
+    {
+      "id": "quick-replies-vi",
+      "name": "Trả lời nhanh Tiếng Việt",
+      "version": "1.0.0",
+      "author": "ctdozlite",
+      "description": "Bộ mẫu trả lời nhanh Tier-1 (0 tiến trình, 0 MB RAM) dùng qua lệnh / trong ô chat.",
+      "tier": "declarative",
+      "permissions": [],
+      "download_url": "https://raw.githubusercontent.com/ctdoteam1110/ctdozlite/main/registry/packages/quick-replies-vi.zip",
+      "sha256": "b25605ce557a8552bea43753bf5fcf531dd1a3b699ab05bf54f71add5e98438f",
+      "preview_colors": [
+        "#0F172A",
+        "#2563EB",
+        "#22C55E"
+      ]
+    },
+    {
+      "id": "cyberpunk-neon",
+      "name": "Cyberpunk Neon",
+      "version": "1.0.0",
+      "author": "ctdozlite",
+      "description": "Giao diện tương lai tím-cyan rực rỡ kèm hiệu ứng đom đóm neon nhẹ nhàng.",
+      "tier": "declarative",
+      "permissions": [],
+      "download_url": "https://raw.githubusercontent.com/ctdoteam1110/ctdozlite/main/registry/packages/cyberpunk-neon.zip",
+      "sha256": "bf65682ba7fb356894c9ff66fe7057ffe377e827fb085a0e18a950126b1be944",
+      "preview_colors": [
+        "#0B0718",
+        "#EC4899",
+        "#06B6D4"
+      ]
+    },
+    {
+      "id": "halloween-night",
+      "name": "Halloween Night",
+      "version": "1.0.0",
+      "author": "ctdozlite",
+      "description": "Đêm trăng tròn huyền bí với sắc cam bí ngô và hiệu ứng đom đóm ma mị.",
+      "tier": "declarative",
+      "permissions": [],
+      "download_url": "https://raw.githubusercontent.com/ctdoteam1110/ctdozlite/main/registry/packages/halloween-night.zip",
+      "sha256": "52bd542265400379b2c615b3ca05e089279c71fde47a5dc149e3db906fb21491",
+      "preview_colors": [
+        "#14101A",
+        "#F97316",
+        "#A855F7"
+      ]
+    }
+  ]
+}

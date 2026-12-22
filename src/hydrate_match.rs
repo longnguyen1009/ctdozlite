@@ -48,10 +48,19 @@ impl HydrateMatchIndex {
         add_key(&mut self.by_storage_id, message.storage_message_id(), pos);
         add_key(&mut self.by_id, &message.id, pos);
         add_key(&mut self.by_cli, &message.client_message_id, pos);
-        self.by_text[usize::from(message.is_outgoing)]
+        let positions = self.by_text[usize::from(message.is_outgoing)]
             .entry(message.text.trim().to_owned())
-            .or_default()
-            .push(pos);
+            .or_default();
+        if positions.last() != Some(&pos) {
+            positions.push(pos);
+        }
+    }
+
+    /// Positions registered under the trimmed `text` for one direction (for tests and diagnostics).
+    pub fn text_positions(&self, is_outgoing: bool, text: &str) -> &[usize] {
+        self.by_text[usize::from(is_outgoing)]
+            .get(text.trim())
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Position of the first message in `messages` that `matches` accepts for the row `cm`,
