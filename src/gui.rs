@@ -23,6 +23,11 @@ use crate::session::Session;
 
 mod app_lock_ui;
 pub(crate) mod attachments;
+mod citilap_desk;
+pub use citilap_desk::{
+    render_desk_for_test, render_desk_health_for_test, render_desk_with_base_url_for_test,
+    DeskNativeZaloTestHarness,
+};
 mod color_emoji;
 pub mod i18n;
 pub mod emoji_suggest;
@@ -3254,6 +3259,8 @@ pub(super) struct MentionProfileSheet {
 }
 
 pub struct ZaloGuiApp {
+    citilap_desk: citilap_desk::CitiLapDeskState,
+    last_native_zalo_sync_sig: Option<u64>,
     dark_mode: bool,
     theme_dirty: bool,
     cached_palette: ThemePalette,
@@ -3878,6 +3885,8 @@ impl ZaloGuiApp {
         });
 
         let app = Self {
+            citilap_desk: citilap_desk::CitiLapDeskState::new(),
+            last_native_zalo_sync_sig: None,
             dark_mode,
             theme_dirty: false,
             cached_palette: initial_palette,
@@ -6881,6 +6890,10 @@ impl ZaloGuiApp {
                         continue;
                     }
                     if let Some(page) = thread {
+                        if !self.user_uin.is_empty() {
+                            self.citilap_desk
+                                .mark_known_zalo_threads(&self.user_uin, std::slice::from_ref(&page));
+                        }
                         ensure_cjk_font(ctx, thread_texts(std::slice::from_ref(&page)));
                         if let Some(selected) = self
                             .threads
@@ -6912,6 +6925,20 @@ impl ZaloGuiApp {
                         ensure_cjk_font(ctx, thread_texts(&updates));
                     }
                     if self.is_logged_in && !updates.is_empty() {
+                        if !self.user_uin.is_empty() {
+                            if live_delivery {
+                                self.citilap_desk.push_live_zalo_threads(
+                                    ctx,
+                                    &self.user_uin,
+                                    &updates,
+                                    &self.threads,
+                                    &self.settings.hidden_threads,
+                                );
+                            } else {
+                                self.citilap_desk
+                                    .mark_known_zalo_threads(&self.user_uin, &updates);
+                            }
+                        }
                         self.flush_group_note_pending();
                         let prev_selected = self.threads.get(self.selected_thread_index).cloned();
                         let live_ids: HashSet<String> = self
@@ -10447,12 +10474,18 @@ impl ZaloGuiApp {
         }
         #[cfg(target_os = "linux")]
         if let Some(tray) = self.tray.as_mut() {
-            tray.set_unread(self.unread_counts.values().sum());
+            tray.set_unread(
+                self.citilap_desk
+                    .total_unread()
+                    .unwrap_or_else(|| self.unread_counts.values().sum()),
+            );
         }
         #[cfg(target_os = "macos")]
         crate::os_notify::set_macos_dock_badge(
-            self.unread_counts.values().sum::<usize>()
-                + self.background_unread.values().sum::<usize>(),
+            self.citilap_desk.total_unread().unwrap_or_else(|| {
+                self.unread_counts.values().sum::<usize>()
+                    + self.background_unread.values().sum::<usize>()
+            }),
         );
         if !self.app_locked
             && self.app_lock_config.enabled
@@ -10699,8 +10732,13 @@ impl ZaloGuiApp {
 
         let pal = self.palette();
 
+        self.sync_citilap_desk_native_zalo();
         self.handle_frameless_resize(ctx);
         self.render_custom_title_bar(ui, &pal);
+        if !self.app_locked {
+            self.citilap_desk
+                .render_mode_strip(ui, &pal, self.is_logged_in, &self.user_name);
+        }
         if !self.app_locked && self.dev_mode && self.dev_panel_open {
             egui::Panel::bottom("dev_inspector")
                 .resizable(true)
@@ -10749,6 +10787,23 @@ impl ZaloGuiApp {
             if self.incoming_popup.is_some() && self.settings.enable_notifications {
                 self.render_toast_overlay(ctx, &pal);
             }
+        } else if self.citilap_desk.mode == citilap_desk::DeskWorkspaceMode::Omnichannel {
+            self.citilap_desk.render_workspace(ui, &pal);
+            if std::mem::take(&mut self.citilap_desk.new_unread)
+                && self.settings.enable_notifications
+            {
+                if self.settings.play_notification_sound {
+                    crate::media::play_notification_chime();
+                }
+                #[cfg(windows)]
+                if !ctx.input(|i| i.focused) {
+                    let total = self.citilap_desk.total_unread().unwrap_or_default();
+                    self.notify_windows_tray_with_count(
+                        &format_simple_tray_notification(total),
+                        total,
+                    );
+                }
+            }
         } else if !self.is_logged_in {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(pal.bg_chat_canvas))
@@ -10758,9 +10813,7 @@ impl ZaloGuiApp {
             #[cfg(windows)]
             self.render_toast_overlay(ctx, &pal);
         } else {
-            self.mark_active_thread_read_if_focused(ctx);
-            self.render_app_lock_setup_modal(ctx, &pal);
-            self.render_chat_workspace(ui, &pal);
+            self.render_zalo_utility_screen(ui, &pal);
         }
 
         // Auto-notification modal for new GitHub Releases (works on both Login & Chat screens)
@@ -10790,7 +10843,450 @@ impl ZaloGuiApp {
 }
 
 
+#[derive(Default)]
+struct ZaloUtilityActions {
+    back_to_desk: bool,
+    add_account: bool,
+    open_logout: bool,
+    refresh_accounts: bool,
+    switch_target: Option<String>,
+    start_call: Option<(String, String, bool)>,
+}
+
+fn render_zalo_utility_card(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    user_name: &str,
+    user_uin: &str,
+    saved_accounts: &[(String, String)],
+    account_switch_in_flight: bool,
+    call_target: &Result<
+        crate::citilap_bridge::DeskZaloCallTarget,
+        crate::citilap_bridge::DeskZaloCallBlockReason,
+    >,
+) -> ZaloUtilityActions {
+    let mut actions = ZaloUtilityActions::default();
+    let card_w = ui.available_width().clamp(280.0, 480.0);
+    let top_pad = ((ui.available_height() - 320.0) * 0.35).max(20.0);
+    ui.add_space(top_pad);
+    ui.vertical_centered(|ui| {
+        egui::Frame::NONE
+            .fill(pal.bg_elevated)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_max_width(card_w - 40.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Tiện ích Zalo (QR · Tài khoản · Cuộc gọi)")
+                            .strong()
+                            .color(pal.text_primary)
+                            .size(16.0),
+                    );
+                    ui.add_space(4.0);
+                    let display = if user_name.trim().is_empty() {
+                        format!("Đang đăng nhập · UIN: {}", user_uin.trim())
+                    } else {
+                        format!("{} · UIN: {}", user_name.trim(), user_uin.trim())
+                    };
+                    ui.label(RichText::new(display).color(pal.accent_online).size(12.5));
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Danh sách hội thoại Zalo đã được hợp nhất trong CitiLap Desk. Màn hình này chỉ dùng cho đăng nhập QR, đổi tài khoản và lớp phủ cuộc gọi.",
+                            )
+                            .color(pal.text_secondary)
+                            .size(12.0),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(14.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("← Quay lại CitiLap Desk")
+                                        .strong()
+                                        .color(pal.primary_fg)
+                                        .size(12.5),
+                                )
+                                .fill(pal.primary)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(0.0, 32.0)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            actions.back_to_desk = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !account_switch_in_flight,
+                                egui::Button::new(
+                                    RichText::new("Thêm tài khoản (QR)")
+                                        .color(pal.text_primary)
+                                        .size(12.0),
+                                )
+                                .fill(pal.bg_input)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(0.0, 32.0)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            actions.add_account = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Đăng xuất Zalo")
+                                        .color(pal.danger_text)
+                                        .size(12.0),
+                                )
+                                .fill(pal.soft_tint(pal.danger_text))
+                                .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.danger_text)))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(0.0, 32.0)),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            actions.open_logout = true;
+                        }
+                    });
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Gọi Zalo cho liên hệ đang chọn")
+                            .strong()
+                            .color(pal.text_primary)
+                            .size(12.0),
+                    );
+                    ui.add_space(4.0);
+                    match call_target {
+                        Ok(target) => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Liên hệ: {} (ID: {})",
+                                    target.partner_name, target.partner_id
+                                ))
+                                .color(pal.text_secondary)
+                                .size(11.5),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Gọi thoại")
+                                                .strong()
+                                                .color(pal.primary_fg)
+                                                .size(12.0),
+                                        )
+                                        .fill(pal.accent_online)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(0.0, 30.0)),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    actions.start_call = Some((
+                                        target.partner_id.clone(),
+                                        target.partner_name.clone(),
+                                        false,
+                                    ));
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Gọi video")
+                                                .strong()
+                                                .color(pal.primary_fg)
+                                                .size(12.0),
+                                        )
+                                        .fill(pal.primary)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(0.0, 30.0)),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    actions.start_call = Some((
+                                        target.partner_id.clone(),
+                                        target.partner_name.clone(),
+                                        true,
+                                    ));
+                                }
+                            });
+                        }
+                        Err(reason) => {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(reason.vietnamese_message())
+                                        .color(pal.warning)
+                                        .size(11.5),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new(
+                                        RichText::new("Gọi thoại")
+                                            .color(pal.text_muted)
+                                            .size(12.0),
+                                    )
+                                    .fill(pal.bg_input)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(0.0, 30.0)),
+                                )
+                                .on_disabled_hover_text(reason.vietnamese_message());
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new(
+                                        RichText::new("Gọi video")
+                                            .color(pal.text_muted)
+                                            .size(12.0),
+                                    )
+                                    .fill(pal.bg_input)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(0.0, 30.0)),
+                                )
+                                .on_disabled_hover_text(reason.vietnamese_message());
+                            });
+                        }
+                    }
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Chuyển tài khoản Zalo đã lưu")
+                                .strong()
+                                .color(pal.text_primary)
+                                .size(12.0),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Làm mới DS")
+                                            .color(pal.primary_hover)
+                                            .size(11.0),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                actions.refresh_accounts = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    if saved_accounts.is_empty() {
+                        ui.label(
+                            RichText::new("Chưa có tài khoản Zalo khác được lưu trên máy này.")
+                                .color(pal.text_muted)
+                                .size(11.5),
+                        );
+                    } else {
+                        for (uin, name) in saved_accounts {
+                            let label = if name.trim().is_empty() {
+                                format!("Chuyển sang UIN {}", uin.trim())
+                            } else {
+                                format!("Chuyển sang {} ({})", name.trim(), uin.trim())
+                            };
+                            if ui
+                                .add_enabled(
+                                    !account_switch_in_flight,
+                                    egui::Button::new(
+                                        RichText::new(label).color(pal.text_primary).size(12.0),
+                                    )
+                                    .fill(pal.bg_input)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(card_w - 48.0, 30.0)),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                actions.switch_target = Some(uin.clone());
+                            }
+                            ui.add_space(4.0);
+                        }
+                    }
+                });
+            });
+    });
+    actions
+}
+
+#[doc(hidden)]
+pub fn render_zalo_utility_for_test(
+    ui: &mut egui::Ui,
+    user_name: &str,
+    user_uin: &str,
+    saved_accounts: &[(String, String)],
+    call_target: &Result<
+        crate::citilap_bridge::DeskZaloCallTarget,
+        crate::citilap_bridge::DeskZaloCallBlockReason,
+    >,
+) -> Option<(String, String, bool)> {
+    let pal = ThemePalette::dark();
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(pal.bg_chat_canvas)
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ui, |ui| {
+            render_zalo_utility_card(
+                ui,
+                &pal,
+                user_name,
+                user_uin,
+                saved_accounts,
+                false,
+                call_target,
+            )
+        })
+        .inner
+        .start_call
+}
+
 impl ZaloGuiApp {
+    fn render_zalo_utility_screen(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+        let ctx = ui.ctx().clone();
+        self.render_app_lock_setup_modal(&ctx, pal);
+        self.render_logout_confirm(&ctx, pal);
+        self.render_call_overlay(&ctx, pal);
+        #[cfg(windows)]
+        self.render_toast_overlay(&ctx, pal);
+
+        let call_target = self.citilap_desk.resolve_selected_zalo_call_target(
+            self.is_logged_in,
+            &self.user_uin,
+            self.account_switch_in_flight,
+            self.active_call.is_some(),
+            &self.settings.hidden_threads,
+        );
+
+        let saved_accounts: Vec<(String, String)> = self
+            .account_menu_accounts
+            .iter()
+            .filter(|a| !a.uin.trim().is_empty() && a.uin != self.user_uin)
+            .map(|a| (a.uin.clone(), a.display_name.clone()))
+            .collect();
+
+        let actions = egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(pal.bg_chat_canvas)
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ui, |ui| {
+                render_zalo_utility_card(
+                    ui,
+                    pal,
+                    &self.user_name,
+                    &self.user_uin,
+                    &saved_accounts,
+                    self.account_switch_in_flight,
+                    &call_target,
+                )
+            })
+            .inner;
+
+        if actions.back_to_desk {
+            self.citilap_desk.mode = citilap_desk::DeskWorkspaceMode::Omnichannel;
+        }
+        if actions.add_account {
+            self.begin_add_account();
+        }
+        if actions.open_logout {
+            self.logout_confirm_open = true;
+        }
+        if actions.refresh_accounts {
+            self.refresh_account_menu_accounts();
+        }
+        if let Some(target_uin) = actions.switch_target {
+            self.switch_to_saved_account(target_uin);
+        }
+        if let Some((partner_id, partner_name, is_video)) = actions.start_call {
+            let label = if is_video {
+                "Đang gọi video…".to_string()
+            } else {
+                "Đang gọi thoại…".to_string()
+            };
+            self.start_outgoing_call(partner_id, partner_name, is_video, false, label);
+        }
+    }
+
+    fn sync_citilap_desk_native_zalo(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.is_logged_in.hash(&mut hasher);
+        self.user_uin.hash(&mut hasher);
+        self.user_name.hash(&mut hasher);
+        self.threads.len().hash(&mut hasher);
+        for t in &self.threads {
+            t.id.hash(&mut hasher);
+            t.name.hash(&mut hasher);
+            t.is_group.hash(&mut hasher);
+            t.presentation.hidden.hash(&mut hasher);
+            t.messages.len().hash(&mut hasher);
+            if let Some(last) = t.messages.last() {
+                last.id.hash(&mut hasher);
+                last.ts.hash(&mut hasher);
+                last.text.len().hash(&mut hasher);
+            }
+        }
+        self.settings.pinned_threads.hash(&mut hasher);
+        let mut hidden_sorted: Vec<&str> = self
+            .settings
+            .hidden_threads
+            .iter()
+            .map(String::as_str)
+            .collect();
+        hidden_sorted.sort_unstable();
+        hidden_sorted.hash(&mut hasher);
+        let mut unread_sorted: Vec<(&str, usize)> = self
+            .unread_counts
+            .iter()
+            .map(|(k, &v)| (k.as_str(), v))
+            .collect();
+        unread_sorted.sort_unstable();
+        unread_sorted.hash(&mut hasher);
+        let sig = hasher.finish();
+        if self.last_native_zalo_sync_sig == Some(sig) {
+            return;
+        }
+        self.last_native_zalo_sync_sig = Some(sig);
+        let snapshot = if self.is_logged_in && !self.user_uin.trim().is_empty() {
+            crate::citilap_bridge::NativeZaloSnapshot {
+                logged_in: true,
+                user_uin: self.user_uin.clone(),
+                user_name: self.user_name.clone(),
+                threads: self.threads.clone(),
+                pinned_ids: self.settings.pinned_threads.clone(),
+                hidden_ids: self.settings.hidden_threads.clone(),
+                unread_counts: self.unread_counts.clone(),
+            }
+        } else {
+            crate::citilap_bridge::NativeZaloSnapshot::default()
+        };
+        self.citilap_desk.sync_native_zalo_snapshot(snapshot);
+    }
+
     #[cfg(not(target_os = "windows"))]
     fn resize_cursor_for(dir: egui::ResizeDirection) -> CursorIcon {
         match dir {
@@ -11021,7 +11517,10 @@ impl ZaloGuiApp {
         let mut toggle_max_requested = false;
         let mut drag_started = false;
         let resizing_now = false;
-        let total_unread: usize = self.unread_counts.values().sum();
+        let total_unread = self
+            .citilap_desk
+            .total_unread()
+            .unwrap_or_else(|| self.unread_counts.values().sum());
         if self.last_synced_icon_unread != Some(total_unread) {
             self.last_synced_icon_unread = Some(total_unread);
             if let Some(icon) = crate::gui::theme::load_app_icon_with_badge(total_unread) {

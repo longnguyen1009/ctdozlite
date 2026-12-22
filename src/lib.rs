@@ -9,6 +9,8 @@ pub mod backup;
 pub mod backup_recovery;
 pub mod call;
 pub mod chat;
+/// CitiLap Bridge Omnichannel Client (`/api/desk/v1/*`) for unified Zalo/Fanpage/Messenger/Pancake/TikTok Desk.
+pub mod citilap_bridge;
 pub mod clock;
 pub mod crypto;
 pub mod doc_preview;

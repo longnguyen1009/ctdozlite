@@ -1,0 +1,5994 @@
+//! CitiLap Bridge Omnichannel Client (`/api/desk/v1/*`) for the ctdozlite Desktop Fork.
+//!
+//! Keeps all CitiLap omnichannel networking and P0 outbound safety logic isolated
+//! in a single module so future upstream rebases stay conflict-free.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui;
+use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::chat::{ChatMessage, Thread};
+use crate::media_resources::RequestGeneration;
+use crate::message_model::MessageKind;
+
+const MAX_MEDIA_ATTACHMENTS: usize = 4;
+const MAX_CLIENT_REQUEST_ID_LEN: usize = 64;
+const MAX_ZALO_DEDUP_ENTRIES: usize = 8192;
+const ZALO_PUSH_BATCH_SIZE: usize = 50;
+pub const DEFAULT_DELTA_OVERLAP: usize = 10;
+pub const MAX_UPLOAD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_FETCH_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_IMAGE_CACHE_ENTRIES: usize = 48;
+pub const MAX_IMAGE_CACHE_RAW_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_FETCH_DOCUMENT_BYTES: usize = crate::media_resources::PREVIEW_LIMIT;
+pub const MAX_DECODE_IMAGE_DIM: u32 = 4096;
+pub const MAX_DECODE_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
+const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const IMAGE_FETCH_CONNECT_TIMEOUT_SECS: u64 = 5;
+const IMAGE_FETCH_TIMEOUT_SECS: u64 = 10;
+const DOCUMENT_FETCH_TIMEOUT_SECS: u64 = 20;
+const IMAGE_UPLOAD_TIMEOUT_SECS: u64 = 25;
+const MAX_CONCURRENT_IMAGE_FETCHES: usize = 4;
+const SSE_CONNECT_TIMEOUT_SECS: u64 = 10;
+const SSE_IDLE_TIMEOUT_SECS: u64 = 35;
+
+pub const DESK_QUICK_EMOJIS: &[(&str, &str)] = &[
+    ("😊", "Mỉm cười"),
+    ("😄", "Vui vẻ"),
+    ("😁", "Tươi cười"),
+    ("🙏", "Cảm ơn"),
+    ("👋", "Chào khách"),
+    ("🤝", "Hợp tác"),
+    ("👍", "Đồng ý"),
+    ("👌", "OK"),
+    ("❤️", "Yêu thích"),
+    ("🔥", "Hot"),
+    ("✨", "Nổi bật"),
+    ("🎉", "Chúc mừng"),
+    ("💯", "Chuẩn 100%"),
+    ("⭐", "Đánh giá tốt"),
+    ("🏆", "Chất lượng"),
+    ("💎", "Cao cấp"),
+    ("💻", "Laptop"),
+    ("🖥️", "Màn hình"),
+    ("🔋", "Pin tốt"),
+    ("⚡", "Nhanh"),
+    ("📦", "Đóng gói"),
+    ("🚚", "Giao hàng"),
+    ("🎁", "Quà tặng"),
+    ("💰", "Giá tốt"),
+    ("✅", "Xác nhận"),
+    ("📌", "Lưu ý"),
+    ("📞", "Liên hệ"),
+    ("📍", "Địa chỉ"),
+    ("⏰", "Thời gian"),
+    ("🛡️", "Bảo hành"),
+    ("😅", "Xin lỗi"),
+    ("🙇", "Rất xin lỗi"),
+];
+
+const TRUSTED_CDN_DOMAIN_SUFFIXES: &[&str] = &[
+    "zdn.vn",
+    "zadn.vn",
+    "zaloapp.com",
+    "fbcdn.net",
+    "fbsbx.com",
+    "cdninstagram.com",
+    "pancake.vn",
+    "tiktokcdn.com",
+    "tiktokcdn-us.com",
+    "tiktokcdn-eu.com",
+];
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone)]
+pub struct BridgeConfig {
+    pub base_url: String,
+    pub api_token: String,
+}
+
+impl Default for BridgeConfig {
+    fn default() -> Self {
+        let base_url = std::env::var("CITILAP_BRIDGE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+        let api_token = std::env::var("CITILAP_BRIDGE_TOKEN").unwrap_or_default();
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_token: api_token.trim().to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct DeskTag {
+    pub key: String,
+    pub label: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct DeskQuickReply {
+    pub id: String,
+    pub shortcut: String,
+    pub title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub category: String,
+    pub body_text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct DeskAccount {
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stop_flag: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct DeskConnectionInfo {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub connector_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub label: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub external_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub perm_level: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskSseMetrics {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub active_subscribers: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub active_realtime_subscribers: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub reconnect_count: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub resync_count: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub overflow_count: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskQueueMetrics {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub depth: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub pending_count: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub leased_count: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sending_count: usize,
+    #[serde(default)]
+    pub oldest_queue_age_seconds: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub uncertain_count: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub quarantined_count: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub unattributed_queue_depth: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub unattributed_uncertain_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskDeliveryReceipts {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub window_hours: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub queued: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sending: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sent: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub failed: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub uncertain: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sent_with_receipt: usize,
+    #[serde(default)]
+    pub receipt_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskProviderHealth {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub provider: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub connections_total: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub connections_enabled: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub connections_ok: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub connections_writable: usize,
+    #[serde(default)]
+    pub max_sync_lag_seconds: Option<i64>,
+    #[serde(default)]
+    pub p50_ms: Option<i64>,
+    #[serde(default)]
+    pub p95_ms: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub queue_depth: usize,
+    #[serde(default)]
+    pub oldest_queue_age_seconds: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub uncertain_count: usize,
+    #[serde(default)]
+    pub receipt_rate: Option<f64>,
+    #[serde(default)]
+    pub dedup_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskConnectionHealth {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub provider: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub label: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub state: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub perm_level: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub effective_writable: bool,
+    #[serde(default)]
+    pub last_success_at: Option<String>,
+    #[serde(default)]
+    pub sync_lag_seconds: Option<i64>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub last_error_code: Option<String>,
+    #[serde(default)]
+    pub p50_ms: Option<i64>,
+    #[serde(default)]
+    pub p95_ms: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub queue_depth: usize,
+    #[serde(default)]
+    pub oldest_queue_age_seconds: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub uncertain_count: usize,
+    #[serde(default)]
+    pub receipt_rate: Option<f64>,
+    #[serde(default)]
+    pub dedup_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskHealthResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub generated_at: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stop_all: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub latest_seq: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sse: DeskSseMetrics,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub queue: DeskQueueMetrics,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub delivery_receipts: DeskDeliveryReceipts,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub providers: Vec<DeskProviderHealth>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub connections: Vec<DeskConnectionHealth>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskBootstrap {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stop_all: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub latest_seq: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub accounts: Vec<DeskAccount>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub connections: Vec<DeskConnectionInfo>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub preset_tags: Vec<DeskTag>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub quick_replies: Vec<DeskQuickReply>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskWhoCounts {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub you: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ai: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub owner: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub log: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub all: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub unread: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DeskCapabilities {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub send_text: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub send_media: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub approve_draft: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub private_reply: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub spec_card: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub quote: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct DeskUnresolvedSendTask {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub task_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub origin: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub created_at_vn: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub error_message: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub has_provider_receipt: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskThread {
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub customer_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub external_thread_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub channel_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub channel_short: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub is_pancake: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub peer_kind: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub account_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub account_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub handoff_state: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub handoff_label: String,
+    #[serde(default)]
+    pub handoff_version: Option<i64>,
+    #[serde(default)]
+    pub context_version: Option<i64>,
+    #[serde(default)]
+    pub unread_version: Option<String>,
+    #[serde(default)]
+    pub last_message_id: Option<String>,
+    #[serde(default)]
+    pub latest_comment_id: Option<String>,
+    #[serde(default)]
+    pub stop_all: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub has_unresolved_send: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub previous_send_uncertain: bool,
+    #[serde(default)]
+    pub unresolved_send_task: Option<DeskUnresolvedSendTask>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub unresolved_send_count: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub send_block_reason: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub capabilities: DeskCapabilities,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub lead_outcome: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub order_code: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub last_message_text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub last_sender_origin: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub last_message_at: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub last_message_ts_ms: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub is_pinned: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub is_unread: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub unread_count: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ai_draft_text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub who: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub tags: Vec<DeskTag>,
+    #[serde(skip)]
+    pub native_zalo_uin: String,
+    #[serde(skip)]
+    pub native_zalo_thread_id: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskThreadsResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub total: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub stop_all: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub who_counts: DeskWhoCounts,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub threads: Vec<DeskThread>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct DeskDeliveryUpdate {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub delivery_status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub delivery_error: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskMessage {
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub external_msg_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub can_quote: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sender_origin: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sender_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub content_kind: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub content_text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub caption_text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub media_urls: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub created_at_vn: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub created_at_ms: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub delivery_status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub delivery_error: String,
+    #[serde(default)]
+    pub reply_to: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskNote {
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub author: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub note_text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub created_at_vn: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct DeskRequestReceipt {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub client_request_id: String,
+    #[serde(default)]
+    pub created_task_id: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub delivery_status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub delivery_error: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskThreadDetailResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub delta: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub latest_cursor: Option<String>,
+    #[serde(default)]
+    pub request_receipt: Option<DeskRequestReceipt>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub delivery_updates: HashMap<String, DeskDeliveryUpdate>,
+    #[serde(default)]
+    pub conversation: DeskThread,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub tags: Vec<DeskTag>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub notes: Vec<DeskNote>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub messages: Vec<DeskMessage>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskCatalogItem {
+    pub sku: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub model_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub price_vnd: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub price_display: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub specs_summary: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub warranty_note: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskMediaFolder {
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub slug: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskMediaAsset {
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub folder_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sku: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskMediaFoldersResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub folders: Vec<DeskMediaFolder>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskMediaAssetsResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub assets: Vec<DeskMediaAsset>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskCatalogResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub items: Vec<DeskCatalogItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeskZaloPushMessage {
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    #[serde(rename = "threadName", skip_serializing_if = "Option::is_none")]
+    pub thread_name: Option<String>,
+    #[serde(rename = "threadType")]
+    pub thread_type: i32,
+    #[serde(rename = "msgId")]
+    pub msg_id: String,
+    #[serde(rename = "isSelf")]
+    pub is_self: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ts: Option<i64>,
+    #[serde(rename = "senderId", skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
+    #[serde(rename = "senderName", skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    #[serde(rename = "msgType")]
+    pub msg_type: String,
+    #[serde(rename = "imageUrl", skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    #[serde(rename = "replyToId", skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadQuery {
+    pub channel: String,
+    pub peer: String,
+    pub account_id: String,
+    pub who: String,
+    pub handoff: String,
+    pub outcome: String,
+    pub q: String,
+    pub unread_only: bool,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeskMessagesFetchMode {
+    Initial,
+    Older { before: String },
+    Delta { after: String, overlap: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskSseFrame {
+    pub id: Option<i64>,
+    pub event_type: String,
+    pub seq: Option<i64>,
+    pub conv_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeskImageFetchTarget {
+    BridgeRelative { full_url: String },
+    TrustedCdnHttps { url: String, host: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeskSseAction {
+    IgnoreDuplicate,
+    ResyncAll,
+    RefreshTarget { conv_id: String },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeskZaloDedupCache {
+    seen: HashSet<(String, String, String)>,
+    order: VecDeque<(String, String, String)>,
+}
+
+impl DeskZaloDedupCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, account_uin: &str, thread_id: &str, msg_id: &str) -> bool {
+        let key = (
+            account_uin.trim().to_string(),
+            thread_id.trim().to_string(),
+            msg_id.trim().to_string(),
+        );
+        if key.0.is_empty() || key.1.is_empty() || key.2.is_empty() {
+            return false;
+        }
+        if !self.seen.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > MAX_ZALO_DEDUP_ENTRIES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.seen.remove(&evicted);
+            }
+        }
+        true
+    }
+
+    pub fn contains(&self, account_uin: &str, thread_id: &str, msg_id: &str) -> bool {
+        self.seen.contains(&(
+            account_uin.trim().to_string(),
+            thread_id.trim().to_string(),
+            msg_id.trim().to_string(),
+        ))
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+}
+
+/// Bounded access-order LRU cache keyed by `String`.
+#[derive(Debug, Clone)]
+pub struct DeskBoundedLru<V> {
+    cap: usize,
+    entries: HashMap<String, V>,
+    order: VecDeque<String>,
+}
+
+impl<V> DeskBoundedLru<V> {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn get(&self, key: &str) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    pub fn touch(&mut self, key: &str) {
+        if self.entries.contains_key(key) {
+            self.order.retain(|k| k != key);
+            self.order.push_back(key.to_owned());
+        }
+    }
+
+    pub fn get_touch(&mut self, key: &str) -> Option<&V> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.to_owned());
+        self.entries.get(key)
+    }
+
+    pub fn insert(&mut self, key: String, value: V) -> Vec<String> {
+        self.insert_preferring_evict(key, value, |_| true)
+    }
+
+    pub fn insert_preferring_evict<F>(
+        &mut self,
+        key: String,
+        value: V,
+        is_evictable: F,
+    ) -> Vec<String>
+    where
+        F: Fn(&V) -> bool,
+    {
+        self.order.retain(|k| k != &key);
+        self.entries.insert(key.clone(), value);
+        self.order.push_back(key.clone());
+        let mut evicted = Vec::new();
+        while self.entries.len() > self.cap {
+            let victim_idx = self
+                .order
+                .iter()
+                .position(|k| k != &key && self.entries.get(k).is_some_and(&is_evictable))
+                .or_else(|| self.order.iter().position(|k| k != &key));
+            let Some(idx) = victim_idx else {
+                break;
+            };
+            if let Some(victim) = self.order.remove(idx) {
+                self.entries.remove(&victim);
+                evicted.push(victim);
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
+    pub fn total_bytes<S>(&self, entry_bytes: S) -> usize
+    where
+        S: Fn(&V) -> usize,
+    {
+        self.entries
+            .values()
+            .fold(0usize, |acc, v| acc.saturating_add(entry_bytes(v)))
+    }
+
+    pub fn insert_with_limits<F, S>(
+        &mut self,
+        key: String,
+        value: V,
+        max_total_bytes: usize,
+        is_evictable: F,
+        entry_bytes: S,
+    ) -> Vec<String>
+    where
+        F: Fn(&V) -> bool,
+        S: Fn(&V) -> usize,
+    {
+        let mut evicted = self.insert_preferring_evict(key.clone(), value, &is_evictable);
+        let mut used = self.total_bytes(&entry_bytes);
+        while used > max_total_bytes {
+            let victim_idx = self
+                .order
+                .iter()
+                .position(|k| {
+                    k != &key
+                        && self
+                            .entries
+                            .get(k)
+                            .is_some_and(|v| is_evictable(v) && entry_bytes(v) > 0)
+                })
+                .or_else(|| {
+                    self.order.iter().position(|k| {
+                        k != &key && self.entries.get(k).is_some_and(|v| entry_bytes(v) > 0)
+                    })
+                });
+            let Some(idx) = victim_idx else {
+                break;
+            };
+            if let Some(victim) = self.order.remove(idx) {
+                if let Some(removed) = self.entries.remove(&victim) {
+                    used = used.saturating_sub(entry_bytes(&removed));
+                }
+                evicted.push(victim);
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
+    pub fn retain<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&str, &V) -> bool,
+    {
+        self.entries.retain(|k, v| keep(k.as_str(), v));
+        let entries = &self.entries;
+        self.order.retain(|k| entries.contains_key(k));
+    }
+
+    pub fn remove(&mut self, key: &str) -> Option<V> {
+        self.order.retain(|k| k != key);
+        self.entries.remove(key)
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    pub fn keys_lru_order(&self) -> Vec<String> {
+        self.order.iter().cloned().collect()
+    }
+}
+
+/// Interactive state for the upgraded Omnichat Desk image viewer.
+#[derive(Debug, Clone)]
+pub struct DeskImageViewerState {
+    pub urls: Vec<String>,
+    pub index: usize,
+    pub zoom: f32,
+    pub fit_mode: bool,
+    pub pan: egui::Vec2,
+    pub wheel_accum: f32,
+    pub sender_name: String,
+    pub timestamp: String,
+}
+
+impl DeskImageViewerState {
+    pub fn open(
+        urls: Vec<String>,
+        index: usize,
+        sender_name: String,
+        timestamp: String,
+    ) -> Option<Self> {
+        let cleaned: Vec<String> = urls
+            .into_iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let clamped_idx = index.min(cleaned.len().saturating_sub(1));
+        Some(Self {
+            urls: cleaned,
+            index: clamped_idx,
+            zoom: 1.0,
+            fit_mode: true,
+            pan: egui::Vec2::ZERO,
+            wheel_accum: 0.0,
+            sender_name,
+            timestamp,
+        })
+    }
+
+    pub fn current_url(&self) -> Option<&str> {
+        self.urls.get(self.index).map(String::as_str)
+    }
+
+    pub fn step_prev(&mut self) -> bool {
+        if self.index > 0 {
+            self.index -= 1;
+            self.reset_view();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn step_next(&mut self) -> bool {
+        if self.index.saturating_add(1) < self.urls.len() {
+            self.index += 1;
+            self.reset_view();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn jump_to(&mut self, idx: usize) -> bool {
+        if idx < self.urls.len() && idx != self.index {
+            self.index = idx;
+            self.reset_view();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn zoom_in(&mut self) {
+        self.fit_mode = false;
+        self.zoom = (self.zoom + 0.25).clamp(0.25, 8.0);
+        self.wheel_accum = 0.0;
+    }
+
+    pub fn zoom_out(&mut self) {
+        self.fit_mode = false;
+        self.zoom = (self.zoom - 0.25).clamp(0.25, 8.0);
+        self.wheel_accum = 0.0;
+        if self.zoom <= 1.0 {
+            self.pan = egui::Vec2::ZERO;
+        }
+    }
+
+    pub fn set_actual_size(&mut self) {
+        self.fit_mode = false;
+        self.zoom = 1.0;
+        self.pan = egui::Vec2::ZERO;
+        self.wheel_accum = 0.0;
+    }
+
+    pub fn set_fit_screen(&mut self) {
+        self.fit_mode = true;
+        self.zoom = 1.0;
+        self.pan = egui::Vec2::ZERO;
+        self.wheel_accum = 0.0;
+    }
+
+    pub fn reset_view(&mut self) {
+        self.set_fit_screen();
+    }
+}
+
+/// Parsed in-Desk document preview result produced off the UI thread.
+#[derive(Clone)]
+pub struct DeskParsedDocument {
+    pub filename: String,
+    pub ext: String,
+    pub text: String,
+    pub sheets: Vec<crate::doc_preview::SheetPreview>,
+    pub visual_pages: Vec<egui::ColorImage>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeskDraft {
+    pub text: String,
+    pub media_asset_ids: Vec<String>,
+    pub reply_to_id: String,
+}
+
+impl DeskDraft {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+            && self.media_asset_ids.is_empty()
+            && self.reply_to_id.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OutboundActionKind {
+    SendMessage,
+    ApproveDraft,
+    PrivateReply,
+    SpecCard,
+}
+
+impl OutboundActionKind {
+    fn key_prefix(self) -> &'static str {
+        match self {
+            Self::SendMessage => "desk_send",
+            Self::ApproveDraft => "desk_aprv",
+            Self::PrivateReply => "desk_priv",
+            Self::SpecCard => "desk_spec",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskDeliveryOutcome {
+    Sent,
+    Queued,
+    Uncertain,
+    Failed,
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskPostOutcome {
+    pub outcome: DeskDeliveryOutcome,
+    pub delivery_status: String,
+    pub detail: String,
+    pub http_status: u16,
+    pub stop_all_triggered: bool,
+    pub version_conflict: bool,
+    pub message_id: Option<String>,
+    pub created_task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskReadOutcome {
+    pub conv_id: String,
+    pub ok: bool,
+    pub conflict: bool,
+    pub is_unread: Option<bool>,
+    pub unread_count: Option<usize>,
+    pub unread_version: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskHandoffOutcome {
+    pub conv_id: String,
+    pub ok: bool,
+    pub conflict: bool,
+    pub handoff_state: Option<String>,
+    pub handoff_version: Option<i64>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskSendMessageRequest {
+    pub conv_id: String,
+    pub text: String,
+    pub sender_name: String,
+    pub approve_draft: bool,
+    pub media_asset_ids: Vec<String>,
+    pub reply_to_id: Option<String>,
+    pub client_request_id: String,
+    pub expected_handoff_version: Option<i64>,
+    pub expected_context_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskPrivateReplyRequest {
+    pub conv_id: String,
+    pub text: String,
+    pub comment_id: String,
+    pub sender_name: String,
+    pub client_request_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskSpecCardRequest {
+    pub conv_id: String,
+    pub sku: String,
+    pub sender_name: String,
+    pub client_request_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskHandoffRequest {
+    pub conv_id: String,
+    pub state: String,
+    pub expected_handoff_version: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskReadRequest {
+    pub conv_id: String,
+    pub expected_context_version: i64,
+    pub expected_unread_version: Option<String>,
+    pub last_seen_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeskSendBlockReason {
+    Disconnected,
+    BootstrapNotReady,
+    StopAllActive,
+    ActiveThreadMismatch,
+    SendInFlight,
+    HandoffInFlight,
+    UncertainPending,
+    HumanActiveBlocksAi,
+    CapabilityDisabled(&'static str),
+    EmptyPayload,
+    TooManyMedia,
+    MissingVersion,
+    MissingCommentId,
+    InvalidHandoffState,
+    InvalidQuoteTarget,
+    QuoteWithMediaUnsupported,
+}
+
+impl DeskSendBlockReason {
+    pub fn vietnamese_message(&self) -> &'static str {
+        match self {
+            Self::Disconnected => "Bridge chưa kết nối — tạm khóa gửi tin.",
+            Self::BootstrapNotReady => "Chưa tải xong trạng thái Bridge — tạm khóa gửi tin.",
+            Self::StopAllActive => "STOP_ALL đang bật — mọi lệnh gửi tin tạm khóa.",
+            Self::ActiveThreadMismatch => "Hội thoại đang tải hoặc không khớp luồng đang chọn.",
+            Self::SendInFlight => "Đang gửi tin cho hội thoại này, vui lòng chờ.",
+            Self::HandoffInFlight => "Đang cập nhật quyền xử lý, vui lòng chờ.",
+            Self::UncertainPending => {
+                "Có lệnh gửi chưa rõ kết quả (UNCERTAIN) — cần đối soát trước khi gửi lại."
+            }
+            Self::HumanActiveBlocksAi => {
+                "Sale đang trực (HUMAN_ACTIVE) — không duyệt gửi bản nháp AI."
+            }
+            Self::CapabilityDisabled("send_text") => {
+                "Kênh hoặc tài khoản này chưa cho phép gửi tin nhắn văn bản."
+            }
+            Self::CapabilityDisabled("send_media") => {
+                "Kênh hoặc tài khoản này chưa hỗ trợ gửi ảnh đính kèm."
+            }
+            Self::CapabilityDisabled("approve_draft") => {
+                "Hội thoại này hiện không cho phép duyệt gửi bản nháp AI."
+            }
+            Self::CapabilityDisabled("private_reply") => {
+                "Hội thoại này hiện không hỗ trợ nhắn riêng từ bình luận."
+            }
+            Self::CapabilityDisabled("spec_card") => {
+                "Hội thoại này hiện không hỗ trợ gửi Spec-Card."
+            }
+            Self::CapabilityDisabled("quote") => {
+                "Kênh hoặc tài khoản này chưa hỗ trợ trích dẫn tin nhắn."
+            }
+            Self::CapabilityDisabled(_) => "Kênh hiện tại không hỗ trợ thao tác gửi này.",
+            Self::EmptyPayload => "Nội dung gửi đang trống.",
+            Self::TooManyMedia => "Chỉ đính kèm tối đa 4 ảnh mỗi tin nhắn.",
+            Self::MissingVersion => "Thiếu phiên bản hội thoại để xác thực thao tác.",
+            Self::MissingCommentId => "Thiếu mã bình luận mới nhất để nhắn riêng.",
+            Self::InvalidHandoffState => "Trạng thái bàn giao không hợp lệ.",
+            Self::InvalidQuoteTarget => {
+                "Tin được trích dẫn không thuộc hội thoại này hoặc không hỗ trợ trích dẫn."
+            }
+            Self::QuoteWithMediaUnsupported => {
+                "Trích dẫn chỉ hỗ trợ tin nhắn văn bản (không kèm ảnh)."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncertainSendRecord {
+    pub action_kind: OutboundActionKind,
+    pub client_request_id: String,
+    pub detail: String,
+    pub submitted_text: String,
+    pub submitted_media_ids: Vec<String>,
+    pub submitted_reply_to_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UncertainReconcileEffect {
+    ReconciledSent { notice: String },
+    ReconciledTerminalError { error: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InFlightSend {
+    action_kind: OutboundActionKind,
+    client_request_id: String,
+    submitted_text: String,
+    submitted_media_ids: Vec<String>,
+    submitted_reply_to_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingClientRequestId {
+    fingerprint: String,
+    client_request_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum MessagesLoadedEffect {
+    IgnoredStale,
+    Applied {
+        detail: Box<DeskThreadDetailResponse>,
+        mark_read: Option<DeskReadRequest>,
+        reconciled: Option<UncertainReconcileEffect>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendResultEffect {
+    Delivered {
+        notice: String,
+        refresh_conv: bool,
+    },
+    Uncertain {
+        error: String,
+        refresh_conv: bool,
+    },
+    Failed {
+        error: String,
+        refresh_conv: bool,
+        refresh_bootstrap: bool,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeskSafetyState {
+    pub connected: bool,
+    pub bootstrap_loaded: bool,
+    pub stop_all: bool,
+    pub selected_conv_id: Option<String>,
+    pub active_conv: Option<DeskThread>,
+    pub active_messages: Vec<DeskMessage>,
+    pub messages_has_more_older: bool,
+    pub messages_older_cursor: Option<String>,
+    pub messages_latest_cursor: Option<String>,
+    pub loading_older_messages: bool,
+    pub threads_has_more: bool,
+    pub threads_next_cursor: Option<String>,
+    pub threads_loading_more: bool,
+    last_seen_seq: Option<i64>,
+    sse_disconnected_since_resync: bool,
+    drafts: HashMap<String, DeskDraft>,
+    in_flight_sends: HashMap<String, InFlightSend>,
+    in_flight_handoffs: HashSet<String>,
+    uncertain_sends: HashMap<String, UncertainSendRecord>,
+    pending_client_request_ids: HashMap<(String, OutboundActionKind), PendingClientRequestId>,
+    selection_seq: u64,
+    selection_min_msg_seq: u64,
+    messages_req_seq: u64,
+    last_applied_messages_seq: u64,
+    pending_mark_read: Option<(String, u64)>,
+    threads_req_seq: u64,
+    threads_filter_seq: u64,
+    last_applied_threads_seq: u64,
+    server_unresolved_convs: HashSet<String>,
+    next_request_nonce: u64,
+}
+
+impl DeskSafetyState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn on_reconfigure(&mut self) {
+        self.connected = false;
+        self.bootstrap_loaded = false;
+        self.active_conv = None;
+        self.active_messages.clear();
+        self.messages_has_more_older = false;
+        self.messages_older_cursor = None;
+        self.messages_latest_cursor = None;
+        self.loading_older_messages = false;
+        self.threads_has_more = false;
+        self.threads_next_cursor = None;
+        self.threads_loading_more = false;
+        self.last_seen_seq = None;
+        self.sse_disconnected_since_resync = false;
+        self.selected_conv_id = None;
+        self.in_flight_sends.clear();
+        self.in_flight_handoffs.clear();
+        self.pending_mark_read = None;
+        self.selection_seq = self.selection_seq.saturating_add(1);
+        self.messages_req_seq = self.messages_req_seq.saturating_add(1);
+        self.selection_min_msg_seq = self.messages_req_seq;
+        self.threads_req_seq = self.threads_req_seq.saturating_add(1);
+        self.threads_filter_seq = self.threads_req_seq;
+        self.server_unresolved_convs.clear();
+    }
+
+    pub fn on_connected(&mut self, ok: bool) {
+        if !ok && (self.connected || self.bootstrap_loaded || self.last_seen_seq.is_some()) {
+            self.sse_disconnected_since_resync = true;
+        }
+        self.connected = ok;
+    }
+
+    pub fn on_bootstrap_loaded(&mut self, bootstrap: &DeskBootstrap) {
+        if bootstrap.ok {
+            self.bootstrap_loaded = true;
+            self.stop_all = bootstrap.stop_all;
+            if bootstrap.latest_seq > 0 {
+                match self.last_seen_seq {
+                    Some(prev) if prev >= bootstrap.latest_seq => {}
+                    _ => self.last_seen_seq = Some(bootstrap.latest_seq),
+                }
+            }
+        } else {
+            self.connected = false;
+            self.bootstrap_loaded = false;
+        }
+    }
+
+    pub fn last_seen_seq(&self) -> Option<i64> {
+        self.last_seen_seq
+    }
+
+    pub fn on_sse_frame(&mut self, frame: &DeskSseFrame) -> DeskSseAction {
+        let seq = frame.seq.or(frame.id);
+        if frame.event_type == "resync" {
+            self.sse_disconnected_since_resync = false;
+            if let Some(s) = seq {
+                self.last_seen_seq = Some(s);
+            }
+            return DeskSseAction::ResyncAll;
+        }
+        if frame.event_type == "connected" {
+            return self.on_sse_event(true, seq, &frame.conv_id);
+        }
+        self.on_sse_event(false, seq, &frame.conv_id)
+    }
+
+    pub fn on_sse_event(
+        &mut self,
+        is_connected_init: bool,
+        seq: Option<i64>,
+        conv_id: &str,
+    ) -> DeskSseAction {
+        if is_connected_init {
+            let reconnected = self.sse_disconnected_since_resync;
+            self.sse_disconnected_since_resync = false;
+            if let Some(s) = seq {
+                let changed = match self.last_seen_seq {
+                    Some(prev) => s != prev,
+                    None => false,
+                };
+                self.last_seen_seq = Some(s);
+                if reconnected || changed {
+                    return DeskSseAction::ResyncAll;
+                }
+                return DeskSseAction::IgnoreDuplicate;
+            }
+            if reconnected {
+                return DeskSseAction::ResyncAll;
+            }
+            return DeskSseAction::IgnoreDuplicate;
+        }
+
+        if let Some(s) = seq {
+            if let Some(prev) = self.last_seen_seq {
+                if s == prev {
+                    return DeskSseAction::IgnoreDuplicate;
+                }
+                if s < prev || s > prev.saturating_add(1) {
+                    self.last_seen_seq = Some(s);
+                    return DeskSseAction::ResyncAll;
+                }
+            }
+            self.last_seen_seq = Some(s);
+        }
+        DeskSseAction::RefreshTarget {
+            conv_id: conv_id.to_string(),
+        }
+    }
+
+    pub fn begin_fetch_threads(&mut self, filters_changed: bool) -> u64 {
+        self.threads_req_seq = self.threads_req_seq.saturating_add(1);
+        if filters_changed {
+            self.threads_filter_seq = self.threads_req_seq;
+            self.threads_has_more = false;
+            self.threads_next_cursor = None;
+            self.threads_loading_more = false;
+        }
+        self.threads_req_seq
+    }
+
+    pub fn begin_load_more_threads(&mut self) -> Option<(u64, String)> {
+        if !self.threads_has_more || self.threads_loading_more {
+            return None;
+        }
+        let cursor = self
+            .threads_next_cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        self.threads_loading_more = true;
+        self.threads_req_seq = self.threads_req_seq.saturating_add(1);
+        Some((self.threads_req_seq, cursor))
+    }
+
+    pub fn accept_threads_response(&mut self, request_seq: u64) -> bool {
+        if request_seq < self.threads_filter_seq || request_seq < self.last_applied_threads_seq {
+            return false;
+        }
+        self.last_applied_threads_seq = request_seq;
+        true
+    }
+
+    pub fn apply_threads_loaded(
+        &mut self,
+        request_seq: u64,
+        append: bool,
+        response: &DeskThreadsResponse,
+    ) -> bool {
+        if !response.ok {
+            if append && request_seq >= self.threads_filter_seq {
+                self.threads_loading_more = false;
+            }
+            return false;
+        }
+        if !self.accept_threads_response(request_seq) {
+            return false;
+        }
+        self.threads_loading_more = false;
+        self.threads_has_more = response.has_more;
+        self.threads_next_cursor = response
+            .next_cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(stopped) = response.stop_all {
+            self.stop_all = stopped;
+        }
+        for thread in &response.threads {
+            self.record_server_unresolved(thread);
+        }
+        true
+    }
+
+    pub fn on_threads_fetch_failed(&mut self, request_seq: u64, append: bool) {
+        if append && request_seq >= self.threads_filter_seq {
+            self.threads_loading_more = false;
+        }
+    }
+
+    pub fn select_thread(&mut self, conv_id: String) -> u64 {
+        let switched = self.selected_conv_id.as_deref() != Some(conv_id.as_str());
+        if switched {
+            self.active_conv = None;
+            self.active_messages.clear();
+            self.messages_has_more_older = false;
+            self.messages_older_cursor = None;
+            self.messages_latest_cursor = None;
+            self.loading_older_messages = false;
+        }
+        self.selected_conv_id = Some(conv_id.clone());
+        self.selection_seq = self.selection_seq.saturating_add(1);
+        self.messages_req_seq = self.messages_req_seq.saturating_add(1);
+        self.selection_min_msg_seq = self.messages_req_seq;
+        self.pending_mark_read = Some((conv_id, self.selection_seq));
+        self.messages_req_seq
+    }
+
+    pub fn begin_refresh_messages(&mut self) -> Option<(String, u64)> {
+        let conv_id = self.selected_conv_id.clone()?;
+        self.messages_req_seq = self.messages_req_seq.saturating_add(1);
+        Some((conv_id, self.messages_req_seq))
+    }
+
+    pub fn begin_delta_refresh_messages(
+        &mut self,
+        overlap: usize,
+    ) -> Option<(String, u64, DeskMessagesFetchMode)> {
+        let conv_id = self.selected_conv_id.clone()?;
+        self.messages_req_seq = self.messages_req_seq.saturating_add(1);
+        let mode = match self
+            .messages_latest_cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(after)
+                if self
+                    .active_conv
+                    .as_ref()
+                    .is_some_and(|c| c.id == conv_id) =>
+            {
+                DeskMessagesFetchMode::Delta {
+                    after: after.to_string(),
+                    overlap,
+                }
+            }
+            _ => DeskMessagesFetchMode::Initial,
+        };
+        Some((conv_id, self.messages_req_seq, mode))
+    }
+
+    pub fn begin_load_older_messages(&mut self) -> Option<(String, u64, DeskMessagesFetchMode)> {
+        if !self.messages_has_more_older || self.loading_older_messages {
+            return None;
+        }
+        let conv_id = self.selected_conv_id.clone()?;
+        if !self
+            .active_conv
+            .as_ref()
+            .is_some_and(|c| c.id == conv_id)
+        {
+            return None;
+        }
+        let before = self
+            .messages_older_cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        self.loading_older_messages = true;
+        self.messages_req_seq = self.messages_req_seq.saturating_add(1);
+        Some((
+            conv_id,
+            self.messages_req_seq,
+            DeskMessagesFetchMode::Older { before },
+        ))
+    }
+
+    pub fn on_messages_fetch_failed(
+        &mut self,
+        conv_id: &str,
+        request_seq: u64,
+        mode: &DeskMessagesFetchMode,
+    ) {
+        if matches!(mode, DeskMessagesFetchMode::Older { .. })
+            && self.selected_conv_id.as_deref() == Some(conv_id)
+            && request_seq >= self.selection_min_msg_seq
+        {
+            self.loading_older_messages = false;
+        }
+    }
+
+    pub fn apply_messages_loaded(
+        &mut self,
+        request_seq: u64,
+        detail: DeskThreadDetailResponse,
+    ) -> MessagesLoadedEffect {
+        self.apply_messages_loaded_with_mode(request_seq, &DeskMessagesFetchMode::Initial, detail)
+    }
+
+    pub fn apply_messages_loaded_with_mode(
+        &mut self,
+        request_seq: u64,
+        mode: &DeskMessagesFetchMode,
+        mut detail: DeskThreadDetailResponse,
+    ) -> MessagesLoadedEffect {
+        if !detail.ok {
+            self.on_messages_fetch_failed(&detail.conversation.id, request_seq, mode);
+            return MessagesLoadedEffect::IgnoredStale;
+        }
+        if self.selected_conv_id.as_deref() != Some(detail.conversation.id.as_str()) {
+            return MessagesLoadedEffect::IgnoredStale;
+        }
+        if request_seq < self.selection_min_msg_seq {
+            return MessagesLoadedEffect::IgnoredStale;
+        }
+        let is_older = matches!(mode, DeskMessagesFetchMode::Older { .. });
+        let is_delta = matches!(mode, DeskMessagesFetchMode::Delta { .. }) || detail.delta;
+        if !is_older && request_seq < self.last_applied_messages_seq {
+            return MessagesLoadedEffect::IgnoredStale;
+        }
+        if is_older
+            && !self
+                .active_conv
+                .as_ref()
+                .is_some_and(|c| c.id == detail.conversation.id)
+        {
+            self.loading_older_messages = false;
+            return MessagesLoadedEffect::IgnoredStale;
+        }
+
+        if let Some(stopped) = detail.conversation.stop_all {
+            self.stop_all = stopped;
+        }
+
+        let prev_last_message_id = self
+            .active_conv
+            .as_ref()
+            .filter(|c| c.id == detail.conversation.id)
+            .and_then(|c| c.last_message_id.clone());
+        if detail.conversation.last_message_id.is_none() && (is_older || is_delta) {
+            detail.conversation.last_message_id = prev_last_message_id;
+        }
+
+        if is_older {
+            self.loading_older_messages = false;
+            self.messages_has_more_older = detail.has_more;
+            self.messages_older_cursor = detail
+                .next_cursor
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            merge_desk_messages(
+                &mut self.active_messages,
+                detail.messages.clone(),
+                true,
+                &detail.delivery_updates,
+            );
+            self.record_server_unresolved(&detail.conversation);
+            self.active_conv = Some(detail.conversation.clone());
+            return MessagesLoadedEffect::Applied {
+                detail: Box::new(detail),
+                mark_read: None,
+                reconciled: None,
+            };
+        }
+
+        let reconciled = self.reconcile_local_uncertain_from_receipt(
+            &detail.conversation,
+            detail.request_receipt.as_ref(),
+        );
+
+        self.last_applied_messages_seq = request_seq;
+        if is_delta {
+            merge_desk_messages(
+                &mut self.active_messages,
+                detail.messages.clone(),
+                false,
+                &detail.delivery_updates,
+            );
+            if let Some(cur) = detail
+                .latest_cursor
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.messages_latest_cursor = Some(cur.to_string());
+            }
+            self.record_server_unresolved(&detail.conversation);
+            self.active_conv = Some(detail.conversation.clone());
+            return MessagesLoadedEffect::Applied {
+                detail: Box::new(detail),
+                mark_read: None,
+                reconciled,
+            };
+        }
+
+        self.loading_older_messages = false;
+        self.active_messages.clear();
+        merge_desk_messages(
+            &mut self.active_messages,
+            detail.messages.clone(),
+            false,
+            &detail.delivery_updates,
+        );
+        self.messages_has_more_older = detail.has_more;
+        self.messages_older_cursor = detail
+            .next_cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        self.messages_latest_cursor = detail
+            .latest_cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let mark_read = if self.pending_mark_read.as_ref()
+            == Some(&(detail.conversation.id.clone(), self.selection_seq))
+        {
+            self.pending_mark_read = None;
+            if self.connected {
+                build_read_request_for_conversation(&detail.conversation)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.record_server_unresolved(&detail.conversation);
+        self.active_conv = Some(detail.conversation.clone());
+        MessagesLoadedEffect::Applied {
+            detail: Box::new(detail),
+            mark_read,
+            reconciled,
+        }
+    }
+
+    fn reconcile_local_uncertain_from_receipt(
+        &mut self,
+        conv: &DeskThread,
+        receipt: Option<&DeskRequestReceipt>,
+    ) -> Option<UncertainReconcileEffect> {
+        let rec = self.uncertain_sends.get(&conv.id)?;
+        let r = receipt?;
+        let r_req_id = r.client_request_id.trim();
+        if r_req_id.is_empty() || r_req_id != rec.client_request_id {
+            return None;
+        }
+        let status = r.delivery_status.trim().to_ascii_lowercase();
+        match status.as_str() {
+            "sent" => {
+                if !r
+                    .created_task_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return None;
+                }
+                let removed = self.uncertain_sends.remove(&conv.id)?;
+                self.pending_client_request_ids
+                    .remove(&(conv.id.clone(), removed.action_kind));
+                match removed.action_kind {
+                    OutboundActionKind::SendMessage => {
+                        if let Some(d) = self.drafts.get_mut(&conv.id) {
+                            if d.text.trim() == removed.submitted_text
+                                && d.media_asset_ids == removed.submitted_media_ids
+                                && d.reply_to_id.trim() == removed.submitted_reply_to_id
+                            {
+                                d.text.clear();
+                                d.media_asset_ids.clear();
+                                d.reply_to_id.clear();
+                            }
+                        }
+                        self.prune_empty_draft(&conv.id);
+                    }
+                    OutboundActionKind::PrivateReply => {
+                        if let Some(d) = self.drafts.get_mut(&conv.id) {
+                            if d.text.trim() == removed.submitted_text {
+                                d.text.clear();
+                            }
+                        }
+                        self.prune_empty_draft(&conv.id);
+                    }
+                    OutboundActionKind::ApproveDraft | OutboundActionKind::SpecCard => {}
+                }
+                Some(UncertainReconcileEffect::ReconciledSent {
+                    notice: "Đã đối soát biên nhận: tin nhắn trước đã gửi thành công.".to_string(),
+                })
+            }
+            "failed" | "blocked" => {
+                let removed = self.uncertain_sends.remove(&conv.id)?;
+                self.pending_client_request_ids
+                    .remove(&(conv.id.clone(), removed.action_kind));
+                let err_detail = r.delivery_error.trim();
+                let error = if !err_detail.is_empty() {
+                    format!("Đã đối soát biên nhận ({status}): {err_detail}")
+                } else if status == "blocked" {
+                    "Đã đối soát biên nhận: lệnh gửi trước đã bị chặn (giữ nguyên bản nháp)."
+                        .to_string()
+                } else {
+                    "Đã đối soát biên nhận: lệnh gửi trước thất bại (giữ nguyên bản nháp)."
+                        .to_string()
+                };
+                Some(UncertainReconcileEffect::ReconciledTerminalError { error })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn pending_uncertain_request_id(&self, conv_id: &str) -> Option<String> {
+        self.uncertain_sends
+            .get(conv_id)
+            .map(|r| r.client_request_id.clone())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn draft(&self, conv_id: &str) -> DeskDraft {
+        self.drafts.get(conv_id).cloned().unwrap_or_default()
+    }
+
+    pub fn draft_mut(&mut self, conv_id: &str) -> &mut DeskDraft {
+        self.drafts.entry(conv_id.to_string()).or_default()
+    }
+
+    pub fn prune_empty_draft(&mut self, conv_id: &str) {
+        if let Some(d) = self.drafts.get(conv_id) {
+            if d.is_empty() {
+                self.drafts.remove(conv_id);
+            }
+        }
+    }
+
+    pub fn insert_draft_emoji(&mut self, conv_id: &str, emoji: &str) -> bool {
+        if emoji.is_empty() || self.is_sending(conv_id) {
+            return false;
+        }
+        self.draft_mut(conv_id).text.push_str(emoji);
+        true
+    }
+
+    pub fn is_sending(&self, conv_id: &str) -> bool {
+        self.in_flight_sends.contains_key(conv_id)
+    }
+
+    pub fn is_handoff_in_flight(&self, conv_id: &str) -> bool {
+        self.in_flight_handoffs.contains(conv_id)
+    }
+
+    pub fn uncertain_record(&self, conv_id: &str) -> Option<&UncertainSendRecord> {
+        self.uncertain_sends.get(conv_id)
+    }
+
+    pub fn is_uncertain_blocked(&self, conv_id: &str) -> bool {
+        if self.uncertain_sends.contains_key(conv_id) {
+            return true;
+        }
+        self.active_conv
+            .as_ref()
+            .filter(|c| c.id == conv_id)
+            .is_some_and(|c| {
+                c.has_unresolved_send
+                    || c.previous_send_uncertain
+                    || c.unresolved_send_task.as_ref().is_some_and(|t| {
+                        matches!(
+                            t.status.as_str(),
+                            "UNCERTAIN" | "QUARANTINED_RESTORE" | "SENDING"
+                        )
+                    })
+            })
+    }
+
+    fn record_server_unresolved(&mut self, thread: &DeskThread) {
+        if thread_has_server_unresolved(thread) {
+            self.server_unresolved_convs.insert(thread.id.clone());
+        } else {
+            self.server_unresolved_convs.remove(&thread.id);
+        }
+    }
+
+    pub fn acknowledge_local_uncertain(&mut self, conv_id: &str) -> bool {
+        let server_unresolved = self.server_unresolved_convs.contains(conv_id)
+            || match self.active_conv.as_ref().filter(|c| c.id == conv_id) {
+                Some(c) => thread_has_server_unresolved(c),
+                None => true,
+            };
+        if server_unresolved {
+            return false;
+        }
+        self.uncertain_sends.remove(conv_id).is_some()
+    }
+
+    fn require_active_send_context(&self, conv_id: &str) -> Result<&DeskThread, DeskSendBlockReason> {
+        if !self.connected {
+            return Err(DeskSendBlockReason::Disconnected);
+        }
+        if !self.bootstrap_loaded {
+            return Err(DeskSendBlockReason::BootstrapNotReady);
+        }
+        if self.stop_all {
+            return Err(DeskSendBlockReason::StopAllActive);
+        }
+        if self.selected_conv_id.as_deref() != Some(conv_id) {
+            return Err(DeskSendBlockReason::ActiveThreadMismatch);
+        }
+        let conv = self
+            .active_conv
+            .as_ref()
+            .filter(|c| c.id == conv_id)
+            .ok_or(DeskSendBlockReason::ActiveThreadMismatch)?;
+        if self.in_flight_sends.contains_key(conv_id) {
+            return Err(DeskSendBlockReason::SendInFlight);
+        }
+        if conv.has_unresolved_send
+            || conv.previous_send_uncertain
+            || conv.unresolved_send_task.is_some()
+            || self.uncertain_sends.contains_key(conv_id)
+        {
+            return Err(DeskSendBlockReason::UncertainPending);
+        }
+        Ok(conv)
+    }
+
+    pub fn set_draft_reply_to(
+        &mut self,
+        conv_id: &str,
+        msg_id: &str,
+    ) -> Result<(), DeskSendBlockReason> {
+        let clean = msg_id.trim();
+        if clean.is_empty() {
+            return Err(DeskSendBlockReason::InvalidQuoteTarget);
+        }
+        let conv = self.require_active_send_context(conv_id)?;
+        if !conv.capabilities.quote {
+            return Err(DeskSendBlockReason::CapabilityDisabled("quote"));
+        }
+        if !self
+            .active_messages
+            .iter()
+            .any(|m| m.id == clean && m.can_quote)
+        {
+            return Err(DeskSendBlockReason::InvalidQuoteTarget);
+        }
+        self.draft_mut(conv_id).reply_to_id = clean.to_string();
+        Ok(())
+    }
+
+    pub fn clear_draft_reply_to(&mut self, conv_id: &str) {
+        if let Some(d) = self.drafts.get_mut(conv_id) {
+            d.reply_to_id.clear();
+        }
+        self.prune_empty_draft(conv_id);
+    }
+
+    pub fn check_send_message(&self, conv_id: &str) -> Result<DeskDraft, DeskSendBlockReason> {
+        let conv = self.require_active_send_context(conv_id)?;
+        let draft = self.draft(conv_id);
+        let has_text = !draft.text.trim().is_empty();
+        let has_media = !draft.media_asset_ids.is_empty();
+        let reply_id = draft.reply_to_id.trim();
+        let has_quote = !reply_id.is_empty();
+        if !has_text && !has_media {
+            return Err(DeskSendBlockReason::EmptyPayload);
+        }
+        if draft.media_asset_ids.len() > MAX_MEDIA_ATTACHMENTS {
+            return Err(DeskSendBlockReason::TooManyMedia);
+        }
+        if has_text && !conv.capabilities.send_text {
+            return Err(DeskSendBlockReason::CapabilityDisabled("send_text"));
+        }
+        if has_media && !conv.capabilities.send_media {
+            return Err(DeskSendBlockReason::CapabilityDisabled("send_media"));
+        }
+        if has_quote {
+            if has_media {
+                return Err(DeskSendBlockReason::QuoteWithMediaUnsupported);
+            }
+            if !conv.capabilities.quote {
+                return Err(DeskSendBlockReason::CapabilityDisabled("quote"));
+            }
+            if !has_text {
+                return Err(DeskSendBlockReason::EmptyPayload);
+            }
+            if !self
+                .active_messages
+                .iter()
+                .any(|m| m.id == reply_id && m.can_quote)
+            {
+                return Err(DeskSendBlockReason::InvalidQuoteTarget);
+            }
+        }
+        Ok(draft)
+    }
+
+    pub fn check_attach_media(&self, conv_id: &str) -> Result<(), DeskSendBlockReason> {
+        let conv = self.require_active_send_context(conv_id)?;
+        if !conv.capabilities.send_media {
+            return Err(DeskSendBlockReason::CapabilityDisabled("send_media"));
+        }
+        Ok(())
+    }
+
+    pub fn check_approve_draft(&self, conv_id: &str) -> Result<(String, i64, i64), DeskSendBlockReason> {
+        let conv = self.require_active_send_context(conv_id)?;
+        if conv.handoff_state == "HUMAN_ACTIVE" {
+            return Err(DeskSendBlockReason::HumanActiveBlocksAi);
+        }
+        if !conv.capabilities.approve_draft {
+            return Err(DeskSendBlockReason::CapabilityDisabled("approve_draft"));
+        }
+        let text = conv.ai_draft_text.trim().to_string();
+        if text.is_empty() {
+            return Err(DeskSendBlockReason::EmptyPayload);
+        }
+        let hv = conv.handoff_version.ok_or(DeskSendBlockReason::MissingVersion)?;
+        let cv = conv.context_version.ok_or(DeskSendBlockReason::MissingVersion)?;
+        Ok((text, hv, cv))
+    }
+
+    pub fn check_private_reply(&self, conv_id: &str) -> Result<(String, String), DeskSendBlockReason> {
+        let conv = self.require_active_send_context(conv_id)?;
+        if !conv.capabilities.private_reply {
+            return Err(DeskSendBlockReason::CapabilityDisabled("private_reply"));
+        }
+        let draft = self.draft(conv_id);
+        let text = draft.text.trim().to_string();
+        if text.is_empty() {
+            return Err(DeskSendBlockReason::EmptyPayload);
+        }
+        let comment_id = conv
+            .latest_comment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(DeskSendBlockReason::MissingCommentId)?
+            .to_string();
+        Ok((text, comment_id))
+    }
+
+    pub fn check_send_spec_card(&self, conv_id: &str, sku: &str) -> Result<String, DeskSendBlockReason> {
+        let conv = self.require_active_send_context(conv_id)?;
+        if !conv.capabilities.spec_card {
+            return Err(DeskSendBlockReason::CapabilityDisabled("spec_card"));
+        }
+        let clean_sku = sku.trim().to_string();
+        if clean_sku.is_empty() {
+            return Err(DeskSendBlockReason::EmptyPayload);
+        }
+        Ok(clean_sku)
+    }
+
+    pub fn check_set_handoff(&self, conv_id: &str, target_state: &str) -> Result<i64, DeskSendBlockReason> {
+        if !self.connected {
+            return Err(DeskSendBlockReason::Disconnected);
+        }
+        if !self.bootstrap_loaded {
+            return Err(DeskSendBlockReason::BootstrapNotReady);
+        }
+        if self.selected_conv_id.as_deref() != Some(conv_id) {
+            return Err(DeskSendBlockReason::ActiveThreadMismatch);
+        }
+        let conv = self
+            .active_conv
+            .as_ref()
+            .filter(|c| c.id == conv_id)
+            .ok_or(DeskSendBlockReason::ActiveThreadMismatch)?;
+        if self.in_flight_handoffs.contains(conv_id) {
+            return Err(DeskSendBlockReason::HandoffInFlight);
+        }
+        if !matches!(
+            target_state,
+            "AI_AUTO" | "AI_DRAFT" | "HUMAN_ACTIVE" | "WAITING_HUMAN"
+        ) {
+            return Err(DeskSendBlockReason::InvalidHandoffState);
+        }
+        conv.handoff_version.ok_or(DeskSendBlockReason::MissingVersion)
+    }
+
+    fn stable_client_request_id(
+        &mut self,
+        conv_id: &str,
+        kind: OutboundActionKind,
+        fingerprint: String,
+    ) -> String {
+        let key = (conv_id.to_string(), kind);
+        if let Some(existing) = self.pending_client_request_ids.get(&key) {
+            if existing.fingerprint == fingerprint
+                && is_valid_client_request_id(&existing.client_request_id)
+            {
+                return existing.client_request_id.clone();
+            }
+        }
+        self.next_request_nonce = self.next_request_nonce.saturating_add(1);
+        let id = generate_client_request_id(kind, conv_id, &fingerprint, self.next_request_nonce);
+        self.pending_client_request_ids.insert(
+            key,
+            PendingClientRequestId {
+                fingerprint,
+                client_request_id: id.clone(),
+            },
+        );
+        id
+    }
+
+    pub fn prepare_send_message(
+        &mut self,
+        conv_id: &str,
+        sender_name: &str,
+    ) -> Result<DeskSendMessageRequest, DeskSendBlockReason> {
+        let draft = self.check_send_message(conv_id)?;
+        let text = draft.text.trim().to_string();
+        let media_asset_ids = draft.media_asset_ids;
+        let reply_clean = draft.reply_to_id.trim().to_string();
+        let reply_to_id = if reply_clean.is_empty() {
+            None
+        } else {
+            Some(reply_clean.clone())
+        };
+        let fingerprint = compute_payload_fingerprint(&[
+            "send",
+            conv_id,
+            &text,
+            &media_asset_ids.join(","),
+            &reply_clean,
+        ]);
+        let client_request_id =
+            self.stable_client_request_id(conv_id, OutboundActionKind::SendMessage, fingerprint);
+        self.in_flight_sends.insert(
+            conv_id.to_string(),
+            InFlightSend {
+                action_kind: OutboundActionKind::SendMessage,
+                client_request_id: client_request_id.clone(),
+                submitted_text: text.clone(),
+                submitted_media_ids: media_asset_ids.clone(),
+                submitted_reply_to_id: reply_clean,
+            },
+        );
+        Ok(DeskSendMessageRequest {
+            conv_id: conv_id.to_string(),
+            text,
+            sender_name: normalize_sender_name(sender_name),
+            approve_draft: false,
+            media_asset_ids,
+            reply_to_id,
+            client_request_id,
+            expected_handoff_version: None,
+            expected_context_version: None,
+        })
+    }
+
+    pub fn prepare_approve_draft(
+        &mut self,
+        conv_id: &str,
+        sender_name: &str,
+    ) -> Result<DeskSendMessageRequest, DeskSendBlockReason> {
+        let (text, hv, cv) = self.check_approve_draft(conv_id)?;
+        let hv_s = hv.to_string();
+        let cv_s = cv.to_string();
+        let fingerprint = compute_payload_fingerprint(&["approve", conv_id, &text, &hv_s, &cv_s]);
+        let client_request_id =
+            self.stable_client_request_id(conv_id, OutboundActionKind::ApproveDraft, fingerprint);
+        self.in_flight_sends.insert(
+            conv_id.to_string(),
+            InFlightSend {
+                action_kind: OutboundActionKind::ApproveDraft,
+                client_request_id: client_request_id.clone(),
+                submitted_text: text.clone(),
+                submitted_media_ids: Vec::new(),
+                submitted_reply_to_id: String::new(),
+            },
+        );
+        Ok(DeskSendMessageRequest {
+            conv_id: conv_id.to_string(),
+            text,
+            sender_name: normalize_sender_name(sender_name),
+            approve_draft: true,
+            media_asset_ids: Vec::new(),
+            reply_to_id: None,
+            client_request_id,
+            expected_handoff_version: Some(hv),
+            expected_context_version: Some(cv),
+        })
+    }
+
+    pub fn prepare_private_reply(
+        &mut self,
+        conv_id: &str,
+        sender_name: &str,
+    ) -> Result<DeskPrivateReplyRequest, DeskSendBlockReason> {
+        let (text, comment_id) = self.check_private_reply(conv_id)?;
+        let fingerprint =
+            compute_payload_fingerprint(&["private", conv_id, &comment_id, &text]);
+        let client_request_id =
+            self.stable_client_request_id(conv_id, OutboundActionKind::PrivateReply, fingerprint);
+        self.in_flight_sends.insert(
+            conv_id.to_string(),
+            InFlightSend {
+                action_kind: OutboundActionKind::PrivateReply,
+                client_request_id: client_request_id.clone(),
+                submitted_text: text.clone(),
+                submitted_media_ids: Vec::new(),
+                submitted_reply_to_id: String::new(),
+            },
+        );
+        Ok(DeskPrivateReplyRequest {
+            conv_id: conv_id.to_string(),
+            text,
+            comment_id,
+            sender_name: normalize_sender_name(sender_name),
+            client_request_id,
+        })
+    }
+
+    pub fn prepare_send_spec_card(
+        &mut self,
+        conv_id: &str,
+        sku: &str,
+        sender_name: &str,
+    ) -> Result<DeskSpecCardRequest, DeskSendBlockReason> {
+        let clean_sku = self.check_send_spec_card(conv_id, sku)?;
+        let fingerprint = compute_payload_fingerprint(&["spec", conv_id, &clean_sku]);
+        let client_request_id =
+            self.stable_client_request_id(conv_id, OutboundActionKind::SpecCard, fingerprint);
+        self.in_flight_sends.insert(
+            conv_id.to_string(),
+            InFlightSend {
+                action_kind: OutboundActionKind::SpecCard,
+                client_request_id: client_request_id.clone(),
+                submitted_text: clean_sku.clone(),
+                submitted_media_ids: Vec::new(),
+                submitted_reply_to_id: String::new(),
+            },
+        );
+        Ok(DeskSpecCardRequest {
+            conv_id: conv_id.to_string(),
+            sku: clean_sku,
+            sender_name: normalize_sender_name(sender_name),
+            client_request_id,
+        })
+    }
+
+    pub fn prepare_set_handoff(
+        &mut self,
+        conv_id: &str,
+        target_state: &str,
+    ) -> Result<DeskHandoffRequest, DeskSendBlockReason> {
+        let expected_handoff_version = self.check_set_handoff(conv_id, target_state)?;
+        self.in_flight_handoffs.insert(conv_id.to_string());
+        Ok(DeskHandoffRequest {
+            conv_id: conv_id.to_string(),
+            state: target_state.to_string(),
+            expected_handoff_version,
+        })
+    }
+
+    pub fn apply_send_result(
+        &mut self,
+        conv_id: &str,
+        action_kind: OutboundActionKind,
+        client_request_id: &str,
+        outcome: DeskPostOutcome,
+    ) -> SendResultEffect {
+        let inflight = match self.in_flight_sends.get(conv_id) {
+            Some(entry) if entry.client_request_id == client_request_id => {
+                self.in_flight_sends.remove(conv_id)
+            }
+            _ => None,
+        };
+        if outcome.stop_all_triggered {
+            self.stop_all = true;
+        }
+        match outcome.outcome {
+            DeskDeliveryOutcome::Sent | DeskDeliveryOutcome::Queued => {
+                self.pending_client_request_ids
+                    .remove(&(conv_id.to_string(), action_kind));
+                match action_kind {
+                    OutboundActionKind::SendMessage => {
+                        if let Some(in_f) = inflight {
+                            if let Some(d) = self.drafts.get_mut(conv_id) {
+                                if d.text.trim() == in_f.submitted_text
+                                    && d.media_asset_ids == in_f.submitted_media_ids
+                                    && d.reply_to_id.trim() == in_f.submitted_reply_to_id
+                                {
+                                    d.text.clear();
+                                    d.media_asset_ids.clear();
+                                    d.reply_to_id.clear();
+                                }
+                            }
+                            self.prune_empty_draft(conv_id);
+                        }
+                    }
+                    OutboundActionKind::PrivateReply => {
+                        if let Some(in_f) = inflight {
+                            if let Some(d) = self.drafts.get_mut(conv_id) {
+                                if d.text.trim() == in_f.submitted_text {
+                                    d.text.clear();
+                                }
+                            }
+                            self.prune_empty_draft(conv_id);
+                        }
+                    }
+                    OutboundActionKind::ApproveDraft => {
+                        if let Some(conv) = self.active_conv.as_mut() {
+                            if conv.id == conv_id {
+                                conv.ai_draft_text.clear();
+                            }
+                        }
+                    }
+                    OutboundActionKind::SpecCard => {}
+                }
+                let notice = match (action_kind, outcome.outcome) {
+                    (OutboundActionKind::PrivateReply, DeskDeliveryOutcome::Sent) => {
+                        "Đã nhắn riêng Messenger từ bình luận.".to_string()
+                    }
+                    (OutboundActionKind::PrivateReply, _) => {
+                        "Đã xếp hàng nhắn riêng Messenger từ bình luận.".to_string()
+                    }
+                    (OutboundActionKind::SpecCard, DeskDeliveryOutcome::Sent) => {
+                        "Đã gửi Spec-Card thành công.".to_string()
+                    }
+                    (OutboundActionKind::SpecCard, _) => {
+                        "Đã xếp hàng gửi Spec-Card.".to_string()
+                    }
+                    (OutboundActionKind::ApproveDraft, DeskDeliveryOutcome::Sent) => {
+                        "Đã duyệt và gửi bản nháp AI.".to_string()
+                    }
+                    (OutboundActionKind::ApproveDraft, _) => {
+                        "Đã duyệt bản nháp AI và đưa vào hàng đợi gửi.".to_string()
+                    }
+                    (OutboundActionKind::SendMessage, DeskDeliveryOutcome::Sent) => {
+                        "Đã gửi tin nhắn.".to_string()
+                    }
+                    (OutboundActionKind::SendMessage, _) => {
+                        "Đã xếp hàng gửi tin nhắn.".to_string()
+                    }
+                };
+                SendResultEffect::Delivered {
+                    notice,
+                    refresh_conv: true,
+                }
+            }
+            DeskDeliveryOutcome::Uncertain => {
+                let detail = if outcome.detail.trim().is_empty() {
+                    "Trạng thái gửi không chắc chắn (UNCERTAIN). Không tự gửi lại — hãy làm mới để đối soát."
+                        .to_string()
+                } else {
+                    format!(
+                        "Gửi chưa rõ kết quả (UNCERTAIN): {}. Giữ nguyên bản nháp, không tự gửi lại.",
+                        outcome.detail.trim()
+                    )
+                };
+                let (submitted_text, submitted_media_ids, submitted_reply_to_id) = match inflight {
+                    Some(in_f) => (
+                        in_f.submitted_text,
+                        in_f.submitted_media_ids,
+                        in_f.submitted_reply_to_id,
+                    ),
+                    None => (String::new(), Vec::new(), String::new()),
+                };
+                self.uncertain_sends.insert(
+                    conv_id.to_string(),
+                    UncertainSendRecord {
+                        action_kind,
+                        client_request_id: client_request_id.to_string(),
+                        detail: detail.clone(),
+                        submitted_text,
+                        submitted_media_ids,
+                        submitted_reply_to_id,
+                    },
+                );
+                SendResultEffect::Uncertain {
+                    error: detail,
+                    refresh_conv: true,
+                }
+            }
+            DeskDeliveryOutcome::Failed | DeskDeliveryOutcome::Blocked => {
+                let error = if !outcome.detail.trim().is_empty() {
+                    format!("Gửi thất bại: {}", outcome.detail.trim())
+                } else if outcome.version_conflict {
+                    "Hội thoại đã thay đổi phiên bản (HTTP 409) — giữ nguyên bản nháp và tải lại."
+                        .to_string()
+                } else if outcome.stop_all_triggered {
+                    "STOP_ALL đang bật — lệnh gửi bị chặn, đã giữ lại bản nháp.".to_string()
+                } else if outcome.http_status > 0 {
+                    format!(
+                        "Gửi thất bại (HTTP {}) — đã giữ lại bản nháp.",
+                        outcome.http_status
+                    )
+                } else {
+                    "Gửi thất bại — đã giữ lại bản nháp.".to_string()
+                };
+                SendResultEffect::Failed {
+                    error,
+                    refresh_conv: outcome.version_conflict || outcome.stop_all_triggered,
+                    refresh_bootstrap: outcome.stop_all_triggered,
+                }
+            }
+        }
+    }
+
+    pub fn apply_handoff_result(&mut self, res: &DeskHandoffOutcome) {
+        self.in_flight_handoffs.remove(&res.conv_id);
+        if res.ok {
+            if let Some(conv) = self.active_conv.as_mut() {
+                if conv.id == res.conv_id {
+                    if let Some(st) = &res.handoff_state {
+                        conv.handoff_state = st.clone();
+                    }
+                    if let Some(ver) = res.handoff_version {
+                        conv.handoff_version = Some(ver);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn apply_read_result(&mut self, res: &DeskReadOutcome) {
+        if res.ok && !res.conflict {
+            if let Some(conv) = self.active_conv.as_mut() {
+                if conv.id == res.conv_id {
+                    conv.is_unread = res.is_unread.unwrap_or(false);
+                    conv.unread_count = res.unread_count.unwrap_or(0);
+                    if res.unread_version.is_some() {
+                        conv.unread_version = res.unread_version.clone();
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn normalize_sender_name(sender_name: &str) -> String {
+    let trimmed = sender_name.trim();
+    if trimmed.is_empty() {
+        "Sale".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn is_valid_client_request_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_CLIENT_REQUEST_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn compute_payload_fingerprint(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hex_encode(&hasher.finalize())
+}
+
+fn generate_client_request_id(
+    kind: OutboundActionKind,
+    conv_id: &str,
+    fingerprint: &str,
+    nonce: u64,
+) -> String {
+    let mut rand_bytes = [0u8; 8];
+    if getrandom::fill(&mut rand_bytes).is_err() {
+        let mut fallback = Sha256::new();
+        fallback.update(conv_id.as_bytes());
+        fallback.update(nonce.to_le_bytes());
+        let digest = fallback.finalize();
+        rand_bytes.copy_from_slice(&digest[..8]);
+    }
+    let rand_hex = hex_encode(&rand_bytes);
+    let fp_prefix: String = fingerprint.chars().take(16).collect();
+    let candidate = format!("{}_{}_{}", kind.key_prefix(), rand_hex, fp_prefix);
+    candidate.chars().take(MAX_CLIENT_REQUEST_ID_LEN).collect()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn build_read_request_for_conversation(conv: &DeskThread) -> Option<DeskReadRequest> {
+    if !conv.is_unread && conv.unread_count == 0 {
+        return None;
+    }
+    let expected_context_version = conv.context_version?;
+    let last_seen_message_id = conv
+        .last_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some(DeskReadRequest {
+        conv_id: conv.id.clone(),
+        expected_context_version,
+        expected_unread_version: conv.unread_version.clone(),
+        last_seen_message_id,
+    })
+}
+
+pub fn build_threads_query_params(
+    query: &ThreadQuery,
+    limit: usize,
+) -> Vec<(&'static str, String)> {
+    let mut params: Vec<(&'static str, String)> = vec![("limit", limit.to_string())];
+    if !query.channel.trim().is_empty() {
+        params.push(("channel", query.channel.trim().to_string()));
+    }
+    if !query.peer.trim().is_empty() {
+        params.push(("peer", query.peer.trim().to_string()));
+    }
+    if !query.account_id.trim().is_empty() {
+        params.push(("account_id", query.account_id.trim().to_string()));
+    }
+    if !query.who.trim().is_empty() {
+        params.push(("who", query.who.trim().to_string()));
+    }
+    if !query.handoff.trim().is_empty() {
+        params.push(("handoff", query.handoff.trim().to_string()));
+    }
+    if !query.outcome.trim().is_empty() {
+        params.push(("outcome", query.outcome.trim().to_string()));
+    }
+    if !query.q.trim().is_empty() {
+        params.push(("q", query.q.trim().to_string()));
+    }
+    if query.unread_only {
+        params.push(("unread_only", "true".into()));
+    }
+    if let Some(cur) = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        params.push(("cursor", cur.to_string()));
+    }
+    params
+}
+
+pub fn build_fetch_messages_query(limit: usize) -> Vec<(&'static str, String)> {
+    build_fetch_messages_query_with_mode(limit, &DeskMessagesFetchMode::Initial)
+}
+
+pub fn build_fetch_messages_query_with_mode(
+    limit: usize,
+    mode: &DeskMessagesFetchMode,
+) -> Vec<(&'static str, String)> {
+    build_fetch_messages_query_with_receipt(limit, mode, None)
+}
+
+pub fn build_fetch_messages_query_with_receipt(
+    limit: usize,
+    mode: &DeskMessagesFetchMode,
+    client_request_id: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut params = vec![("limit", limit.to_string())];
+    match mode {
+        DeskMessagesFetchMode::Initial => {}
+        DeskMessagesFetchMode::Older { before } => {
+            if !before.trim().is_empty() {
+                params.push(("before", before.trim().to_string()));
+            }
+        }
+        DeskMessagesFetchMode::Delta { after, overlap } => {
+            if !after.trim().is_empty() {
+                params.push(("after", after.trim().to_string()));
+            }
+            if *overlap > 0 {
+                params.push(("overlap", overlap.to_string()));
+            }
+        }
+    }
+    if let Some(req_id) = client_request_id
+        .map(str::trim)
+        .filter(|s| is_valid_client_request_id(s))
+    {
+        params.push(("client_request_id", req_id.to_string()));
+    }
+    params
+}
+
+pub fn merge_desk_threads(
+    existing: &mut Vec<DeskThread>,
+    incoming: Vec<DeskThread>,
+    append: bool,
+) {
+    if !append {
+        let mut seen = HashSet::new();
+        let mut deduped = Vec::with_capacity(incoming.len());
+        for t in incoming {
+            if !t.id.is_empty() && seen.insert(t.id.clone()) {
+                deduped.push(t);
+            }
+        }
+        *existing = deduped;
+        return;
+    }
+    for t in incoming {
+        if t.id.is_empty() {
+            continue;
+        }
+        if let Some(slot) = existing.iter_mut().find(|e| e.id == t.id) {
+            *slot = t;
+        } else {
+            existing.push(t);
+        }
+    }
+}
+
+pub fn merge_desk_messages(
+    existing: &mut Vec<DeskMessage>,
+    incoming: Vec<DeskMessage>,
+    prepend_older: bool,
+    delivery_updates: &HashMap<String, DeskDeliveryUpdate>,
+) {
+    if prepend_older {
+        let mut seen_batch = HashSet::new();
+        let mut prefix = Vec::with_capacity(incoming.len());
+        for msg in incoming {
+            if msg.id.is_empty() || !seen_batch.insert(msg.id.clone()) {
+                continue;
+            }
+            if let Some(slot) = existing.iter_mut().find(|m| m.id == msg.id) {
+                *slot = msg;
+            } else {
+                prefix.push(msg);
+            }
+        }
+        if !prefix.is_empty() {
+            let tail = std::mem::take(existing);
+            prefix.extend(tail);
+            *existing = prefix;
+        }
+    } else {
+        for msg in incoming {
+            if msg.id.is_empty() {
+                continue;
+            }
+            if let Some(slot) = existing.iter_mut().find(|m| m.id == msg.id) {
+                *slot = msg;
+            } else if msg.created_at_ms > 0 {
+                let pos = existing.iter().position(|cur| {
+                    cur.created_at_ms > 0
+                        && (cur.created_at_ms > msg.created_at_ms
+                            || (cur.created_at_ms == msg.created_at_ms && cur.id > msg.id))
+                });
+                if let Some(idx) = pos {
+                    existing.insert(idx, msg);
+                } else {
+                    existing.push(msg);
+                }
+            } else {
+                existing.push(msg);
+            }
+        }
+    }
+
+    for msg in existing.iter_mut() {
+        if let Some(upd) = delivery_updates.get(&msg.id) {
+            msg.delivery_status = upd.delivery_status.clone();
+            msg.delivery_error = upd.delivery_error.clone();
+        }
+    }
+}
+
+pub fn parse_sse_frames(buf: &mut String) -> Vec<DeskSseFrame> {
+    let mut frames = Vec::new();
+    loop {
+        let split = match (buf.find("\r\n\r\n"), buf.find("\n\n")) {
+            (Some(a), Some(b)) if a <= b => Some((a, 4)),
+            (Some(_), Some(b)) => Some((b, 2)),
+            (Some(a), None) => Some((a, 4)),
+            (None, Some(b)) => Some((b, 2)),
+            (None, None) => None,
+        };
+        let Some((pos, delim_len)) = split else {
+            break;
+        };
+        let raw_frame = buf[..pos].to_string();
+        buf.drain(..pos + delim_len);
+        let mut frame_id: Option<i64> = None;
+        let mut data_lines = Vec::new();
+        for line in raw_frame.lines() {
+            let trimmed = line.trim_end_matches('\r');
+            if let Some(rest) = trimmed.strip_prefix("id:") {
+                if let Ok(parsed_id) = rest.trim().parse::<i64>() {
+                    if parsed_id >= 0 {
+                        frame_id = Some(parsed_id);
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("data:") {
+                data_lines.push(rest.trim_start());
+            }
+        }
+        if data_lines.is_empty() {
+            continue;
+        }
+        let payload = data_lines.join("\n");
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload.trim()) {
+            let event_type = val
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let seq = val.get("seq").and_then(|v| v.as_i64()).or(frame_id);
+            let conv_id = val
+                .get("conv_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            frames.push(DeskSseFrame {
+                id: frame_id,
+                event_type,
+                seq,
+                conv_id,
+            });
+        }
+    }
+    frames
+}
+
+pub fn detect_allowed_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+pub fn read_and_validate_upload_image(path: &Path) -> Result<(Vec<u8>, &'static str), String> {
+    let file = std::fs::File::open(path).map_err(|_| "Không mở được tệp ảnh.".to_string())?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > MAX_UPLOAD_IMAGE_BYTES as u64 {
+            return Err("Ảnh vượt quá giới hạn 20 MB.".to_string());
+        }
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_UPLOAD_IMAGE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|_| "Không đọc được dữ liệu ảnh.".to_string())?;
+    if buf.is_empty() {
+        return Err("Tệp ảnh trống.".to_string());
+    }
+    if buf.len() > MAX_UPLOAD_IMAGE_BYTES {
+        return Err("Ảnh vượt quá giới hạn 20 MB.".to_string());
+    }
+    let mime = detect_allowed_image_mime(&buf)
+        .ok_or_else(|| "Ảnh không hợp lệ. Chỉ hỗ trợ PNG, JPEG hoặc WebP.".to_string())?;
+    Ok((buf, mime))
+}
+
+pub fn is_trusted_cdn_host(host: &str) -> bool {
+    let clean = host.trim().to_ascii_lowercase();
+    let clean = clean.strip_suffix('.').unwrap_or(&clean);
+    if clean.is_empty() || clean.contains("..") {
+        return false;
+    }
+    TRUSTED_CDN_DOMAIN_SUFFIXES.iter().any(|&suffix| {
+        clean == suffix
+            || (clean.len() > suffix.len()
+                && clean.ends_with(suffix)
+                && clean.as_bytes()[clean.len() - suffix.len() - 1] == b'.')
+    })
+}
+
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(mapped));
+            }
+            let seg = v6.segments();
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+            {
+                return false;
+            }
+            (seg[0] & 0xe000) == 0x2000
+        }
+    }
+}
+
+fn is_safe_relative_media_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 160
+        && !segment.contains("..")
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+pub fn build_bridge_system_tasks_url(
+    base_url: &str,
+    task_status: &str,
+) -> Result<String, &'static str> {
+    if !matches!(task_status, "UNCERTAIN" | "PENDING" | "ALL") {
+        return Err("INVALID_TASK_STATUS");
+    }
+    let raw = base_url.trim();
+    if raw.is_empty()
+        || raw.len() > 512
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '\\'))
+    {
+        return Err("INVALID_BASE_URL");
+    }
+    let parsed = reqwest::Url::parse(raw).map_err(|_| "INVALID_BASE_URL")?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("USERINFO_NOT_ALLOWED");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("QUERY_OR_FRAGMENT_NOT_ALLOWED");
+    }
+    let host_raw = parsed.host_str().ok_or("MISSING_HOST")?;
+    let host_norm = host_raw
+        .trim()
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let is_loopback = matches!(host_norm.as_str(), "localhost" | "127.0.0.1" | "::1");
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        _ => return Err("HTTPS_OR_LOOPBACK_REQUIRED"),
+    }
+    let path_prefix = parsed.path().trim_end_matches('/');
+    if path_prefix.split('/').any(|seg| seg == "..") {
+        return Err("UNSAFE_PATH");
+    }
+    let mut target = parsed.clone();
+    target.set_path(&format!("{path_prefix}/system"));
+    target.set_query(Some(&format!("task_status={task_status}")));
+    target.set_fragment(None);
+    Ok(target.to_string())
+}
+
+fn thread_has_server_unresolved(thread: &DeskThread) -> bool {
+    thread.has_unresolved_send
+        || thread.previous_send_uncertain
+        || thread.unresolved_send_task.is_some()
+}
+
+pub fn build_bridge_reconcile_action(
+    base_url: &str,
+    task: Option<&DeskUnresolvedSendTask>,
+) -> Result<(&'static str, String), &'static str> {
+    let (label, status) = match task.map(|t| t.status.as_str()) {
+        Some("PENDING") => ("Xem tin đang chờ trên Bridge", "PENDING"),
+        Some("LEASED") | Some("SENDING") => ("Mở Hệ thống Bridge", "ALL"),
+        _ => ("Mở đối soát trên Bridge", "UNCERTAIN"),
+    };
+    let url = build_bridge_system_tasks_url(base_url, status)?;
+    Ok((label, url))
+}
+
+pub fn sanitize_unresolved_reason(raw: &str) -> String {
+    let compact: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = compact.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("access_token")
+        || lower.contains("bearer ")
+        || lower.contains("api_token")
+        || lower.contains("page_token")
+        || lower.contains("authorization:")
+    {
+        return "Lỗi kỹ thuật đã được ẩn thông tin nhạy cảm".to_string();
+    }
+    trimmed.chars().take(140).collect()
+}
+
+pub fn format_unresolved_task_summary(task: &DeskUnresolvedSendTask) -> String {
+    let tid = task.task_id.trim();
+    let mut parts: Vec<String> = Vec::new();
+    if !tid.is_empty() {
+        parts.push(format!("Mã tác vụ: {tid}"));
+    }
+    let ts = if !task.created_at_vn.trim().is_empty() {
+        task.created_at_vn.trim()
+    } else {
+        task.created_at.trim()
+    };
+    if !ts.is_empty() {
+        parts.push(format!("Thời gian: {ts}"));
+    }
+    let reason = sanitize_unresolved_reason(&task.error_message);
+    if !reason.is_empty() {
+        parts.push(format!("Lý do: {reason}"));
+    } else if !task.has_provider_receipt && task.status == "UNCERTAIN" {
+        parts.push("Chưa có mã biên nhận từ kênh gốc — cần đối soát thủ công trên Bridge".to_string());
+    }
+    parts.join(" · ")
+}
+
+pub fn resolve_image_fetch_target(
+    base_url: &str,
+    raw_url: &str,
+) -> Result<DeskImageFetchTarget, &'static str> {
+    let raw = raw_url.trim();
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '\\'))
+    {
+        return Err("INVALID_URL");
+    }
+
+    if let Some(rest) = raw
+        .strip_prefix("/api/media/files/")
+        .or_else(|| raw.strip_prefix("/api/media/inbound/"))
+    {
+        if !is_safe_relative_media_segment(rest) {
+            return Err("UNSAFE_RELATIVE_PATH");
+        }
+        let base = base_url.trim().trim_end_matches('/');
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
+            return Err("INVALID_BASE_URL");
+        }
+        return Ok(DeskImageFetchTarget::BridgeRelative {
+            full_url: format!("{base}{raw}"),
+        });
+    }
+
+    if raw.starts_with('/') {
+        return Err("DISALLOWED_RELATIVE_PATH");
+    }
+
+    let parsed = reqwest::Url::parse(raw).map_err(|_| "INVALID_URL")?;
+    if parsed.scheme() != "https" {
+        return Err("HTTPS_REQUIRED");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("USERINFO_NOT_ALLOWED");
+    }
+    if parsed.port().is_some_and(|p| p != 443) {
+        return Err("DISALLOWED_PORT");
+    }
+    let host_raw = parsed.host_str().ok_or("MISSING_HOST")?;
+    let host = host_raw
+        .trim()
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host).to_string();
+    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
+        return Err("IP_LITERAL_NOT_ALLOWED");
+    }
+    if matches!(
+        host.as_str(),
+        "localhost" | "localhost.localdomain" | "ip6-localhost" | "ip6-loopback"
+    ) || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
+    {
+        return Err("LOCAL_HOST_NOT_ALLOWED");
+    }
+    if !is_trusted_cdn_host(&host) {
+        return Err("UNTRUSTED_CDN_HOST");
+    }
+    Ok(DeskImageFetchTarget::TrustedCdnHttps {
+        url: parsed.to_string(),
+        host,
+    })
+}
+
+pub fn decode_bounded_color_image(bytes: &[u8]) -> Option<egui::ColorImage> {
+    if bytes.is_empty() || bytes.len() > MAX_FETCH_IMAGE_BYTES {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+
+    let mut dim_reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    dim_reader.limits(limits.clone());
+    let (w, h) = dim_reader.into_dimensions().ok()?;
+    if w == 0
+        || h == 0
+        || w > MAX_DECODE_IMAGE_DIM
+        || h > MAX_DECODE_IMAGE_DIM
+        || (w as u64).saturating_mul(h as u64) > MAX_DECODE_IMAGE_PIXELS
+    {
+        return None;
+    }
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    let dyn_img = reader.decode().ok()?;
+    let rgba = dyn_img.into_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    if rw == 0
+        || rh == 0
+        || rw > MAX_DECODE_IMAGE_DIM
+        || rh > MAX_DECODE_IMAGE_DIM
+        || (rw as u64).saturating_mul(rh as u64) > MAX_DECODE_IMAGE_PIXELS
+    {
+        return None;
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [rw as usize, rh as usize],
+        rgba.as_raw(),
+    ))
+}
+
+pub fn decode_bounded_image_with_generation(
+    bytes: &[u8],
+    generation: &RequestGeneration,
+    ticket: u64,
+) -> Option<(egui::ColorImage, Arc<Vec<u8>>)> {
+    if !generation.is_current(ticket) {
+        return None;
+    }
+    let img = decode_bounded_color_image(bytes)?;
+    if !generation.is_current(ticket) {
+        return None;
+    }
+    Some((img, Arc::new(bytes.to_vec())))
+}
+
+pub fn resolve_document_fetch_target(
+    base_url: &str,
+    raw_url: &str,
+) -> Result<DeskImageFetchTarget, &'static str> {
+    resolve_image_fetch_target(base_url, raw_url)
+}
+
+pub fn is_safe_https_external_url(raw_url: &str) -> bool {
+    let raw = raw_url.trim();
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '\\'))
+    {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_raw
+        .trim()
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    if host.is_empty()
+        || matches!(
+            host,
+            "localhost" | "localhost.localdomain" | "ip6-localhost" | "ip6-loopback"
+        )
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_public_ip(ip);
+    }
+    true
+}
+
+fn url_path_leaf(raw_url: &str) -> &str {
+    let before_frag = raw_url.split('#').next().unwrap_or(raw_url);
+    let before_query = before_frag.split('?').next().unwrap_or(before_frag);
+    before_query
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+}
+
+fn strip_file_display_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for prefix in ["[Tập tin]", "[Tệp đính kèm]", "[File]"] {
+        if trimmed == prefix {
+            return "";
+        }
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
+pub fn resolve_desk_file_name(msg: &DeskMessage, url: &str) -> (String, String) {
+    let caption = strip_file_display_prefix(&msg.caption_text);
+    let content = strip_file_display_prefix(&msg.content_text);
+    let leaf = url_path_leaf(url);
+    let candidate = if !caption.is_empty() && !crate::chat::attachment_file_extension(caption).is_empty() {
+        caption
+    } else if !content.is_empty() && !crate::chat::attachment_file_extension(content).is_empty() {
+        content
+    } else if !leaf.is_empty() && !crate::chat::attachment_file_extension(leaf).is_empty() {
+        leaf
+    } else if !caption.is_empty() {
+        caption
+    } else if !content.is_empty() {
+        content
+    } else if !leaf.is_empty() {
+        leaf
+    } else {
+        "Tệp đính kèm"
+    };
+    let clean_display: String = candidate
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let display = if clean_display.trim().is_empty() {
+        "Tệp đính kèm".to_string()
+    } else {
+        clean_display.trim().to_string()
+    };
+    let mut ext = crate::chat::attachment_file_extension(&display);
+    if ext.is_empty() {
+        ext = crate::chat::attachment_file_extension(leaf);
+    }
+    (display, ext.trim().trim_start_matches('.').to_ascii_lowercase())
+}
+
+pub fn is_desk_document_previewable(filename: &str, url: &str) -> bool {
+    let mut ext = crate::chat::attachment_file_extension(filename);
+    if ext.is_empty() {
+        ext = crate::chat::attachment_file_extension(url_path_leaf(url));
+    }
+    let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    !clean.is_empty() && crate::doc_preview::is_previewable_ext(&clean)
+}
+
+pub fn parse_desk_document_preview(bytes: &[u8], filename: &str) -> DeskParsedDocument {
+    let ext = crate::chat::attachment_file_extension(filename)
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if bytes.is_empty() {
+        return DeskParsedDocument {
+            filename: filename.to_string(),
+            ext,
+            text: String::new(),
+            sheets: Vec::new(),
+            visual_pages: Vec::new(),
+            error: Some("Tệp tài liệu trống.".to_string()),
+        };
+    }
+    if bytes.len() > MAX_FETCH_DOCUMENT_BYTES {
+        return DeskParsedDocument {
+            filename: filename.to_string(),
+            ext,
+            text: String::new(),
+            sheets: Vec::new(),
+            visual_pages: Vec::new(),
+            error: Some("Tệp vượt quá giới hạn xem trước 16 MB.".to_string()),
+        };
+    }
+    if ext.is_empty() || !crate::doc_preview::is_previewable_ext(&ext) {
+        let msg = if ext.is_empty() {
+            "Định dạng tệp chưa hỗ trợ xem trước trực tiếp — hãy dùng 'Mở bản gốc'.".to_string()
+        } else {
+            format!("Định dạng .{ext} chưa hỗ trợ xem trước trực tiếp — hãy dùng 'Mở bản gốc'.")
+        };
+        return DeskParsedDocument {
+            filename: filename.to_string(),
+            ext,
+            text: String::new(),
+            sheets: Vec::new(),
+            visual_pages: Vec::new(),
+            error: Some(msg),
+        };
+    }
+
+    let text_res = crate::doc_preview::extract_text(bytes, &ext);
+    let (text, text_err) = match text_res {
+        Ok(t) => (t, None),
+        Err(e) => (String::new(), Some(e)),
+    };
+    let sheets = if crate::doc_preview::is_spreadsheet_ext(&ext) && !text.is_empty() {
+        crate::doc_preview::parse_sheets_from_text(&text, &ext)
+    } else {
+        Vec::new()
+    };
+    let rendered_pngs = crate::doc_preview::render_visual_pages(
+        bytes,
+        &ext,
+        crate::doc_preview::MAX_PREVIEW_PAGES,
+    );
+    let visual_pages: Vec<egui::ColorImage> = rendered_pngs
+        .iter()
+        .filter_map(|png| decode_bounded_color_image(png))
+        .collect();
+    let error = if visual_pages.is_empty() && sheets.is_empty() && text.trim().is_empty() {
+        Some(text_err.unwrap_or_else(|| {
+            "Không thể đọc nội dung tài liệu (tệp bị lỗi hoặc không được hỗ trợ).".to_string()
+        }))
+    } else {
+        None
+    };
+
+    DeskParsedDocument {
+        filename: filename.to_string(),
+        ext,
+        text,
+        sheets,
+        visual_pages,
+        error,
+    }
+}
+
+pub fn parse_desk_document_preview_if_current(
+    bytes: &[u8],
+    filename: &str,
+    generation: &RequestGeneration,
+    ticket: u64,
+) -> Option<DeskParsedDocument> {
+    if !generation.is_current(ticket) {
+        return None;
+    }
+    let parsed = parse_desk_document_preview(bytes, filename);
+    if !generation.is_current(ticket) {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn detect_safe_image_ext_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    match detect_allowed_image_mime(bytes) {
+        Some("image/png") => return Some("png"),
+        Some("image/jpeg") => return Some("jpg"),
+        Some("image/webp") => return Some("webp"),
+        _ => {}
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        Some("gif")
+    } else if bytes.len() >= 2 && bytes.starts_with(b"BM") {
+        Some("bmp")
+    } else {
+        None
+    }
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let head = stem.split('.').next().unwrap_or("").trim();
+    let upper = head.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn sanitize_desk_image_filename(raw_hint: &str, raw_bytes: Option<&[u8]>) -> String {
+    let no_ctrl: String = raw_hint
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\0')
+        .collect();
+    let leaf = url_path_leaf(&no_ctrl);
+    let no_ads = leaf.split(':').next().unwrap_or("");
+    let no_dots = no_ads.replace("..", "");
+    let replaced: String = no_dots
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = replaced
+        .trim_matches(|c: char| matches!(c, '.' | '-' | '_' | ' ') || c.is_whitespace());
+    let (raw_stem, raw_ext) = match cleaned.rsplit_once('.') {
+        Some((s, e)) if !s.trim().is_empty() => (s.trim(), e.trim().to_ascii_lowercase()),
+        _ => (cleaned, String::new()),
+    };
+    let safe_ext = raw_bytes
+        .and_then(detect_safe_image_ext_from_bytes)
+        .or_else(|| match raw_ext.as_str() {
+            "png" => Some("png"),
+            "jpg" => Some("jpg"),
+            "jpeg" => Some("jpeg"),
+            "webp" => Some("webp"),
+            "gif" => Some("gif"),
+            "bmp" => Some("bmp"),
+            _ => None,
+        })
+        .unwrap_or("png");
+    let stem_clean = raw_stem
+        .trim_matches(|c: char| matches!(c, '.' | '-' | ' ') || c.is_whitespace());
+    let mut stem: String = if stem_clean.is_empty() || is_windows_reserved_stem(stem_clean) {
+        "citilap_image".to_string()
+    } else {
+        stem_clean.chars().take(80).collect()
+    };
+    stem = stem
+        .trim_matches(|c: char| matches!(c, '.' | '-' | ' ') || c.is_whitespace())
+        .to_string();
+    if stem.is_empty() || is_windows_reserved_stem(&stem) {
+        stem = "citilap_image".to_string();
+    }
+    format!("{stem}.{safe_ext}")
+}
+
+fn push_quote_key(out: &mut Vec<String>, val: &serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => {
+            let clean = s.trim();
+            if !clean.is_empty() {
+                out.push(clean.to_string());
+            }
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                out.push(i.to_string());
+            } else if let Some(u) = n.as_u64() {
+                out.push(u.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn resolve_desk_quote_target_index(
+    messages: &[DeskMessage],
+    reply_to: &serde_json::Value,
+) -> Option<usize> {
+    let mut keys = Vec::new();
+    match reply_to {
+        serde_json::Value::String(_) | serde_json::Value::Number(_) => {
+            push_quote_key(&mut keys, reply_to);
+        }
+        serde_json::Value::Object(map) => {
+            for field in ["id", "message_id", "msg_id", "external_msg_id", "global_msg_id"] {
+                if let Some(v) = map.get(field) {
+                    push_quote_key(&mut keys, v);
+                }
+            }
+        }
+        _ => return None,
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    for key in &keys {
+        if let Some(idx) = messages.iter().position(|m| m.id == *key) {
+            return Some(idx);
+        }
+    }
+    for key in &keys {
+        if let Some(idx) = messages
+            .iter()
+            .position(|m| !m.external_msg_id.is_empty() && m.external_msg_id == *key)
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn extract_http_url(candidate: Option<&str>) -> Option<String> {
+    let s = candidate?.trim();
+    if s.starts_with("https://") || s.starts_with("http://") {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_wire_string(val: Option<&serde_json::Value>) -> Option<String> {
+    match val? {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn resolve_zalo_image_url(msg: &ChatMessage) -> Option<String> {
+    if let Some(u) = extract_http_url(msg.photo_original_url.as_deref()) {
+        return Some(u);
+    }
+    if let Some(u) = extract_http_url(msg.link_thumb.as_deref()) {
+        return Some(u);
+    }
+    if matches!(
+        msg.kind,
+        MessageKind::Photo | MessageKind::Gif | MessageKind::Video | MessageKind::Sticker
+    ) {
+        if let Some(u) = extract_http_url(msg.link_url.as_deref()) {
+            return Some(u);
+        }
+    }
+    for key in ["imageUrl", "image_url", "hd", "href", "thumb", "url"] {
+        if let Some(v) = msg.wire_ref.fields.get(key) {
+            if let Some(u) = extract_http_url(v.as_str()) {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_zalo_msg_type(msg: &ChatMessage, image_url: Option<&str>) -> String {
+    if let Some(raw) = extract_wire_string(msg.wire_ref.original_type.as_ref()) {
+        return raw;
+    }
+    match msg.kind {
+        MessageKind::Photo => "chat.photo".to_string(),
+        MessageKind::Video => "chat.video.msg".to_string(),
+        MessageKind::Voice => "chat.voice".to_string(),
+        MessageKind::Sticker => "chat.sticker".to_string(),
+        MessageKind::File => "share.file".to_string(),
+        MessageKind::Link => "chat.recommended".to_string(),
+        MessageKind::Location => "chat.location.new".to_string(),
+        MessageKind::Contact => "chat.contact".to_string(),
+        MessageKind::Gif => "chat.gif".to_string(),
+        MessageKind::Recall => "chat.undo".to_string(),
+        MessageKind::System => "chat.system".to_string(),
+        MessageKind::Action => "chat.list.action".to_string(),
+        MessageKind::WebContent => "chat.webcontent".to_string(),
+        MessageKind::Delete => "chat.delete".to_string(),
+        MessageKind::Text | MessageKind::Unknown => {
+            if image_url.is_some() {
+                "chat.photo".to_string()
+            } else if msg.sticker_id.is_some() {
+                "chat.sticker".to_string()
+            } else if msg.location.is_some() {
+                "chat.location.new".to_string()
+            } else if msg.link_url.is_some() {
+                "chat.recommended".to_string()
+            } else {
+                "webchat".to_string()
+            }
+        }
+    }
+}
+
+pub fn build_zalo_push_message(
+    uin: &str,
+    thread: &Thread,
+    msg: &ChatMessage,
+) -> Option<DeskZaloPushMessage> {
+    let tid = thread.id.trim();
+    let mid = msg.id.trim();
+    if tid.is_empty() || tid == "0" || mid.is_empty() {
+        return None;
+    }
+    if msg.backup_local_id.is_some() || mid.starts_with("backup:") || msg.history_source.is_some() {
+        return None;
+    }
+    let text = msg.text.trim();
+    let image_url = resolve_zalo_image_url(msg);
+    let has_media_or_structured = image_url.is_some()
+        || msg.sticker_id.is_some()
+        || msg.link_url.is_some()
+        || msg.location.is_some()
+        || !matches!(msg.kind, MessageKind::Text | MessageKind::Unknown);
+    if text.is_empty() && !has_media_or_structured {
+        return None;
+    }
+
+    let sender_id = extract_wire_string(msg.wire_ref.sender.as_ref()).or_else(|| {
+        if msg.is_outgoing {
+            let own = uin.trim();
+            if own.is_empty() {
+                None
+            } else {
+                Some(own.to_string())
+            }
+        } else if !thread.is_group {
+            Some(tid.to_string())
+        } else {
+            None
+        }
+    });
+    let msg_type = resolve_zalo_msg_type(msg, image_url.as_deref());
+    let reply_to_id = msg
+        .reply_to_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    Some(DeskZaloPushMessage {
+        thread_id: tid.to_string(),
+        thread_name: if thread.name.trim().is_empty() {
+            None
+        } else {
+            Some(thread.name.trim().to_string())
+        },
+        thread_type: if thread.is_group { 1 } else { 0 },
+        msg_id: mid.to_string(),
+        is_self: msg.is_outgoing,
+        ts: if msg.ts > 0 { Some(msg.ts) } else { None },
+        sender_id,
+        sender_name: if msg.sender.trim().is_empty() {
+            None
+        } else {
+            Some(msg.sender.trim().to_string())
+        },
+        msg_type,
+        image_url,
+        reply_to_id,
+        text: text.to_string(),
+    })
+}
+
+pub fn mark_known_zalo_messages(dedup: &mut DeskZaloDedupCache, uin: &str, threads: &[Thread]) {
+    let clean_uin = uin.trim();
+    if clean_uin.is_empty() {
+        return;
+    }
+    for t in threads {
+        let tid = t.id.trim();
+        if tid.is_empty() || tid == "0" {
+            continue;
+        }
+        for m in &t.messages {
+            let mid = m.id.trim();
+            if !mid.is_empty() {
+                dedup.insert(clean_uin, tid, mid);
+            }
+        }
+    }
+}
+
+pub fn collect_live_zalo_push_messages(
+    dedup: &mut DeskZaloDedupCache,
+    uin: &str,
+    updates: &[Thread],
+    existing_threads: &[Thread],
+) -> Vec<DeskZaloPushMessage> {
+    collect_live_zalo_push_messages_filtered(dedup, uin, updates, existing_threads, &HashSet::new())
+}
+
+pub fn collect_live_zalo_push_messages_filtered(
+    dedup: &mut DeskZaloDedupCache,
+    uin: &str,
+    updates: &[Thread],
+    existing_threads: &[Thread],
+    hidden_ids: &HashSet<String>,
+) -> Vec<DeskZaloPushMessage> {
+    let clean_uin = uin.trim();
+    if clean_uin.is_empty() {
+        return Vec::new();
+    }
+    mark_known_zalo_messages(dedup, clean_uin, existing_threads);
+    let mut effective_hidden: HashSet<&str> = hidden_ids.iter().map(String::as_str).collect();
+    for t in existing_threads {
+        if t.presentation.hidden {
+            let tid = t.id.trim();
+            if !tid.is_empty() {
+                effective_hidden.insert(tid);
+            }
+        }
+    }
+    for t in updates {
+        if t.presentation.hidden {
+            let tid = t.id.trim();
+            if !tid.is_empty() {
+                effective_hidden.insert(tid);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for t in updates {
+        let tid = t.id.trim();
+        if tid.is_empty() || tid == "0" || t.presentation.hidden || effective_hidden.contains(tid) {
+            continue;
+        }
+        for m in &t.messages {
+            let mid = m.id.trim();
+            if mid.is_empty() || !dedup.insert(clean_uin, tid, mid) {
+                continue;
+            }
+            if let Some(payload) = build_zalo_push_message(clean_uin, t, m) {
+                out.push(payload);
+            }
+        }
+    }
+    out
+}
+
+pub const NATIVE_ZALO_ID_PREFIX: &str = "native_zalo:";
+pub const NATIVE_ZALO_READONLY_REASON: &str =
+    "Phiên Zalo native chỉ đọc vì Bridge chưa có kết nối định tuyến cho tài khoản này.";
+
+#[derive(Debug, Clone, Default)]
+pub struct NativeZaloSnapshot {
+    pub logged_in: bool,
+    pub user_uin: String,
+    pub user_name: String,
+    pub threads: Vec<Thread>,
+    pub pinned_ids: Vec<String>,
+    pub hidden_ids: HashSet<String>,
+    pub unread_counts: HashMap<String, usize>,
+}
+
+pub fn make_native_zalo_conv_id(uin: &str, thread_id: &str) -> String {
+    format!("{NATIVE_ZALO_ID_PREFIX}{}:{}", uin.trim(), thread_id.trim())
+}
+
+pub fn is_native_zalo_conv_id(conv_id: &str) -> bool {
+    parse_native_zalo_conv_id(conv_id).is_some()
+}
+
+pub fn can_mutate_crm(conv_id: &str) -> bool {
+    !is_native_zalo_conv_id(conv_id)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskZaloCallTarget {
+    pub partner_id: String,
+    pub partner_name: String,
+    pub is_group: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeskZaloCallBlockReason {
+    BridgeNotReady,
+    NotLoggedIn,
+    AccountSwitchInFlight,
+    CallAlreadyActive,
+    StopAllActive,
+    NoSelectedConversation,
+    NotZaloConversation,
+    GroupCallUnsupported,
+    HiddenOrPinProtected,
+    AccountInactiveOrStopped,
+    UinOrConnectionMismatch,
+    InvalidPartnerId,
+}
+
+impl DeskZaloCallBlockReason {
+    pub fn vietnamese_message(&self) -> &'static str {
+        match self {
+            Self::BridgeNotReady => {
+                "Bridge chưa kết nối hoặc chưa đồng bộ trạng thái an toàn (STOP_ALL) — tạm khóa gọi Zalo."
+            }
+            Self::NotLoggedIn => "Chưa đăng nhập phiên Zalo trên máy này.",
+            Self::AccountSwitchInFlight => "Đang chuyển tài khoản Zalo — tạm khóa gọi.",
+            Self::CallAlreadyActive => "Đang có cuộc gọi Zalo hoạt động.",
+            Self::StopAllActive => "STOP_ALL đang bật — tạm khóa gọi Zalo.",
+            Self::NoSelectedConversation => {
+                "Chọn một liên hệ Zalo 1-1 trong danh sách hội thoại chung để gọi."
+            }
+            Self::NotZaloConversation => "Hội thoại đang chọn không thuộc kênh Zalo.",
+            Self::GroupCallUnsupported => {
+                "Chỉ hỗ trợ gọi thoại/video 1-1 cho liên hệ Zalo cá nhân (không gọi nhóm tại đây)."
+            }
+            Self::HiddenOrPinProtected => {
+                "Hội thoại Zalo đang ẩn hoặc bảo vệ bằng PIN — không cho phép gọi từ tiện ích."
+            }
+            Self::AccountInactiveOrStopped => {
+                "Tài khoản Zalo trên Bridge đang tạm dừng hoặc không hoạt động — tạm khóa gọi."
+            }
+            Self::UinOrConnectionMismatch => {
+                "Không khớp chính xác phiên Zalo đang đăng nhập hoặc kết nối không xác định — tạm khóa gọi."
+            }
+            Self::InvalidPartnerId => "Mã người nhận Zalo không hợp lệ — không thể gọi.",
+        }
+    }
+}
+
+pub struct DeskZaloCallContext<'a> {
+    pub bridge_connected: bool,
+    pub bootstrap_loaded: bool,
+    pub logged_in: bool,
+    pub current_uin: &'a str,
+    pub account_switch_in_flight: bool,
+    pub has_active_call: bool,
+    pub stop_all: bool,
+    pub selected_conv_id: Option<&'a str>,
+    pub active_conv: Option<&'a DeskThread>,
+    pub accounts: &'a [DeskAccount],
+    pub connections: &'a [DeskConnectionInfo],
+    pub native_zalo: &'a NativeZaloSnapshot,
+    pub hidden_ids: &'a HashSet<String>,
+}
+
+pub fn resolve_zalo_call_target(
+    ctx: &DeskZaloCallContext<'_>,
+) -> Result<DeskZaloCallTarget, DeskZaloCallBlockReason> {
+    let DeskZaloCallContext {
+        bridge_connected,
+        bootstrap_loaded,
+        logged_in,
+        current_uin,
+        account_switch_in_flight,
+        has_active_call,
+        stop_all,
+        selected_conv_id,
+        active_conv,
+        accounts,
+        connections,
+        native_zalo,
+        hidden_ids,
+    } = *ctx;
+    if !bridge_connected || !bootstrap_loaded {
+        return Err(DeskZaloCallBlockReason::BridgeNotReady);
+    }
+    let clean_uin = current_uin.trim();
+    if !logged_in || clean_uin.is_empty() {
+        return Err(DeskZaloCallBlockReason::NotLoggedIn);
+    }
+    if account_switch_in_flight {
+        return Err(DeskZaloCallBlockReason::AccountSwitchInFlight);
+    }
+    if has_active_call {
+        return Err(DeskZaloCallBlockReason::CallAlreadyActive);
+    }
+    if stop_all {
+        return Err(DeskZaloCallBlockReason::StopAllActive);
+    }
+    let Some(sel_id) = selected_conv_id else {
+        return Err(DeskZaloCallBlockReason::NoSelectedConversation);
+    };
+    let Some(conv) = active_conv.filter(|c| c.id == sel_id) else {
+        return Err(DeskZaloCallBlockReason::NoSelectedConversation);
+    };
+    if conv.channel_type != "ZALO" {
+        return Err(DeskZaloCallBlockReason::NotZaloConversation);
+    }
+    if conv.peer_kind.eq_ignore_ascii_case("GROUP") {
+        return Err(DeskZaloCallBlockReason::GroupCallUnsupported);
+    }
+
+    if let Some((conv_uin, raw_tid)) = parse_native_zalo_conv_id(&conv.id) {
+        if !native_zalo.logged_in
+            || native_zalo.user_uin.trim() != clean_uin
+            || conv_uin != clean_uin
+        {
+            return Err(DeskZaloCallBlockReason::UinOrConnectionMismatch);
+        }
+        let uin_blocked_by_conn_account = connections.iter().any(|c| {
+            matches!(c.connector_type.as_str(), "zalo_ctdozlite" | "zalo_personal")
+                && c.external_id.as_deref().map(str::trim) == Some(clean_uin)
+                && c.account_id.as_deref().is_some_and(|aid| {
+                    accounts.iter().any(|a| {
+                        a.id == aid && (a.stop_flag || !a.status.eq_ignore_ascii_case("ACTIVE"))
+                    })
+                })
+        });
+        let uin_blocked_by_direct_account = accounts.iter().any(|a| {
+            (a.id == format!("acc_zalo_{clean_uin}")
+                || a.id == format!("zalo_native:{clean_uin}")
+                || a.id == clean_uin)
+                && (a.stop_flag || !a.status.eq_ignore_ascii_case("ACTIVE"))
+        });
+        if uin_blocked_by_conn_account || uin_blocked_by_direct_account {
+            return Err(DeskZaloCallBlockReason::AccountInactiveOrStopped);
+        }
+        if hidden_ids.contains(raw_tid) || native_zalo.hidden_ids.contains(raw_tid) {
+            return Err(DeskZaloCallBlockReason::HiddenOrPinProtected);
+        }
+        let Some(raw_thread) = native_zalo.threads.iter().find(|t| t.id.trim() == raw_tid) else {
+            return Err(DeskZaloCallBlockReason::UinOrConnectionMismatch);
+        };
+        if raw_thread.presentation.hidden {
+            return Err(DeskZaloCallBlockReason::HiddenOrPinProtected);
+        }
+        if raw_thread.is_group {
+            return Err(DeskZaloCallBlockReason::GroupCallUnsupported);
+        }
+        if raw_tid.is_empty() || raw_tid == "0" || !raw_tid.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(DeskZaloCallBlockReason::InvalidPartnerId);
+        }
+        let partner_name = if !conv.customer_name.trim().is_empty() {
+            conv.customer_name.trim().to_string()
+        } else if !raw_thread.name.trim().is_empty() {
+            raw_thread.name.trim().to_string()
+        } else {
+            raw_tid.to_string()
+        };
+        return Ok(DeskZaloCallTarget {
+            partner_id: raw_tid.to_string(),
+            partner_name,
+            is_group: false,
+        });
+    }
+
+    let Some(rest) = conv.external_thread_id.strip_prefix("zalo:") else {
+        return Err(DeskZaloCallBlockReason::UinOrConnectionMismatch);
+    };
+    let Some((conn_id, raw_tid)) = rest.split_once(':') else {
+        return Err(DeskZaloCallBlockReason::UinOrConnectionMismatch);
+    };
+    let conn_id = conn_id.trim();
+    let raw_tid = raw_tid.trim();
+    if conn_id.is_empty() || raw_tid.is_empty() || raw_tid == "0" {
+        return Err(DeskZaloCallBlockReason::InvalidPartnerId);
+    }
+    if hidden_ids.contains(raw_tid)
+        || native_zalo.hidden_ids.contains(raw_tid)
+        || native_zalo
+            .threads
+            .iter()
+            .any(|t| t.id.trim() == raw_tid && t.presentation.hidden)
+    {
+        return Err(DeskZaloCallBlockReason::HiddenOrPinProtected);
+    }
+    if native_zalo
+        .threads
+        .iter()
+        .any(|t| t.id.trim() == raw_tid && t.is_group)
+    {
+        return Err(DeskZaloCallBlockReason::GroupCallUnsupported);
+    }
+    let account_ok = accounts.iter().any(|a| {
+        a.id == conv.account_id && !a.stop_flag && a.status.eq_ignore_ascii_case("ACTIVE")
+    });
+    if !account_ok {
+        return Err(DeskZaloCallBlockReason::AccountInactiveOrStopped);
+    }
+    let matching_conns = connections
+        .iter()
+        .filter(|c| {
+            c.id == conn_id
+                && matches!(c.connector_type.as_str(), "zalo_ctdozlite" | "zalo_personal")
+                && c.enabled
+                && c.status.eq_ignore_ascii_case("CONNECTED")
+                && c.external_id.as_deref().map(str::trim) == Some(clean_uin)
+                && c.account_id.as_deref() == Some(conv.account_id.as_str())
+        })
+        .count();
+    if matching_conns != 1 {
+        return Err(DeskZaloCallBlockReason::UinOrConnectionMismatch);
+    }
+    if !raw_tid.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DeskZaloCallBlockReason::InvalidPartnerId);
+    }
+    let partner_name = if !conv.customer_name.trim().is_empty() {
+        conv.customer_name.trim().to_string()
+    } else {
+        raw_tid.to_string()
+    };
+    Ok(DeskZaloCallTarget {
+        partner_id: raw_tid.to_string(),
+        partner_name,
+        is_group: false,
+    })
+}
+
+pub fn parse_native_zalo_conv_id(conv_id: &str) -> Option<(&str, &str)> {
+    let rest = conv_id.strip_prefix(NATIVE_ZALO_ID_PREFIX)?;
+    let (uin, tid) = rest.split_once(':')?;
+    let uin = uin.trim();
+    let tid = tid.trim();
+    if uin.is_empty() || tid.is_empty() || tid == "0" {
+        return None;
+    }
+    Some((uin, tid))
+}
+
+fn format_vn_timestamp_ms(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    let Some(dt) = chrono::DateTime::from_timestamp_millis(ts_ms)
+        .and_then(|d| d.checked_add_signed(chrono::Duration::hours(7)))
+    else {
+        return String::new();
+    };
+    dt.format("%H:%M %d/%m").to_string()
+}
+
+fn native_zalo_content_kind(msg: &ChatMessage, image_url: Option<&str>) -> String {
+    if msg.sticker_id.is_some() || matches!(msg.kind, MessageKind::Sticker) {
+        return "STICKER".to_string();
+    }
+    if image_url.is_some() || matches!(msg.kind, MessageKind::Photo) {
+        return "IMAGE".to_string();
+    }
+    match msg.kind {
+        MessageKind::Video => "VIDEO".to_string(),
+        MessageKind::Voice => "AUDIO".to_string(),
+        MessageKind::File => "FILE".to_string(),
+        MessageKind::Link => "LINK".to_string(),
+        MessageKind::Location => "LOCATION".to_string(),
+        _ => "TEXT".to_string(),
+    }
+}
+
+pub fn exact_bridge_zalo_match(
+    bridge_thread: &DeskThread,
+    uin: &str,
+    thread_id: &str,
+    connections: &[DeskConnectionInfo],
+) -> bool {
+    let clean_uin = uin.trim();
+    let clean_tid = thread_id.trim();
+    if clean_uin.is_empty() || clean_tid.is_empty() || clean_tid == "0" {
+        return false;
+    }
+    if bridge_thread.channel_type != "ZALO" {
+        return false;
+    }
+    let Some(rest) = bridge_thread.external_thread_id.strip_prefix("zalo:") else {
+        return false;
+    };
+    let Some((conn_id, raw_tid)) = rest.split_once(':') else {
+        return false;
+    };
+    if conn_id.trim().is_empty() || raw_tid.trim() != clean_tid {
+        return false;
+    }
+    connections.iter().any(|c| {
+        c.id == conn_id
+            && matches!(c.connector_type.as_str(), "zalo_ctdozlite" | "zalo_personal")
+            && c.external_id.as_deref().map(str::trim) == Some(clean_uin)
+            && c.account_id.as_deref() == Some(bridge_thread.account_id.as_str())
+    })
+}
+
+fn build_native_zalo_desk_thread(snapshot: &NativeZaloSnapshot, thread: &Thread) -> Option<DeskThread> {
+    if !snapshot.logged_in {
+        return None;
+    }
+    let clean_uin = snapshot.user_uin.trim();
+    let tid = thread.id.trim();
+    if clean_uin.is_empty()
+        || tid.is_empty()
+        || tid == "0"
+        || thread.presentation.hidden
+        || snapshot.hidden_ids.contains(tid)
+    {
+        return None;
+    }
+    let latest_msg = thread
+        .messages
+        .iter()
+        .max_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+    let last_ts_ms = latest_msg.map(|m| m.ts).unwrap_or(0);
+    let last_text = latest_msg
+        .map(|m| {
+            let trimmed = m.text.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else if m.sticker_id.is_some() || matches!(m.kind, MessageKind::Sticker) {
+                "[Nhãn dán]".to_string()
+            } else if resolve_zalo_image_url(m).is_some() || matches!(m.kind, MessageKind::Photo) {
+                "[Hình ảnh]".to_string()
+            } else if matches!(m.kind, MessageKind::Video) {
+                "[Video]".to_string()
+            } else if matches!(m.kind, MessageKind::Voice) {
+                "[Tin nhắn thoại]".to_string()
+            } else if matches!(m.kind, MessageKind::File) {
+                "[Tệp đính kèm]".to_string()
+            } else {
+                String::new()
+            }
+        })
+        .unwrap_or_default();
+    let last_origin = latest_msg
+        .map(|m| {
+            if m.is_outgoing {
+                "HUMAN_CHATWOOT".to_string()
+            } else {
+                "CUSTOMER".to_string()
+            }
+        })
+        .unwrap_or_default();
+    let unread_count = snapshot.unread_counts.get(tid).copied().unwrap_or(0);
+    let is_pinned = snapshot.pinned_ids.iter().any(|p| p == tid);
+    let account_name = if snapshot.user_name.trim().is_empty() {
+        format!("Zalo ({clean_uin})")
+    } else {
+        format!("Zalo · {}", snapshot.user_name.trim())
+    };
+    let customer_name = if thread.name.trim().is_empty() {
+        tid.to_string()
+    } else {
+        thread.name.trim().to_string()
+    };
+
+    Some(DeskThread {
+        id: make_native_zalo_conv_id(clean_uin, tid),
+        customer_name,
+        external_thread_id: format!("zalo_native:{clean_uin}:{tid}"),
+        channel_type: "ZALO".to_string(),
+        channel_short: "Zalo".to_string(),
+        is_pancake: false,
+        peer_kind: if thread.is_group {
+            "GROUP".to_string()
+        } else {
+            "PERSON".to_string()
+        },
+        account_id: format!("zalo_native:{clean_uin}"),
+        account_name,
+        handoff_state: "READ_ONLY".to_string(),
+        handoff_label: "Zalo native · Chỉ đọc".to_string(),
+        handoff_version: None,
+        context_version: None,
+        unread_version: None,
+        last_message_id: latest_msg.map(|m| m.id.clone()),
+        latest_comment_id: None,
+        stop_all: None,
+        has_unresolved_send: false,
+        previous_send_uncertain: false,
+        unresolved_send_task: None,
+        unresolved_send_count: 0,
+        send_block_reason: NATIVE_ZALO_READONLY_REASON.to_string(),
+        capabilities: DeskCapabilities::default(),
+        lead_outcome: String::new(),
+        order_code: String::new(),
+        last_message_text: last_text,
+        last_sender_origin: last_origin,
+        last_message_at: format_vn_timestamp_ms(last_ts_ms),
+        last_message_ts_ms: last_ts_ms,
+        is_pinned,
+        is_unread: unread_count > 0,
+        unread_count,
+        ai_draft_text: String::new(),
+        who: if unread_count > 0 {
+            "you".to_string()
+        } else {
+            "log".to_string()
+        },
+        tags: Vec::new(),
+        native_zalo_uin: clean_uin.to_string(),
+        native_zalo_thread_id: tid.to_string(),
+    })
+}
+
+pub fn build_native_zalo_thread_and_messages(
+    snapshot: &NativeZaloSnapshot,
+    thread_id: &str,
+) -> Option<(DeskThread, Vec<DeskMessage>)> {
+    if !snapshot.logged_in {
+        return None;
+    }
+    let clean_uin = snapshot.user_uin.trim();
+    let tid = thread_id.trim();
+    if clean_uin.is_empty() || tid.is_empty() || tid == "0" || snapshot.hidden_ids.contains(tid) {
+        return None;
+    }
+    let thread = snapshot.threads.iter().find(|t| t.id.trim() == tid)?;
+    if thread.presentation.hidden {
+        return None;
+    }
+    let desk_thread = build_native_zalo_desk_thread(snapshot, thread)?;
+
+    let mut ordered: Vec<&ChatMessage> = thread.messages.iter().collect();
+    ordered.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+    let messages = ordered
+        .into_iter()
+        .map(|m| {
+            let image_url = resolve_zalo_image_url(m);
+            let content_kind = native_zalo_content_kind(m, image_url.as_deref());
+            let media_urls: Vec<String> = image_url.into_iter().collect();
+            let sender_name = if !m.sender.trim().is_empty() {
+                m.sender.trim().to_string()
+            } else if m.is_outgoing {
+                if snapshot.user_name.trim().is_empty() {
+                    "Bạn (Zalo)".to_string()
+                } else {
+                    snapshot.user_name.trim().to_string()
+                }
+            } else {
+                desk_thread.customer_name.clone()
+            };
+            let reply_to = m
+                .reply_to_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|id| serde_json::json!(id));
+            DeskMessage {
+                id: format!("nz:{clean_uin}:{tid}:{}", m.id.trim()),
+                external_msg_id: m.id.trim().to_string(),
+                can_quote: false,
+                sender_origin: if m.is_outgoing {
+                    "HUMAN_CHATWOOT".to_string()
+                } else {
+                    "CUSTOMER".to_string()
+                },
+                sender_name,
+                content_kind,
+                content_text: m.text.clone(),
+                caption_text: if media_urls.is_empty() {
+                    String::new()
+                } else {
+                    m.text.clone()
+                },
+                media_urls,
+                created_at_vn: format_vn_timestamp_ms(m.ts),
+                created_at_ms: m.ts,
+                delivery_status: String::new(),
+                delivery_error: String::new(),
+                reply_to,
+            }
+        })
+        .collect();
+    Some((desk_thread, messages))
+}
+
+fn native_zalo_matches_query(
+    desk_thread: &DeskThread,
+    raw_thread: &Thread,
+    query: &ThreadQuery,
+) -> bool {
+    let ch = query.channel.trim();
+    if !ch.is_empty() && !ch.eq_ignore_ascii_case("ZALO") {
+        return false;
+    }
+    let peer = query.peer.trim();
+    if !peer.is_empty() && !peer.eq_ignore_ascii_case(&desk_thread.peer_kind) {
+        return false;
+    }
+    let acc = query.account_id.trim();
+    if !acc.is_empty() && acc != desk_thread.account_id {
+        return false;
+    }
+    let who = query.who.trim();
+    if !who.is_empty() {
+        if who.eq_ignore_ascii_case("you") {
+            if !desk_thread.is_unread {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    if !query.handoff.trim().is_empty() || !query.outcome.trim().is_empty() {
+        return false;
+    }
+    if query.unread_only && !desk_thread.is_unread {
+        return false;
+    }
+    let q = query.q.trim().to_lowercase();
+    if !q.is_empty() {
+        let hit_header = desk_thread.customer_name.to_lowercase().contains(&q)
+            || desk_thread.native_zalo_thread_id.to_lowercase().contains(&q)
+            || desk_thread.last_message_text.to_lowercase().contains(&q);
+        let hit_history = raw_thread
+            .messages
+            .iter()
+            .any(|m| m.text.to_lowercase().contains(&q) || m.sender.to_lowercase().contains(&q));
+        if !hit_header && !hit_history {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn build_unified_threads(
+    bridge_threads: &[DeskThread],
+    native_zalo: &NativeZaloSnapshot,
+    connections: &[DeskConnectionInfo],
+    query: &ThreadQuery,
+) -> Vec<DeskThread> {
+    let mut rows: Vec<(DeskThread, Option<usize>, usize)> = bridge_threads
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(idx, t)| (t, None, idx))
+        .collect();
+
+    if native_zalo.logged_in && !native_zalo.user_uin.trim().is_empty() {
+        let clean_uin = native_zalo.user_uin.trim();
+        let mut next_idx = rows.len();
+        for raw in &native_zalo.threads {
+            let tid = raw.id.trim();
+            if tid.is_empty()
+                || tid == "0"
+                || raw.presentation.hidden
+                || native_zalo.hidden_ids.contains(tid)
+            {
+                continue;
+            }
+            let pin_rank = native_zalo.pinned_ids.iter().position(|p| p == tid);
+            if let Some(matched) = rows
+                .iter_mut()
+                .find(|(bt, _, _)| exact_bridge_zalo_match(bt, clean_uin, tid, connections))
+            {
+                if pin_rank.is_some() {
+                    matched.0.is_pinned = true;
+                    matched.1 = pin_rank;
+                }
+                continue;
+            }
+            if let Some(desk_thread) = build_native_zalo_desk_thread(native_zalo, raw) {
+                if native_zalo_matches_query(&desk_thread, raw, query) {
+                    rows.push((desk_thread, pin_rank, next_idx));
+                    next_idx += 1;
+                }
+            }
+        }
+    }
+
+    rows.sort_by(|(a, a_pin, a_idx), (b, b_pin, b_idx)| {
+        b.is_pinned
+            .cmp(&a.is_pinned)
+            .then_with(|| match (a_pin, b_pin) {
+                (Some(pa), Some(pb)) => pa.cmp(pb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| b.last_message_ts_ms.cmp(&a.last_message_ts_ms))
+            .then_with(|| a_idx.cmp(b_idx))
+    });
+    rows.into_iter().map(|(t, _, _)| t).collect()
+}
+
+pub fn count_unmatched_native_zalo_unread(
+    bridge_threads: &[DeskThread],
+    native_zalo: &NativeZaloSnapshot,
+    connections: &[DeskConnectionInfo],
+) -> usize {
+    if !native_zalo.logged_in || native_zalo.user_uin.trim().is_empty() {
+        return 0;
+    }
+    let clean_uin = native_zalo.user_uin.trim();
+    native_zalo
+        .threads
+        .iter()
+        .filter_map(|raw| {
+            let tid = raw.id.trim();
+            if tid.is_empty()
+                || tid == "0"
+                || raw.presentation.hidden
+                || native_zalo.hidden_ids.contains(tid)
+            {
+                return None;
+            }
+            if bridge_threads
+                .iter()
+                .any(|bt| exact_bridge_zalo_match(bt, clean_uin, tid, connections))
+            {
+                return None;
+            }
+            native_zalo.unread_counts.get(tid).copied()
+        })
+        .sum()
+}
+
+pub fn build_mark_read_body(req: &DeskReadRequest) -> serde_json::Value {
+    serde_json::json!({
+        "expected_context_version": req.expected_context_version,
+        "expected_unread_version": req.expected_unread_version,
+        "last_seen_message_id": req.last_seen_message_id,
+    })
+}
+
+pub fn build_send_message_body(req: &DeskSendMessageRequest) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("text".into(), serde_json::json!(req.text));
+    map.insert("sender_name".into(), serde_json::json!(req.sender_name));
+    map.insert("approve_draft".into(), serde_json::json!(req.approve_draft));
+    map.insert(
+        "media_asset_ids".into(),
+        serde_json::json!(req.media_asset_ids),
+    );
+    if let Some(reply_id) = req
+        .reply_to_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("reply_to_id".into(), serde_json::json!(reply_id));
+    }
+    map.insert(
+        "client_request_id".into(),
+        serde_json::json!(req.client_request_id),
+    );
+    if let Some(hv) = req.expected_handoff_version {
+        map.insert("expected_handoff_version".into(), serde_json::json!(hv));
+    }
+    if let Some(cv) = req.expected_context_version {
+        map.insert("expected_context_version".into(), serde_json::json!(cv));
+    }
+    serde_json::Value::Object(map)
+}
+
+pub fn build_private_reply_body(req: &DeskPrivateReplyRequest) -> serde_json::Value {
+    serde_json::json!({
+        "text": req.text,
+        "comment_id": req.comment_id,
+        "sender_name": req.sender_name,
+        "client_request_id": req.client_request_id,
+    })
+}
+
+pub fn build_spec_card_body(req: &DeskSpecCardRequest) -> serde_json::Value {
+    serde_json::json!({
+        "sku": req.sku,
+        "sender_name": req.sender_name,
+        "client_request_id": req.client_request_id,
+    })
+}
+
+pub fn build_handoff_body(req: &DeskHandoffRequest) -> serde_json::Value {
+    serde_json::json!({
+        "state": req.state,
+        "expected_handoff_version": req.expected_handoff_version,
+    })
+}
+
+fn extract_json_detail(val: &serde_json::Value) -> String {
+    for key in ["dispatch_detail", "detail", "error", "message"] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn parse_post_delivery_outcome(status_code: u16, body: &str) -> DeskPostOutcome {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    let ok_flag = parsed
+        .as_ref()
+        .and_then(|v| v.get("ok"))
+        .and_then(|v| v.as_bool());
+    let delivery_status = parsed
+        .as_ref()
+        .and_then(|v| v.get("delivery_status"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let detail = parsed
+        .as_ref()
+        .map(extract_json_detail)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| body.trim().chars().take(240).collect());
+    let message_id = parsed
+        .as_ref()
+        .and_then(|v| v.get("message_id"))
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let created_task_id = parsed
+        .as_ref()
+        .and_then(|v| v.get("created_task_id"))
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let stop_all_triggered = status_code == 423
+        || parsed
+            .as_ref()
+            .and_then(|v| v.get("blocked_by_stop_all"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let version_conflict = status_code == 409;
+
+    let outcome = if delivery_status == "uncertain" {
+        DeskDeliveryOutcome::Uncertain
+    } else if stop_all_triggered || matches!(delivery_status.as_str(), "blocked" | "stopped") {
+        DeskDeliveryOutcome::Blocked
+    } else if version_conflict {
+        DeskDeliveryOutcome::Failed
+    } else if (200..300).contains(&status_code) {
+        if parsed.is_none() {
+            DeskDeliveryOutcome::Uncertain
+        } else if ok_flag == Some(false) {
+            DeskDeliveryOutcome::Failed
+        } else {
+            match delivery_status.as_str() {
+                "sent" | "delivered" => DeskDeliveryOutcome::Sent,
+                "queued" | "sending" | "pending" | "accepted" => DeskDeliveryOutcome::Queued,
+                "failed" | "error" | "expired" | "rejected" | "recorded_only" => {
+                    DeskDeliveryOutcome::Failed
+                }
+                _ => DeskDeliveryOutcome::Uncertain,
+            }
+        }
+    } else if status_code == 504 {
+        DeskDeliveryOutcome::Uncertain
+    } else if status_code == 403 {
+        DeskDeliveryOutcome::Blocked
+    } else {
+        DeskDeliveryOutcome::Failed
+    };
+
+    DeskPostOutcome {
+        outcome,
+        delivery_status,
+        detail,
+        http_status: status_code,
+        stop_all_triggered,
+        version_conflict,
+        message_id,
+        created_task_id,
+    }
+}
+
+pub fn classify_transport_error(
+    is_timeout: bool,
+    is_connect: bool,
+    error_message: &str,
+) -> DeskPostOutcome {
+    let outcome = if is_timeout || !is_connect {
+        DeskDeliveryOutcome::Uncertain
+    } else {
+        DeskDeliveryOutcome::Failed
+    };
+    DeskPostOutcome {
+        outcome,
+        delivery_status: if outcome == DeskDeliveryOutcome::Uncertain {
+            "uncertain".to_string()
+        } else {
+            "failed".to_string()
+        },
+        detail: error_message.trim().to_string(),
+        http_status: 0,
+        stop_all_triggered: false,
+        version_conflict: false,
+        message_id: None,
+        created_task_id: None,
+    }
+}
+
+pub fn parse_read_outcome(conv_id: &str, status_code: u16, body: &str) -> DeskReadOutcome {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    let detail = parsed
+        .as_ref()
+        .map(extract_json_detail)
+        .unwrap_or_default();
+    let conflict = status_code == 409
+        || parsed
+            .as_ref()
+            .and_then(|v| v.get("conflict"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || parsed
+            .as_ref()
+            .and_then(|v| v.get("stale"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let ok = (200..300).contains(&status_code)
+        && !conflict
+        && parsed
+            .as_ref()
+            .and_then(|v| v.get("ok"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let is_unread = parsed
+        .as_ref()
+        .and_then(|v| v.get("is_unread"))
+        .and_then(|v| v.as_bool());
+    let unread_count = parsed
+        .as_ref()
+        .and_then(|v| v.get("unread_count"))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| usize::try_from(n).ok());
+    let unread_version = parsed
+        .as_ref()
+        .and_then(|v| v.get("unread_version"))
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    DeskReadOutcome {
+        conv_id: conv_id.to_string(),
+        ok,
+        conflict,
+        is_unread,
+        unread_count,
+        unread_version,
+        detail,
+    }
+}
+
+pub fn parse_handoff_outcome(conv_id: &str, status_code: u16, body: &str) -> DeskHandoffOutcome {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    let detail = parsed
+        .as_ref()
+        .map(extract_json_detail)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| body.trim().chars().take(240).collect());
+    let conflict = status_code == 409;
+    let ok = (200..300).contains(&status_code)
+        && !conflict
+        && parsed
+            .as_ref()
+            .and_then(|v| v.get("ok"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let handoff_state = parsed
+        .as_ref()
+        .and_then(|v| v.get("handoff_state"))
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let handoff_version = parsed
+        .as_ref()
+        .and_then(|v| v.get("handoff_version"))
+        .and_then(|v| v.as_i64());
+    DeskHandoffOutcome {
+        conv_id: conv_id.to_string(),
+        ok,
+        conflict,
+        handoff_state,
+        handoff_version,
+        detail,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DeskCmd {
+    Configure(BridgeConfig),
+    Bootstrap,
+    FetchHealth,
+    FetchThreads {
+        request_seq: u64,
+        query: ThreadQuery,
+        append: bool,
+    },
+    FetchMessages {
+        conv_id: String,
+        request_seq: u64,
+        mode: DeskMessagesFetchMode,
+        client_request_id: Option<String>,
+    },
+    MarkRead(DeskReadRequest),
+    SendMessage(DeskSendMessageRequest),
+    SendPrivateReply(DeskPrivateReplyRequest),
+    SetOutcome {
+        conv_id: String,
+        outcome: String,
+        order_code: String,
+    },
+    FetchMedia {
+        folder_id: String,
+        q: String,
+    },
+    SetHandoff(DeskHandoffRequest),
+    ToggleTag {
+        conv_id: String,
+        action: String,
+        tag_key: String,
+        tag_label: String,
+        tag_color: String,
+    },
+    AddNote {
+        conv_id: String,
+        note_text: String,
+        author: String,
+    },
+    SearchCatalog {
+        q: String,
+    },
+    SendSpecCard(DeskSpecCardRequest),
+    UploadImage {
+        conv_id: String,
+        path: PathBuf,
+    },
+    FetchImage {
+        url: String,
+        generation: u64,
+    },
+    FetchDocument {
+        url: String,
+        filename: String,
+        generation: u64,
+    },
+    PushZaloEvents {
+        uin: String,
+        messages: Vec<DeskZaloPushMessage>,
+    },
+}
+
+#[derive(Clone)]
+pub enum DeskEvent {
+    Connected(bool),
+    SseConnected {
+        seq: Option<i64>,
+    },
+    BootstrapLoaded(DeskBootstrap),
+    HealthLoaded(Box<DeskHealthResponse>),
+    HealthFetchFailed(String),
+    ThreadsLoaded {
+        request_seq: u64,
+        append: bool,
+        response: DeskThreadsResponse,
+    },
+    ThreadsFetchFailed {
+        request_seq: u64,
+        append: bool,
+    },
+    MessagesLoaded {
+        request_seq: u64,
+        mode: DeskMessagesFetchMode,
+        detail: Box<DeskThreadDetailResponse>,
+    },
+    MessagesFetchFailed {
+        conv_id: String,
+        request_seq: u64,
+        mode: DeskMessagesFetchMode,
+    },
+    ReadFinished(DeskReadOutcome),
+    SendFinished {
+        conv_id: String,
+        action_kind: OutboundActionKind,
+        client_request_id: String,
+        outcome: DeskPostOutcome,
+    },
+    HandoffFinished(DeskHandoffOutcome),
+    CatalogLoaded(Vec<DeskCatalogItem>),
+    MediaLoaded {
+        folders: Vec<DeskMediaFolder>,
+        assets: Vec<DeskMediaAsset>,
+    },
+    ImageUploaded {
+        conv_id: String,
+        asset: DeskMediaAsset,
+    },
+    ImageUploadFailed {
+        conv_id: String,
+        detail: String,
+    },
+    ImageLoaded {
+        url: String,
+        generation: u64,
+        image: Option<egui::ColorImage>,
+        raw_bytes: Option<Arc<Vec<u8>>>,
+    },
+    DocumentLoaded {
+        url: String,
+        filename: String,
+        generation: u64,
+        bytes: Option<Vec<u8>>,
+        error: Option<String>,
+    },
+    ActionNotice(String),
+    Error(String),
+    RealtimeBump {
+        conv_id: String,
+        seq: Option<i64>,
+    },
+}
+
+pub struct DeskBridgeHandle {
+    pub cmd_tx: Sender<DeskCmd>,
+    pub evt_rx: Receiver<DeskEvent>,
+}
+
+impl DeskBridgeHandle {
+    pub fn spawn(initial_cfg: BridgeConfig, egui_ctx: egui::Context) -> Self {
+        Self::spawn_with_generation(initial_cfg, egui_ctx, RequestGeneration::default())
+    }
+
+    pub fn spawn_with_generation(
+        initial_cfg: BridgeConfig,
+        egui_ctx: egui::Context,
+        media_gen: RequestGeneration,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<DeskCmd>();
+        let (evt_tx, evt_rx) = mpsc::channel::<DeskEvent>();
+
+        let _ = std::thread::Builder::new()
+            .name("citilap-desk-bridge".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(_) => return,
+                };
+                rt.block_on(bridge_worker_loop(
+                    initial_cfg,
+                    cmd_rx,
+                    evt_tx,
+                    egui_ctx,
+                    media_gen,
+                ));
+            });
+
+        Self { cmd_tx, evt_rx }
+    }
+}
+
+fn emit(tx: &Sender<DeskEvent>, ctx: &egui::Context, ev: DeskEvent) {
+    let _ = tx.send(ev);
+    ctx.request_repaint();
+}
+
+fn auth_headers(token: &str) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if !token.trim().is_empty() {
+        if let Ok(val) =
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.trim()))
+        {
+            headers.insert(reqwest::header::AUTHORIZATION, val);
+        }
+    }
+    headers
+}
+
+pub fn build_sse_headers(token: &str, last_event_id: Option<i64>) -> reqwest::header::HeaderMap {
+    let mut headers = auth_headers(token);
+    if let Some(seq) = last_event_id.filter(|&s| s >= 0) {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&seq.to_string()) {
+            headers.insert(
+                reqwest::header::HeaderName::from_static("last-event-id"),
+                val,
+            );
+        }
+    }
+    headers
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskBoundedReadError {
+    Cancelled,
+    TooLarge,
+    EmptyOrIo,
+}
+
+pub async fn read_bounded_stream_cancellable<S, T, E>(
+    content_length: Option<u64>,
+    max_bytes: usize,
+    media_gen: &RequestGeneration,
+    ticket: u64,
+    mut stream: S,
+) -> Result<Vec<u8>, DeskBoundedReadError>
+where
+    S: futures_util::Stream<Item = Result<T, E>> + Unpin,
+    T: AsRef<[u8]>,
+{
+    use futures_util::StreamExt;
+
+    if !media_gen.is_current(ticket) {
+        return Err(DeskBoundedReadError::Cancelled);
+    }
+    if content_length.is_some_and(|n| n > max_bytes as u64) {
+        return Err(DeskBoundedReadError::TooLarge);
+    }
+    let mut out = Vec::new();
+    while let Some(item) = stream.next().await {
+        if !media_gen.is_current(ticket) {
+            return Err(DeskBoundedReadError::Cancelled);
+        }
+        let chunk = match item {
+            Ok(c) => c,
+            Err(_) => return Err(DeskBoundedReadError::EmptyOrIo),
+        };
+        let slice = chunk.as_ref();
+        if slice.len() > max_bytes.saturating_sub(out.len()) {
+            return Err(DeskBoundedReadError::TooLarge);
+        }
+        out.extend_from_slice(slice);
+    }
+    if !media_gen.is_current(ticket) {
+        return Err(DeskBoundedReadError::Cancelled);
+    }
+    if out.is_empty() {
+        Err(DeskBoundedReadError::EmptyOrIo)
+    } else {
+        Ok(out)
+    }
+}
+
+async fn read_bounded_bytes_cancellable(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    media_gen: &RequestGeneration,
+    ticket: u64,
+) -> Result<Vec<u8>, DeskBoundedReadError> {
+    let content_len = resp.content_length();
+    let stream = std::pin::pin!(futures_util::stream::unfold(resp, |mut r| async move {
+        match r.chunk().await {
+            Ok(Some(c)) => Some((Ok(c), r)),
+            Ok(None) => None,
+            Err(e) => Some((Err(e), r)),
+        }
+    }));
+    read_bounded_stream_cancellable(content_len, max_bytes, media_gen, ticket, stream).await
+}
+
+async fn fetch_target_bytes_cancellable(
+    cfg: &BridgeConfig,
+    target: DeskImageFetchTarget,
+    bridge_http: &reqwest::Client,
+    max_bytes: usize,
+    timeout_secs: u64,
+    media_gen: &RequestGeneration,
+    ticket: u64,
+) -> Result<Vec<u8>, Result<&'static str, ()>> {
+    if !media_gen.is_current(ticket) {
+        return Err(Err(()));
+    }
+    let resp = match target {
+        DeskImageFetchTarget::BridgeRelative { full_url } => {
+            if cfg.api_token.trim().is_empty() {
+                return Err(Ok("Thiếu API Token Bridge để tải tệp."));
+            }
+            tokio::time::timeout(
+                Duration::from_secs(timeout_secs),
+                bridge_http
+                    .get(&full_url)
+                    .timeout(Duration::from_secs(timeout_secs))
+                    .headers(auth_headers(&cfg.api_token))
+                    .send(),
+            )
+            .await
+            .map_err(|_| Ok("Hết thời gian chờ khi tải tệp từ Bridge."))?
+            .map_err(|_| Ok("Không tải được tệp từ Bridge."))?
+        }
+        DeskImageFetchTarget::TrustedCdnHttps { url, host } => {
+            let addrs: Vec<SocketAddr> = tokio::time::timeout(
+                Duration::from_secs(IMAGE_FETCH_CONNECT_TIMEOUT_SECS),
+                tokio::net::lookup_host((host.as_str(), 443)),
+            )
+            .await
+            .map_err(|_| Ok("Hết thời gian phân giải tên miền tệp."))?
+            .map_err(|_| Ok("Không phân giải được máy chủ chứa tệp."))?
+            .collect();
+            if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
+                return Err(Ok("Địa chỉ máy chủ tệp không an toàn."));
+            }
+            if !media_gen.is_current(ticket) {
+                return Err(Err(()));
+            }
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(IMAGE_FETCH_CONNECT_TIMEOUT_SECS))
+                .timeout(Duration::from_secs(timeout_secs))
+                .resolve_to_addrs(&host, &addrs)
+                .build()
+                .map_err(|_| Ok("Không khởi tạo được kết nối tải tệp."))?;
+            client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|_| Ok("Không tải được tệp từ máy chủ CDN."))?
+        }
+    };
+    if !resp.status().is_success() {
+        return Err(Ok("Máy chủ trả lỗi khi tải tệp."));
+    }
+    tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        read_bounded_bytes_cancellable(resp, max_bytes, media_gen, ticket),
+    )
+    .await
+    .map_err(|_| Ok("Hết thời gian chờ khi tải dữ liệu tệp."))?
+    .map_err(|err| match err {
+        DeskBoundedReadError::Cancelled => Err(()),
+        DeskBoundedReadError::TooLarge => Ok("Tệp vượt quá giới hạn dung lượng cho phép."),
+        DeskBoundedReadError::EmptyOrIo => Ok("Tệp tải về bị trống hoặc lỗi đọc dữ liệu."),
+    })
+}
+
+async fn fetch_and_decode_image(
+    cfg: BridgeConfig,
+    raw_url: String,
+    bridge_http: reqwest::Client,
+    media_gen: RequestGeneration,
+    ticket: u64,
+) -> Result<Option<(egui::ColorImage, Arc<Vec<u8>>)>, ()> {
+    if !media_gen.is_current(ticket) {
+        return Err(());
+    }
+    let Ok(target) = resolve_image_fetch_target(&cfg.base_url, &raw_url) else {
+        return Ok(None);
+    };
+    let bytes = match fetch_target_bytes_cancellable(
+        &cfg,
+        target,
+        &bridge_http,
+        MAX_FETCH_IMAGE_BYTES,
+        IMAGE_FETCH_TIMEOUT_SECS,
+        &media_gen,
+        ticket,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(Err(())) => return Err(()),
+        Err(Ok(_)) => return Ok(None),
+    };
+    if !media_gen.is_current(ticket) {
+        return Err(());
+    }
+    let gen_bg = media_gen.clone();
+    let decoded = tokio::task::spawn_blocking(move || {
+        decode_bounded_image_with_generation(&bytes, &gen_bg, ticket)
+    })
+    .await
+    .ok()
+    .flatten();
+    if !media_gen.is_current(ticket) {
+        return Err(());
+    }
+    Ok(decoded)
+}
+
+async fn fetch_document_bytes(
+    cfg: BridgeConfig,
+    raw_url: String,
+    bridge_http: reqwest::Client,
+    media_gen: RequestGeneration,
+    ticket: u64,
+) -> Result<Vec<u8>, Result<String, ()>> {
+    if !media_gen.is_current(ticket) {
+        return Err(Err(()));
+    }
+    let target = resolve_document_fetch_target(&cfg.base_url, &raw_url)
+        .map_err(|_| Ok("Đường dẫn tài liệu không nằm trong danh sách an toàn.".to_string()))?;
+    fetch_target_bytes_cancellable(
+        &cfg,
+        target,
+        &bridge_http,
+        MAX_FETCH_DOCUMENT_BYTES,
+        DOCUMENT_FETCH_TIMEOUT_SECS,
+        &media_gen,
+        ticket,
+    )
+    .await
+    .map_err(|err| match err {
+        Err(()) => Err(()),
+        Ok(msg) => Ok(msg.to_string()),
+    })
+}
+
+async fn bridge_worker_loop(
+    mut cfg: BridgeConfig,
+    cmd_rx: Receiver<DeskCmd>,
+    evt_tx: Sender<DeskEvent>,
+    ctx: egui::Context,
+    media_gen: RequestGeneration,
+) {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let image_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(IMAGE_FETCH_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(IMAGE_FETCH_TIMEOUT_SECS))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let doc_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(IMAGE_FETCH_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(DOCUMENT_FETCH_TIMEOUT_SECS))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let upload_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(IMAGE_FETCH_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(IMAGE_UPLOAD_TIMEOUT_SECS))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let image_fetch_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IMAGE_FETCHES));
+
+    let sse_cfg = Arc::new(tokio::sync::RwLock::new(cfg.clone()));
+    let sse_last_seq = Arc::new(AtomicI64::new(-1));
+    let (cfg_gen_tx, cfg_gen_rx) = tokio::sync::watch::channel(0u64);
+    {
+        let sse_cfg = sse_cfg.clone();
+        let sse_last_seq = sse_last_seq.clone();
+        let evt_tx = evt_tx.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            sse_watch_loop(sse_cfg, sse_last_seq, cfg_gen_rx, evt_tx, ctx).await;
+        });
+    }
+
+    loop {
+        let cmd = match cmd_rx.recv_timeout(Duration::from_millis(120)) {
+            Ok(c) => c,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+
+        match cmd {
+            DeskCmd::Configure(new_cfg) => {
+                media_gen.cancel();
+                cfg = BridgeConfig {
+                    base_url: new_cfg.base_url.trim_end_matches('/').to_string(),
+                    api_token: new_cfg.api_token.trim().to_string(),
+                };
+                *sse_cfg.write().await = cfg.clone();
+                sse_last_seq.store(-1, Ordering::Relaxed);
+                let next_gen = cfg_gen_tx.borrow().wrapping_add(1);
+                let _ = cfg_gen_tx.send(next_gen);
+                emit(
+                    &evt_tx,
+                    &ctx,
+                    DeskEvent::ActionNotice("Đã cập nhật cấu hình CitiLap Bridge.".into()),
+                );
+            }
+            DeskCmd::Bootstrap => {
+                let url = format!("{}/api/desk/v1/bootstrap", cfg.base_url);
+                match http
+                    .get(&url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        match resp.json::<DeskBootstrap>().await {
+                            Ok(data) if data.ok => {
+                                if data.latest_seq >= 0 {
+                                    sse_last_seq.fetch_max(data.latest_seq, Ordering::Relaxed);
+                                }
+                                emit(&evt_tx, &ctx, DeskEvent::Connected(true));
+                                emit(&evt_tx, &ctx, DeskEvent::BootstrapLoaded(data));
+                            }
+                            Ok(data) => {
+                                emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                                emit(&evt_tx, &ctx, DeskEvent::BootstrapLoaded(data));
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::Error("Bridge bootstrap trả về ok=false.".into()),
+                                );
+                            }
+                            Err(e) => {
+                                emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::Error(format!("Lỗi đọc bootstrap Bridge: {e}")),
+                                );
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::Error(format!(
+                                "Bridge trả về HTTP {}",
+                                resp.status().as_u16()
+                            )),
+                        );
+                    }
+                    Err(e) => {
+                        emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::Error(format!("Không kết nối được Bridge: {e}")),
+                        );
+                    }
+                }
+            }
+            DeskCmd::FetchHealth => {
+                let url = format!("{}/api/desk/v1/health", cfg.base_url);
+                match http
+                    .get(&url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        match resp.json::<DeskHealthResponse>().await {
+                            Ok(data) if data.ok => {
+                                emit(&evt_tx, &ctx, DeskEvent::HealthLoaded(Box::new(data)));
+                            }
+                            Ok(_) => {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::HealthFetchFailed(
+                                        "Bridge trả về trạng thái ok=false.".to_string(),
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::HealthFetchFailed(format!(
+                                        "Lỗi đọc dữ liệu trạng thái kênh: {e}"
+                                    )),
+                                );
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::HealthFetchFailed(format!(
+                                "Không tải được trạng thái kênh (HTTP {}).",
+                                resp.status().as_u16()
+                            )),
+                        );
+                    }
+                    Err(e) => {
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::HealthFetchFailed(format!(
+                                "Không kết nối được Bridge để đọc trạng thái: {e}"
+                            )),
+                        );
+                    }
+                }
+            }
+            DeskCmd::FetchThreads {
+                request_seq,
+                query,
+                append,
+            } => {
+                let url = format!("{}/api/desk/v1/threads", cfg.base_url);
+                let params = build_threads_query_params(&query, 60);
+                match http
+                    .get(&url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .query(&params)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        match resp.json::<DeskThreadsResponse>().await {
+                            Ok(data) => {
+                                emit(&evt_tx, &ctx, DeskEvent::Connected(true));
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::ThreadsLoaded {
+                                        request_seq,
+                                        append,
+                                        response: data,
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::ThreadsFetchFailed {
+                                        request_seq,
+                                        append,
+                                    },
+                                );
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::Error(format!("Lỗi đọc danh sách hội thoại: {e}")),
+                                );
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        if matches!(code, 401 | 403 | 502 | 503) {
+                            emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                        }
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::ThreadsFetchFailed {
+                                request_seq,
+                                append,
+                            },
+                        );
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::Error(format!("Lỗi tải hội thoại (HTTP {code})")),
+                        );
+                    }
+                    Err(e) => {
+                        emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::ThreadsFetchFailed {
+                                request_seq,
+                                append,
+                            },
+                        );
+                        emit(&evt_tx, &ctx, DeskEvent::Error(format!("Lỗi mạng: {e}")));
+                    }
+                }
+            }
+            DeskCmd::FetchMessages {
+                conv_id,
+                request_seq,
+                mode,
+                client_request_id,
+            } => {
+                let url = format!("{}/api/desk/v1/threads/{conv_id}/messages", cfg.base_url);
+                let query = build_fetch_messages_query_with_receipt(
+                    120,
+                    &mode,
+                    client_request_id.as_deref(),
+                );
+                match http
+                    .get(&url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .query(&query)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        match resp.json::<DeskThreadDetailResponse>().await {
+                            Ok(data) => {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::MessagesLoaded {
+                                        request_seq,
+                                        mode,
+                                        detail: Box::new(data),
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::MessagesFetchFailed {
+                                        conv_id,
+                                        request_seq,
+                                        mode,
+                                    },
+                                );
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::Error(format!("Lỗi đọc tin nhắn: {e}")),
+                                );
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        if matches!(code, 401 | 403 | 502 | 503) {
+                            emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                        }
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::MessagesFetchFailed {
+                                conv_id,
+                                request_seq,
+                                mode,
+                            },
+                        );
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::Error(format!("Lỗi tải tin nhắn (HTTP {code})")),
+                        );
+                    }
+                    Err(e) => {
+                        emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::MessagesFetchFailed {
+                                conv_id,
+                                request_seq,
+                                mode,
+                            },
+                        );
+                        emit(&evt_tx, &ctx, DeskEvent::Error(format!("Lỗi mạng: {e}")));
+                    }
+                }
+            }
+            DeskCmd::MarkRead(req) => {
+                let url = format!("{}/api/desk/v1/threads/{}/read", cfg.base_url, req.conv_id);
+                let body = build_mark_read_body(&req);
+                let outcome = match http
+                    .post(&url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let txt = resp.text().await.unwrap_or_default();
+                        parse_read_outcome(&req.conv_id, status, &txt)
+                    }
+                    Err(e) => DeskReadOutcome {
+                        conv_id: req.conv_id.clone(),
+                        ok: false,
+                        conflict: false,
+                        is_unread: None,
+                        unread_count: None,
+                        unread_version: None,
+                        detail: e.to_string(),
+                    },
+                };
+                emit(&evt_tx, &ctx, DeskEvent::ReadFinished(outcome));
+            }
+            DeskCmd::SendMessage(req) => {
+                let url = format!("{}/api/desk/v1/threads/{}/send", cfg.base_url, req.conv_id);
+                let body = build_send_message_body(&req);
+                let action_kind = if req.approve_draft {
+                    OutboundActionKind::ApproveDraft
+                } else {
+                    OutboundActionKind::SendMessage
+                };
+                let outcome = match http
+                    .post(&url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let txt = resp.text().await.unwrap_or_default();
+                        parse_post_delivery_outcome(status, &txt)
+                    }
+                    Err(e) => {
+                        emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                        classify_transport_error(e.is_timeout(), e.is_connect(), &e.to_string())
+                    }
+                };
+                emit(
+                    &evt_tx,
+                    &ctx,
+                    DeskEvent::SendFinished {
+                        conv_id: req.conv_id,
+                        action_kind,
+                        client_request_id: req.client_request_id,
+                        outcome,
+                    },
+                );
+            }
+            DeskCmd::SendPrivateReply(req) => {
+                let url = format!(
+                    "{}/api/desk/v1/threads/{}/private-reply",
+                    cfg.base_url, req.conv_id
+                );
+                let body = build_private_reply_body(&req);
+                let outcome = match http
+                    .post(&url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let txt = resp.text().await.unwrap_or_default();
+                        parse_post_delivery_outcome(status, &txt)
+                    }
+                    Err(e) => {
+                        emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                        classify_transport_error(e.is_timeout(), e.is_connect(), &e.to_string())
+                    }
+                };
+                emit(
+                    &evt_tx,
+                    &ctx,
+                    DeskEvent::SendFinished {
+                        conv_id: req.conv_id,
+                        action_kind: OutboundActionKind::PrivateReply,
+                        client_request_id: req.client_request_id,
+                        outcome,
+                    },
+                );
+            }
+            DeskCmd::SetOutcome {
+                conv_id,
+                outcome,
+                order_code,
+            } => {
+                if !can_mutate_crm(&conv_id) {
+                    continue;
+                }
+                let url = format!("{}/api/desk/v1/threads/{conv_id}/outcome", cfg.base_url);
+                let body = serde_json::json!({ "outcome": outcome, "order_code": order_code });
+                if let Ok(resp) = http
+                    .post(&url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::ActionNotice(format!(
+                                "Đã cập nhật trạng thái đơn: {outcome}"
+                            )),
+                        );
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::RealtimeBump { conv_id, seq: None },
+                        );
+                    }
+                }
+            }
+            DeskCmd::FetchMedia { folder_id, q } => {
+                let f_url = format!("{}/api/desk/v1/media/folders", cfg.base_url);
+                let a_url = format!("{}/api/desk/v1/media/assets", cfg.base_url);
+                let folders = match http
+                    .get(&f_url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<DeskMediaFoldersResponse>()
+                        .await
+                        .map(|d| d.folders)
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let assets = match http
+                    .get(&a_url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .query(&[
+                        ("folder_id", folder_id.as_str()),
+                        ("q", q.as_str()),
+                        ("limit", "24"),
+                    ])
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<DeskMediaAssetsResponse>()
+                        .await
+                        .map(|d| d.assets)
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                emit(&evt_tx, &ctx, DeskEvent::MediaLoaded { folders, assets });
+            }
+            DeskCmd::SetHandoff(req) => {
+                let url = format!(
+                    "{}/api/desk/v1/threads/{}/handoff",
+                    cfg.base_url, req.conv_id
+                );
+                let body = build_handoff_body(&req);
+                let outcome = match http
+                    .post(&url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let txt = resp.text().await.unwrap_or_default();
+                        parse_handoff_outcome(&req.conv_id, status, &txt)
+                    }
+                    Err(e) => {
+                        emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                        DeskHandoffOutcome {
+                            conv_id: req.conv_id.clone(),
+                            ok: false,
+                            conflict: false,
+                            handoff_state: None,
+                            handoff_version: None,
+                            detail: e.to_string(),
+                        }
+                    }
+                };
+                emit(&evt_tx, &ctx, DeskEvent::HandoffFinished(outcome));
+            }
+            DeskCmd::ToggleTag {
+                conv_id,
+                action,
+                tag_key,
+                tag_label,
+                tag_color,
+            } => {
+                if !can_mutate_crm(&conv_id) {
+                    continue;
+                }
+                let url = format!("{}/api/desk/v1/threads/{conv_id}/tags", cfg.base_url);
+                let body = serde_json::json!({
+                    "action": action,
+                    "tag_key": tag_key,
+                    "tag_label": tag_label,
+                    "tag_color": tag_color,
+                });
+                if let Ok(resp) = http
+                    .post(&url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::RealtimeBump { conv_id, seq: None },
+                        );
+                    }
+                }
+            }
+            DeskCmd::AddNote {
+                conv_id,
+                note_text,
+                author,
+            } => {
+                if !can_mutate_crm(&conv_id) {
+                    continue;
+                }
+                let url = format!("{}/api/desk/v1/threads/{conv_id}/notes", cfg.base_url);
+                let body = serde_json::json!({ "note_text": note_text, "author": author });
+                if let Ok(resp) = http
+                    .post(&url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::RealtimeBump { conv_id, seq: None },
+                        );
+                    }
+                }
+            }
+            DeskCmd::SearchCatalog { q } => {
+                let url = format!("{}/api/desk/v1/catalog/search", cfg.base_url);
+                if let Ok(resp) = http
+                    .get(&url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .query(&[("q", q.as_str()), ("limit", "15"), ("only_in_stock", "true")])
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(data) = resp.json::<DeskCatalogResponse>().await {
+                            emit(&evt_tx, &ctx, DeskEvent::CatalogLoaded(data.items));
+                        }
+                    }
+                }
+            }
+            DeskCmd::SendSpecCard(req) => {
+                let url = format!(
+                    "{}/api/desk/v1/threads/{}/send-spec-card",
+                    cfg.base_url, req.conv_id
+                );
+                let body = build_spec_card_body(&req);
+                let outcome = match http
+                    .post(&url)
+                    .headers(auth_headers(&cfg.api_token))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let txt = resp.text().await.unwrap_or_default();
+                        parse_post_delivery_outcome(status, &txt)
+                    }
+                    Err(e) => {
+                        emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                        classify_transport_error(e.is_timeout(), e.is_connect(), &e.to_string())
+                    }
+                };
+                emit(
+                    &evt_tx,
+                    &ctx,
+                    DeskEvent::SendFinished {
+                        conv_id: req.conv_id,
+                        action_kind: OutboundActionKind::SpecCard,
+                        client_request_id: req.client_request_id,
+                        outcome,
+                    },
+                );
+            }
+            DeskCmd::UploadImage { conv_id, path } => {
+                let cfg_snap = cfg.clone();
+                let upload_http = upload_http.clone();
+                let evt_tx = evt_tx.clone();
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    if cfg_snap.api_token.trim().is_empty() {
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            DeskEvent::ImageUploadFailed {
+                                conv_id,
+                                detail: "Thiếu API Token Bridge để tải ảnh lên.".to_string(),
+                            },
+                        );
+                        return;
+                    }
+                    let read_res =
+                        tokio::task::spawn_blocking(move || read_and_validate_upload_image(&path))
+                            .await;
+                    let (bytes, mime) = match read_res {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(detail)) => {
+                            emit(
+                                &evt_tx,
+                                &ctx,
+                                DeskEvent::ImageUploadFailed { conv_id, detail },
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            emit(
+                                &evt_tx,
+                                &ctx,
+                                DeskEvent::ImageUploadFailed {
+                                    conv_id,
+                                    detail: "Lỗi đọc tệp ảnh cục bộ.".to_string(),
+                                },
+                            );
+                            return;
+                        }
+                    };
+                    let url = format!("{}/api/desk/v1/media/upload", cfg_snap.base_url);
+                    let mut headers = auth_headers(&cfg_snap.api_token);
+                    if let Ok(ct) = reqwest::header::HeaderValue::from_str(mime) {
+                        headers.insert(reqwest::header::CONTENT_TYPE, ct);
+                    }
+                    match upload_http.post(&url).headers(headers).body(bytes).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            match resp.json::<DeskMediaAsset>().await {
+                                Ok(asset) if !asset.id.trim().is_empty() => {
+                                    emit(&evt_tx, &ctx, DeskEvent::ImageUploaded { conv_id, asset });
+                                }
+                                _ => {
+                                    emit(
+                                        &evt_tx,
+                                        &ctx,
+                                        DeskEvent::ImageUploadFailed {
+                                            conv_id,
+                                            detail: "Phản hồi tải ảnh từ Bridge không hợp lệ."
+                                                .to_string(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        Ok(resp) => {
+                            let status = resp.status().as_u16();
+                            let body = resp.text().await.unwrap_or_default();
+                            let parsed_detail = serde_json::from_str::<serde_json::Value>(&body)
+                                .ok()
+                                .map(|v| extract_json_detail(&v))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| format!("Tải ảnh thất bại (HTTP {status})."));
+                            emit(
+                                &evt_tx,
+                                &ctx,
+                                DeskEvent::ImageUploadFailed {
+                                    conv_id,
+                                    detail: parsed_detail,
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            emit(
+                                &evt_tx,
+                                &ctx,
+                                DeskEvent::ImageUploadFailed {
+                                    conv_id,
+                                    detail: format!("Lỗi kết nối khi tải ảnh: {e}"),
+                                },
+                            );
+                        }
+                    }
+                });
+            }
+            DeskCmd::FetchImage { url, generation } => {
+                let cfg_snap = cfg.clone();
+                let image_http = image_http.clone();
+                let sem = image_fetch_sem.clone();
+                let evt_tx = evt_tx.clone();
+                let ctx = ctx.clone();
+                let media_gen = media_gen.clone();
+                tokio::spawn(async move {
+                    if !media_gen.is_current(generation) {
+                        return;
+                    }
+                    let _permit = match sem.acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            if media_gen.is_current(generation) {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::ImageLoaded {
+                                        url,
+                                        generation,
+                                        image: None,
+                                        raw_bytes: None,
+                                    },
+                                );
+                            }
+                            return;
+                        }
+                    };
+                    match fetch_and_decode_image(
+                        cfg_snap,
+                        url.clone(),
+                        image_http,
+                        media_gen.clone(),
+                        generation,
+                    )
+                    .await
+                    {
+                        Ok(Some((image, raw_bytes))) => {
+                            emit(
+                                &evt_tx,
+                                &ctx,
+                                DeskEvent::ImageLoaded {
+                                    url,
+                                    generation,
+                                    image: Some(image),
+                                    raw_bytes: Some(raw_bytes),
+                                },
+                            );
+                        }
+                        Ok(None) => {
+                            if media_gen.is_current(generation) {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::ImageLoaded {
+                                        url,
+                                        generation,
+                                        image: None,
+                                        raw_bytes: None,
+                                    },
+                                );
+                            }
+                        }
+                        Err(()) => {}
+                    }
+                });
+            }
+            DeskCmd::FetchDocument {
+                url,
+                filename,
+                generation,
+            } => {
+                let cfg_snap = cfg.clone();
+                let doc_http = doc_http.clone();
+                let sem = image_fetch_sem.clone();
+                let evt_tx = evt_tx.clone();
+                let ctx = ctx.clone();
+                let media_gen = media_gen.clone();
+                tokio::spawn(async move {
+                    if !media_gen.is_current(generation) {
+                        return;
+                    }
+                    let _permit = match sem.acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            if media_gen.is_current(generation) {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::DocumentLoaded {
+                                        url,
+                                        filename,
+                                        generation,
+                                        bytes: None,
+                                        error: Some("Hàng đợi tải tài liệu tạm thời bận.".to_string()),
+                                    },
+                                );
+                            }
+                            return;
+                        }
+                    };
+                    match fetch_document_bytes(
+                        cfg_snap,
+                        url.clone(),
+                        doc_http,
+                        media_gen.clone(),
+                        generation,
+                    )
+                    .await
+                    {
+                        Ok(bytes) => {
+                            if media_gen.is_current(generation) {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::DocumentLoaded {
+                                        url,
+                                        filename,
+                                        generation,
+                                        bytes: Some(bytes),
+                                        error: None,
+                                    },
+                                );
+                            }
+                        }
+                        Err(Ok(error)) => {
+                            if media_gen.is_current(generation) {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    DeskEvent::DocumentLoaded {
+                                        url,
+                                        filename,
+                                        generation,
+                                        bytes: None,
+                                        error: Some(error),
+                                    },
+                                );
+                            }
+                        }
+                        Err(Err(())) => {}
+                    }
+                });
+            }
+            DeskCmd::PushZaloEvents { uin, messages } => {
+                if cfg.api_token.is_empty() || uin.trim().is_empty() || messages.is_empty() {
+                    continue;
+                }
+                let url = format!("{}/api/desk/v1/zalo/events", cfg.base_url);
+                for chunk in messages.chunks(ZALO_PUSH_BATCH_SIZE) {
+                    let body = serde_json::json!({
+                        "uin": uin.trim(),
+                        "messages": chunk,
+                    });
+                    let _ = http
+                        .post(&url)
+                        .headers(auth_headers(&cfg.api_token))
+                        .json(&body)
+                        .send()
+                        .await;
+                }
+            }
+        }
+    }
+}
+
+async fn sse_watch_loop(
+    cfg_lock: Arc<tokio::sync::RwLock<BridgeConfig>>,
+    last_seq: Arc<AtomicI64>,
+    mut cfg_gen_rx: tokio::sync::watch::Receiver<u64>,
+    evt_tx: Sender<DeskEvent>,
+    ctx: egui::Context,
+) {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(SSE_CONNECT_TIMEOUT_SECS))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    loop {
+        let cfg = cfg_lock.read().await.clone();
+        if cfg.api_token.trim().is_empty() {
+            emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                _ = cfg_gen_rx.changed() => {}
+            }
+            continue;
+        }
+        let last_raw = last_seq.load(Ordering::Relaxed);
+        let last_event_id = (last_raw >= 0).then_some(last_raw);
+        let url = format!("{}/api/desk/v1/stream", cfg.base_url);
+        let headers = build_sse_headers(&cfg.api_token, last_event_id);
+        let resp = match tokio::time::timeout(
+            Duration::from_secs(SSE_CONNECT_TIMEOUT_SECS + 5),
+            client.get(&url).headers(headers).send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) if r.status().is_success() => r,
+            _ => {
+                emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+                    _ = cfg_gen_rx.changed() => {}
+                }
+                continue;
+            }
+        };
+        emit(&evt_tx, &ctx, DeskEvent::Connected(true));
+        let mut resp = resp;
+        let mut buf = String::new();
+        loop {
+            let chunk_res = tokio::select! {
+                res = tokio::time::timeout(Duration::from_secs(SSE_IDLE_TIMEOUT_SECS), resp.chunk()) => res,
+                _ = cfg_gen_rx.changed() => {
+                    emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                    break;
+                }
+            };
+            match chunk_res {
+                Ok(Ok(Some(chunk))) => {
+                    buf.push_str(&String::from_utf8_lossy(&chunk));
+                    for frame in parse_sse_frames(&mut buf) {
+                        let frame_seq = frame.seq.or(frame.id);
+                        if let Some(s) = frame_seq.filter(|&v| v >= 0) {
+                            last_seq.store(s, Ordering::Relaxed);
+                        }
+                        if frame.event_type == "connected" || frame.event_type == "resync" {
+                            emit(&evt_tx, &ctx, DeskEvent::SseConnected { seq: frame_seq });
+                        } else {
+                            emit(
+                                &evt_tx,
+                                &ctx,
+                                DeskEvent::RealtimeBump {
+                                    conv_id: frame.conv_id,
+                                    seq: frame_seq,
+                                },
+                            );
+                        }
+                    }
+                }
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                    emit(&evt_tx, &ctx, DeskEvent::Connected(false));
+                    break;
+                }
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            _ = cfg_gen_rx.changed() => {}
+        }
+    }
+}
