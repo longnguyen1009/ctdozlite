@@ -118,6 +118,10 @@ name = "ctdozlite"
 path = "src/main.rs"
 
 [[bin]]
+name = "citilap-desk"
+path = "src/main.rs"
+
+[[bin]]
 name = "compare"
 path = "src/bin/compare.rs"
 

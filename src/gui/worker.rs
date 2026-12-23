@@ -684,6 +684,7 @@ pub enum WorkerCmd {
         text: String,
         is_group: bool,
     },
+    ExecuteBridgeRelayedSend(crate::citilap_bridge::DeskZaloRelayedTask),
     /// Send a text message with rich [`crate::chat::TextEffect`] (`Aa` font/color/size).
     SendStyledMessage {
         to_id: String,
@@ -6241,6 +6242,144 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         ctx_clone.request_repaint();
                                     }
                                 }
+                            });
+                        }
+                        WorkerCmd::ExecuteBridgeRelayedSend(task) => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let active_uin = s
+                                    .login
+                                    .as_ref()
+                                    .map(|l| l.uin.trim().to_string())
+                                    .unwrap_or_default();
+                                if active_uin.is_empty() || active_uin != task.uin.trim() {
+                                    let (out, mid, err) =
+                                        crate::citilap_bridge::classify_zalo_relay_send_outcome(
+                                            Some("ZALO_SESSION_MISMATCH"),
+                                            false,
+                                            None,
+                                            None,
+                                        );
+                                    let _ = gui_tx_clone.send(GuiEvent::BridgeRelayedSendDone {
+                                        task,
+                                        outcome: out.to_string(),
+                                        external_msg_id: mid,
+                                        error_message: err,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
+                                if task.raw_thread_id.trim().is_empty()
+                                    || (task.text.trim().is_empty()
+                                        && task.staged_file_paths.is_empty())
+                                {
+                                    let (out, mid, err) =
+                                        crate::citilap_bridge::classify_zalo_relay_send_outcome(
+                                            Some("ZALO_RELAY_INVALID_PAYLOAD"),
+                                            false,
+                                            None,
+                                            None,
+                                        );
+                                    let _ = gui_tx_clone.send(GuiEvent::BridgeRelayedSendDone {
+                                        task,
+                                        outcome: out.to_string(),
+                                        external_msg_id: mid,
+                                        error_message: err,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
+                                let mut network_attempted = false;
+                                let mut first_mid = String::new();
+                                let mut send_err: Option<String> = None;
+                                if !task.staged_file_paths.is_empty() {
+                                    for (idx, path) in task.staged_file_paths.iter().enumerate() {
+                                        network_attempted = true;
+                                        let cap = if idx == 0 { task.text.trim() } else { "" };
+                                        match crate::chat::send_attachment(
+                                            &s,
+                                            task.raw_thread_id.trim(),
+                                            task.is_group,
+                                            path,
+                                            cap,
+                                        )
+                                        .await
+                                        {
+                                            Ok((resp, cm)) => {
+                                                let mid = if !cm.id.trim().is_empty() {
+                                                    cm.id
+                                                } else {
+                                                    extract_msg_id(&resp)
+                                                };
+                                                if mid.trim().is_empty() {
+                                                    send_err = Some(
+                                                        "EMPTY_ZALO_ATTACHMENT_RECEIPT".to_string(),
+                                                    );
+                                                    break;
+                                                }
+                                                if first_mid.is_empty() {
+                                                    first_mid = mid;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                send_err = Some(e.to_string());
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    network_attempted = true;
+                                    let client_id = crate::chat::next_client_message_id();
+                                    let res = if task.is_group {
+                                        crate::chat::send_group_message_with_client_id(
+                                            &s,
+                                            task.raw_thread_id.trim(),
+                                            task.text.trim(),
+                                            client_id,
+                                        )
+                                        .await
+                                    } else {
+                                        crate::chat::send_message_with_client_id(
+                                            &s,
+                                            task.raw_thread_id.trim(),
+                                            task.text.trim(),
+                                            client_id,
+                                        )
+                                        .await
+                                    };
+                                    match res.and_then(Session::check_api_error) {
+                                        Ok(resp) => {
+                                            let mid = extract_msg_id(&resp);
+                                            if mid.trim().is_empty() {
+                                                send_err = Some(
+                                                    "EMPTY_ZALO_TEXT_RECEIPT".to_string(),
+                                                );
+                                            } else {
+                                                first_mid = mid;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            send_err = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                                let (out, mid, err) =
+                                    crate::citilap_bridge::classify_zalo_relay_send_outcome(
+                                        None,
+                                        network_attempted,
+                                        Some(first_mid.as_str()),
+                                        send_err.as_deref(),
+                                    );
+                                let _ = gui_tx_clone.send(GuiEvent::BridgeRelayedSendDone {
+                                    task,
+                                    outcome: out.to_string(),
+                                    external_msg_id: mid,
+                                    error_message: err,
+                                });
+                                ctx_clone.request_repaint();
                             });
                         }
                         WorkerCmd::SendMessage {

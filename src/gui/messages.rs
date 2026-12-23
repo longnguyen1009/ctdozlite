@@ -259,17 +259,36 @@ pub(super) fn extract_call_card_view(msg: &ChatMessage) -> Option<CallCardView> 
     })
 }
 
+pub(super) const CALL_CARD_MISSED_COLOR: Color32 = Color32::from_rgb(239, 68, 68);
+pub(super) const CALL_CARD_CONNECTED_COLOR: Color32 = Color32::from_rgb(34, 197, 94);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallCardActionMode<'a> {
+    Enabled,
+    Disabled(&'a str),
+}
+
 pub(super) fn render_call_card_widget(
     ui: &mut egui::Ui,
     card: &CallCardView,
     pal: &ThemePalette,
     card_width: f32,
 ) -> Option<BubbleAction> {
+    render_call_card_widget_with_action(ui, card, pal, card_width, CallCardActionMode::Enabled)
+}
+
+pub(super) fn render_call_card_widget_with_action(
+    ui: &mut egui::Ui,
+    card: &CallCardView,
+    pal: &ThemePalette,
+    card_width: f32,
+    action_mode: CallCardActionMode<'_>,
+) -> Option<BubbleAction> {
     let mut action = None;
     let accent = if card.is_missed_or_failed {
-        Color32::from_rgb(239, 68, 68)
+        CALL_CARD_MISSED_COLOR
     } else {
-        Color32::from_rgb(34, 197, 94)
+        CALL_CARD_CONNECTED_COLOR
     };
 
     ui.set_width(card_width);
@@ -313,8 +332,10 @@ pub(super) fn render_call_card_widget(
                             .size(11.8)
                             .color(if card.is_missed_or_failed {
                                 pal.danger_text
+                            } else if pal.is_dark {
+                                pal.accent_online
                             } else {
-                                pal.text_secondary
+                                Color32::from_rgb(22, 163, 74)
                             }),
                     )
                     .wrap(),
@@ -343,41 +364,69 @@ pub(super) fn render_call_card_widget(
         } else {
             format!("{}  Gọi lại", lucide::PHONE)
         };
-        let (btn_rect, btn_resp) =
-            ui.allocate_exact_size(Vec2::new(card_width, 32.0), Sense::click());
-        let btn_fill = if btn_resp.hovered() {
-            pal.soft_tint(pal.primary)
-        } else {
-            pal.bg_hover
-        };
-        let btn_stroke = if btn_resp.hovered() {
-            pal.soft_stroke(pal.primary)
-        } else {
-            pal.border
-        };
-        let btn_fg = if btn_resp.hovered() {
-            pal.primary_hover
-        } else {
-            pal.text_primary
-        };
-        ui.painter()
-            .rect_filled(btn_rect, CornerRadius::same(8), btn_fill);
-        ui.painter()
-            .rect_stroke(btn_rect, CornerRadius::same(8), Stroke::new(1.0_f32, btn_stroke), egui::StrokeKind::Middle);
-        ui.painter().text(
-            btn_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            btn_label,
-            FontId::proportional(12.5),
-            btn_fg,
-        );
-        if btn_resp
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .clicked()
-        {
-            action = Some(BubbleAction::CallAgain {
-                is_video: card.is_video,
-            });
+        match action_mode {
+            CallCardActionMode::Enabled => {
+                let (btn_rect, btn_resp) =
+                    ui.allocate_exact_size(Vec2::new(card_width, 32.0), Sense::click());
+                let btn_fill = if btn_resp.hovered() {
+                    pal.soft_tint(pal.primary)
+                } else {
+                    pal.bg_hover
+                };
+                let btn_stroke = if btn_resp.hovered() {
+                    pal.soft_stroke(pal.primary)
+                } else {
+                    pal.border
+                };
+                let btn_fg = if btn_resp.hovered() {
+                    pal.primary_hover
+                } else {
+                    pal.text_primary
+                };
+                ui.painter()
+                    .rect_filled(btn_rect, CornerRadius::same(8), btn_fill);
+                ui.painter().rect_stroke(
+                    btn_rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0_f32, btn_stroke),
+                    egui::StrokeKind::Middle,
+                );
+                ui.painter().text(
+                    btn_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    btn_label,
+                    FontId::proportional(12.5),
+                    btn_fg,
+                );
+                if btn_resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    action = Some(BubbleAction::CallAgain {
+                        is_video: card.is_video,
+                    });
+                }
+            }
+            CallCardActionMode::Disabled(reason) => {
+                let (btn_rect, btn_resp) =
+                    ui.allocate_exact_size(Vec2::new(card_width, 32.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(btn_rect, CornerRadius::same(8), pal.bg_input);
+                ui.painter().rect_stroke(
+                    btn_rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0_f32, pal.border.gamma_multiply(0.6)),
+                    egui::StrokeKind::Middle,
+                );
+                ui.painter().text(
+                    btn_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    btn_label,
+                    FontId::proportional(12.5),
+                    pal.text_muted,
+                );
+                let _ = btn_resp.on_hover_text(reason);
+            }
         }
     });
     action

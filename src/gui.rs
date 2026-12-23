@@ -1924,6 +1924,12 @@ pub enum GuiEvent {
     SystemWakeDetected { jump_secs: i64 },
     /// Periodic 5-second watchdog heartbeat emitted only when idle auto-lock is active.
     LockWatchdogTick,
+    BridgeRelayedSendDone {
+        task: crate::citilap_bridge::DeskZaloRelayedTask,
+        outcome: String,
+        external_msg_id: String,
+        error_message: String,
+    },
     /// Worker completed credential wipe and session teardown after forgot-passcode sign-out.
     ForgotLockSignedOut,
 }
@@ -10254,6 +10260,19 @@ impl ZaloGuiApp {
                         let _ = tx.send(WorkerCmd::RequestQr);
                     }
                 }
+                GuiEvent::BridgeRelayedSendDone {
+                    task,
+                    outcome,
+                    external_msg_id,
+                    error_message,
+                } => {
+                    self.citilap_desk.on_zalo_relay_send_finished(
+                        task,
+                        outcome,
+                        external_msg_id,
+                        error_message,
+                    );
+                }
             }
         }
     }
@@ -10896,6 +10915,18 @@ impl ZaloGuiApp {
         self.handle_frameless_resize(ctx);
         self.render_custom_title_bar(ui, &pal);
         if !self.app_locked {
+            for relayed in self.citilap_desk.tick_background_relay(ctx) {
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::ExecuteBridgeRelayedSend(relayed));
+                } else {
+                    self.citilap_desk.on_zalo_relay_send_finished(
+                        relayed,
+                        "FAILED".to_string(),
+                        String::new(),
+                        "ZALO_WORKER_UNAVAILABLE".to_string(),
+                    );
+                }
+            }
             self.citilap_desk
                 .render_mode_strip(ui, &pal, self.is_logged_in, &self.user_name);
         }
@@ -10955,6 +10986,18 @@ impl ZaloGuiApp {
                 std::mem::take(&mut self.citilap_desk.pending_zalo_actions);
             for action in pending_zalo_actions {
                 match action {
+                    citilap_desk::DeskNativeZaloAction::ExecuteRelayedSend(relayed) => {
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::ExecuteBridgeRelayedSend(relayed));
+                        } else {
+                            self.citilap_desk.on_zalo_relay_send_finished(
+                                relayed,
+                                "FAILED".to_string(),
+                                String::new(),
+                                "ZALO_WORKER_UNAVAILABLE".to_string(),
+                            );
+                        }
+                    }
                     citilap_desk::DeskNativeZaloAction::OpenPhoneLookup {
                         initial_phone,
                         auto_submit,

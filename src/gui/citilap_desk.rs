@@ -5,23 +5,27 @@ use super::*;
 use crate::citilap_bridge::{
     build_bridge_reconcile_action, build_bridge_web_root_url,
     build_native_zalo_thread_and_messages, build_unified_threads_with_server_filter,
-    can_mutate_crm, collect_live_zalo_push_messages_filtered, collect_recent_zalo_ensure_messages,
-    count_unmatched_native_zalo_unread, exact_bridge_zalo_match, format_unresolved_task_summary,
+    can_mutate_crm, check_colleague_composer_soft_lock, collect_live_zalo_push_messages_filtered, collect_recent_zalo_ensure_messages,
+    count_unmatched_native_zalo_unread, exact_bridge_zalo_match, format_colleague_typing_banner, format_unresolved_task_summary,
     has_enabled_zalo_ctdozlite_connection, is_desk_document_previewable, is_native_zalo_conv_id,
-    is_safe_https_external_url, is_video_thumbnail_url, load_persisted_desk_settings_with_source,
+    is_safe_https_external_url, is_unread_version_acceptable, is_video_thumbnail_url,
+    load_persisted_desk_settings_with_source,
     make_native_zalo_conv_id, mark_known_zalo_messages, merge_desk_threads,
     native_zalo_routing_state, normalize_native_zalo_avatar_url, normalize_sender_name,
     parse_desk_document_preview_if_current, parse_native_zalo_conv_id, resolve_desk_file_name,
     resolve_desk_quote_target_index, resolve_zalo_call_target, sanitize_desk_error_text,
-    sanitize_desk_image_filename, same_bridge_origin,
+    sanitize_desk_image_filename, same_bridge_origin, should_use_zalo_relay_mode,
     save_persisted_desk_settings_to_path, LoadedDeskSettings,
     unsafe_bridge_url_vietnamese_error, validate_bridge_base_url, BridgeConfig, DeskAccount,
-    DeskBootstrap, DeskBoundedLru, DeskBridgeHandle, DeskCatalogItem, DeskCmd, DeskConnectionInfo,
-    DeskDeliveryOutcome, DeskEvent, DeskEventEnvelope, DeskHealthResponse, DeskImageViewerState,
-    DeskMediaAsset, DeskMediaFolder, DeskMessagesFetchMode, DeskNote, DeskParsedDocument,
-    DeskPostOutcome, DeskSafetyState, DeskSendBlockReason, DeskSseAction, DeskSseFrame, DeskTag,
+    DeskBootstrap, DeskBoundedLru, DeskBridgeHandle, DeskCatalogItem, DeskCmd,
+    DeskConnectionInfo, DeskCurrentUser, DeskDeliveryOutcome, DeskEvent, DeskEventEnvelope,
+    DeskHealthResponse, DeskImageViewerState, DeskLocalCacheStore, DeskMediaAsset,
+    DeskMediaFolder, DeskMessagesFetchMode, DeskNote, DeskParsedDocument, DeskPostOutcome,
+    DeskSafetyState, DeskSendBlockReason, DeskSseAction, DeskSseFrame,
+    DeskSyncQuery, DeskTag,
     DeskThread, DeskEnsuredThreadPage, DeskWhoCounts, DeskZaloCallBlockReason,
     DeskZaloCallContext, DeskZaloCallTarget, DeskZaloDedupCache, DeskZaloPushMessage,
+    DeskZaloRelayedTask,
     MessagesLoadedEffect, NativeZaloRoutingState, NativeZaloSnapshot, OutboundActionKind,
     SendResultEffect, ThreadQuery, UncertainReconcileEffect, DEFAULT_DELTA_OVERLAP,
     DESK_QUICK_EMOJIS, DESK_RUNTIME_AVATAR_CACHE_ENTRIES, MAX_AVATAR_CACHE_RAW_BYTES,
@@ -129,6 +133,7 @@ pub(super) struct CitiLapDeskState {
     pending_send_after_ensure: Option<String>,
     delta_catchup_steps: u8,
     delta_catchup_fallback_used: bool,
+    sync_catchup_steps: u8,
     sse_connected: bool,
     fallback_poll_in_flight: bool,
     fallback_poll_fail_streak: u32,
@@ -145,6 +150,8 @@ pub(super) struct CitiLapDeskState {
     doc_viewer: Option<DeskDocViewerState>,
     quote_jump: Option<DeskQuoteJump>,
     emoji_popover_open: bool,
+    attach_menu_open: bool,
+    pending_local_attachments: HashMap<String, Vec<DeskPendingLocalAttachment>>,
     local_evt_tx: Sender<DeskLocalEvent>,
     local_evt_rx: Receiver<DeskLocalEvent>,
     uploads: HashMap<String, usize>,
@@ -155,6 +162,11 @@ pub(super) struct CitiLapDeskState {
     status_is_error: bool,
     text_paste_gate: messages::ClipboardPasteGate,
     last_win32_os_paste_secs: Option<f64>,
+    current_user: Option<DeskCurrentUser>,
+    last_typing_presence_at: Option<(String, f64)>,
+    zalo_relay_in_flight: bool,
+    next_zalo_relay_poll_at: Option<f64>,
+    local_cache: Option<DeskLocalCacheStore>,
 }
 
 struct DeskReadyImage {
@@ -188,6 +200,7 @@ pub(super) enum DeskNativeZaloAction {
         partner_name: String,
         is_video: bool,
     },
+    ExecuteRelayedSend(DeskZaloRelayedTask),
 }
 
 #[derive(Default)]
@@ -225,6 +238,40 @@ enum DeskPictureAction {
     Open { url: String },
     Copy { url: String },
     Save { url: String },
+}
+
+/// Broad media category for a locally selected composer attachment pending Bridge support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeskPendingAttachmentKind {
+    Image,
+    Video,
+    Document,
+}
+
+/// Locally staged attachment that Bridge cannot currently upload or deliver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeskPendingLocalAttachment {
+    pub path: std::path::PathBuf,
+    pub file_name: String,
+    pub ext: String,
+    pub kind: DeskPendingAttachmentKind,
+    pub unsupported_reason: String,
+}
+
+enum DeskAttachmentSupport {
+    SupportedImage,
+    SupportedFile,
+    Unsupported {
+        kind: DeskPendingAttachmentKind,
+        reason: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeskComposerSendGate {
+    can_click_send: bool,
+    block_reason: Option<String>,
+    show_inline_hint: bool,
 }
 
 #[doc(hidden)]
@@ -366,6 +413,72 @@ impl DeskNativeZaloTestHarness {
 
     pub fn set_emoji_popover_open(&mut self, open: bool) {
         self.state.emoji_popover_open = open;
+    }
+
+    pub fn set_attach_menu_open(&mut self, open: bool) {
+        self.state.attach_menu_open = open;
+    }
+
+    pub fn attach_menu_open(&self) -> bool {
+        self.state.attach_menu_open
+    }
+
+    pub fn queue_picked_attachments_for_test(
+        &mut self,
+        conv_id: &str,
+        paths: Vec<std::path::PathBuf>,
+    ) {
+        self.state.queue_picked_attachments(conv_id, paths);
+    }
+
+    pub fn pending_local_attachment_names(&self, conv_id: &str) -> Vec<String> {
+        self.state
+            .pending_local_attachments
+            .get(conv_id)
+            .map(|items| items.iter().map(|i| i.file_name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn sync_cursor_for_test(&self) -> Option<i64> {
+        self.state.safety.sync_cursor()
+    }
+
+    pub fn clear_pending_local_attachments(&mut self, conv_id: &str) {
+        self.state.pending_local_attachments.remove(conv_id);
+    }
+
+    pub fn uploading_count(&self, conv_id: &str) -> usize {
+        self.state.uploads.get(conv_id).copied().unwrap_or(0)
+    }
+
+    pub fn can_click_send_for_test(&self) -> (bool, Option<String>) {
+        let Some(conv) = self.state.safety.active_conv.as_ref() else {
+            return (false, None);
+        };
+        let gate = self.state.evaluate_composer_send_gate(conv);
+        (gate.can_click_send, gate.block_reason)
+    }
+
+    pub fn extract_call_card_summary_for_test(
+        msg: &crate::citilap_bridge::DeskMessage,
+    ) -> Option<(String, String, bool, bool)> {
+        extract_desk_call_card_view(msg)
+            .map(|c| (c.title, c.status_badge, c.is_video, c.is_missed_or_failed))
+    }
+
+    pub fn album_run_lengths_for_test(
+        msgs: &[crate::citilap_bridge::DeskMessage],
+    ) -> Vec<usize> {
+        desk_photo_album_run_lengths(msgs)
+    }
+
+    pub fn is_album_expanded(&self, msg_id: &str) -> bool {
+        self.state.expanded_albums.contains(msg_id)
+    }
+
+    pub fn set_connected_and_bootstrap(&mut self, connected: bool, bootstrap_loaded: bool) {
+        self.state.safety.connected = connected;
+        self.state.safety.bootstrap_loaded = bootstrap_loaded;
     }
 
     pub fn seed_ready_image(
@@ -822,7 +935,8 @@ impl CitiLapDeskState {
             preserve_file,
         } = loaded;
         let (local_evt_tx, local_evt_rx) = channel();
-        Self {
+        let local_cache = DeskLocalCacheStore::default_store();
+        let mut state = Self {
             mode: DeskWorkspaceMode::Omnichannel,
             remember_token: cfg!(windows) && !token_from_ambient && !cfg.api_token.is_empty(),
             cfg,
@@ -890,6 +1004,7 @@ impl CitiLapDeskState {
             pending_send_after_ensure: None,
             delta_catchup_steps: 0,
             delta_catchup_fallback_used: false,
+            sync_catchup_steps: 0,
             sse_connected: false,
             fallback_poll_in_flight: false,
             fallback_poll_fail_streak: 0,
@@ -906,6 +1021,8 @@ impl CitiLapDeskState {
             doc_viewer: None,
             quote_jump: None,
             emoji_popover_open: false,
+            attach_menu_open: false,
+            pending_local_attachments: HashMap::new(),
             local_evt_tx,
             local_evt_rx,
             uploads: HashMap::new(),
@@ -916,7 +1033,29 @@ impl CitiLapDeskState {
             status_is_error: false,
             text_paste_gate: messages::ClipboardPasteGate::default(),
             last_win32_os_paste_secs: None,
+            current_user: None,
+            last_typing_presence_at: None,
+            zalo_relay_in_flight: false,
+            next_zalo_relay_poll_at: None,
+            local_cache,
+        };
+        if !state.cfg.api_token.trim().is_empty() {
+            if let Some(snap) = state
+                .local_cache
+                .as_ref()
+                .and_then(|c| c.load_sync_snapshot(&state.cfg.base_url))
+            {
+                if snap.last_cursor > 0 {
+                    state.safety.set_sync_cursor_monotonic(snap.last_cursor);
+                }
+                for th in &snap.threads {
+                    state.bridge_thread_cache.insert(th.id.clone(), th.clone());
+                }
+                state.bridge_threads = snap.threads;
+                state.rebuild_unified_threads();
+            }
         }
+        state
     }
 
     fn set_notice(&mut self, msg: String) {
@@ -1068,6 +1207,7 @@ impl CitiLapDeskState {
                     display_name: self.native_zalo.user_name.trim().to_string(),
                     api_port,
                     version: env!("CARGO_PKG_VERSION").to_string(),
+                    relay_mode: should_use_zalo_relay_mode(&self.cfg.base_url),
                 })
                 .is_ok()
             {
@@ -1293,6 +1433,8 @@ impl CitiLapDeskState {
         if !sent {
             let fail = DeskPostOutcome {
                 outcome: DeskDeliveryOutcome::Failed,
+                action: String::new(),
+                client_request_id: Some(client_request_id.to_string()),
                 delivery_status: "failed".to_string(),
                 detail: "Đã mất kết nối tới tác vụ nền Bridge.".to_string(),
                 http_status: 0,
@@ -1316,7 +1458,34 @@ impl CitiLapDeskState {
         }
     }
 
+    fn dispatch_fetch_sync(&mut self, after_cursor: i64) {
+        if let Some(h) = &self.handle {
+            let _ = h.cmd_tx.send(DeskCmd::FetchSync {
+                query: DeskSyncQuery {
+                    after_cursor: after_cursor.max(0),
+                    limit: 200,
+                    ..Default::default()
+                },
+            });
+        }
+    }
+
+    fn mirror_bridge_thread_cache(&mut self, conv_id: &str) {
+        if conv_id.is_empty() {
+            return;
+        }
+        if let Some(row) = self
+            .bridge_threads
+            .iter()
+            .find(|t| t.id == conv_id)
+            .cloned()
+        {
+            self.bridge_thread_cache.insert(row.id.clone(), row);
+        }
+    }
+
     fn dispatch_full_resync(&mut self) {
+        self.sync_catchup_steps = 0;
         if let Some(h) = &self.handle {
             let _ = h.cmd_tx.send(DeskCmd::Bootstrap);
         }
@@ -1472,11 +1641,13 @@ impl CitiLapDeskState {
         self.older_scroll_anchor = None;
         self.snap_chat_bottom_conv = None;
         self.emoji_popover_open = false;
+        self.attach_menu_open = false;
         self.pending_cancel_task_confirm = None;
         self.pending_send_after_ensure = None;
         self.messages_initial_load_failed = false;
         self.delta_catchup_steps = 0;
         self.delta_catchup_fallback_used = false;
+        self.sync_catchup_steps = 0;
         if self.doc_viewer.as_ref().is_some_and(|d| d.loading) {
             self.doc_viewer = None;
         }
@@ -1497,6 +1668,7 @@ impl CitiLapDeskState {
             self.older_scroll_anchor = None;
             self.snap_chat_bottom_conv = Some(cid.clone());
             self.emoji_popover_open = false;
+            self.attach_menu_open = false;
             self.pending_cancel_task_confirm = None;
             self.pending_send_after_ensure = None;
             self.messages_initial_load_failed = false;
@@ -1528,8 +1700,30 @@ impl CitiLapDeskState {
             return;
         }
         let request_seq = self.safety.select_thread(cid.clone());
+        if self.safety.active_messages.is_empty() {
+            if let Some(cached) = self
+                .local_cache
+                .as_ref()
+                .and_then(|c| c.load_thread_messages(&self.cfg.base_url, &cid))
+            {
+                let hydrated_conv = self
+                    .bridge_threads
+                    .iter()
+                    .find(|t| t.id == cid)
+                    .cloned()
+                    .unwrap_or(cached.conversation);
+                if self.safety.active_conv.is_none() {
+                    self.safety.active_conv = Some(hydrated_conv);
+                }
+                self.safety.active_messages = cached.messages;
+            }
+        }
         let client_request_id = self.safety.pending_uncertain_request_id(&cid);
         if let Some(h) = &self.handle {
+            let _ = h.cmd_tx.send(DeskCmd::PostPresence {
+                conv_id: cid.clone(),
+                state: "viewing".to_string(),
+            });
             if h.cmd_tx
                 .send(DeskCmd::FetchMessages {
                     conv_id: cid.clone(),
@@ -1619,6 +1813,13 @@ impl CitiLapDeskState {
             self.clear_banner();
         }
         self.safety.on_reconfigure_for_origin(&self.cfg.base_url, &next_cfg.base_url);
+        if !same_origin {
+            self.current_user = None;
+            self.last_typing_presence_at = None;
+            if let Some(cache) = &self.local_cache {
+                cache.clear_sync_snapshot();
+            }
+        }
         self.cfg = next_cfg;
         self.sender_name = clean_sender;
         self.token_from_ambient = ambient;
@@ -1632,6 +1833,7 @@ impl CitiLapDeskState {
         self.pending_send_after_ensure = None;
         self.delta_catchup_steps = 0;
         self.delta_catchup_fallback_used = false;
+        self.sync_catchup_steps = 0;
         self.sse_connected = false;
         self.fallback_poll_in_flight = false;
         self.fallback_poll_fail_streak = 0;
@@ -1661,6 +1863,8 @@ impl CitiLapDeskState {
         self.expanded_albums.clear();
         self.quote_jump = None;
         self.emoji_popover_open = false;
+        self.attach_menu_open = false;
+        self.pending_local_attachments.clear();
         self.uploads.clear();
         self.bridge_threads.clear();
         self.bridge_thread_cache.clear();
@@ -1706,6 +1910,9 @@ impl CitiLapDeskState {
                 self.avatar_gen.clone(),
                 self.config_gen.clone(),
             );
+            if let Some(cur) = self.safety.sync_cursor().filter(|&c| c > 0) {
+                let _ = handle.cmd_tx.send(DeskCmd::SeedSyncCursor { cursor: cur });
+            }
             let _ = handle.cmd_tx.send(DeskCmd::Bootstrap);
             let req_seq = self.safety.begin_fetch_threads(true);
             let _ = handle.cmd_tx.send(DeskCmd::FetchThreads {
@@ -2123,6 +2330,16 @@ impl CitiLapDeskState {
                     self.next_zalo_push_retry_at = None;
                     self.flush_pending_zalo_pushes();
                 }
+                DeskEvent::ZaloOutboundRelayLeased(task) => {
+                    self.pending_zalo_actions
+                        .push(DeskNativeZaloAction::ExecuteRelayedSend(task));
+                }
+                DeskEvent::ZaloOutboundRelayPollDone { had_task } => {
+                    self.zalo_relay_in_flight = false;
+                    if had_task {
+                        self.next_zalo_relay_poll_at = None;
+                    }
+                }
                 DeskEvent::ZaloAutoBindFailed {
                     uin,
                     conflict,
@@ -2334,6 +2551,36 @@ impl CitiLapDeskState {
                     self.finish_upload(&conv_id);
                     self.set_error(detail);
                 }
+                DeskEvent::FileUploaded {
+                    conv_id,
+                    config_gen,
+                    asset,
+                } => {
+                    if !self.config_gen.is_current(config_gen) {
+                        return;
+                    }
+                    self.finish_upload(&conv_id);
+                    if asset.is_file_asset() {
+                        self.safety.mark_file_asset(&asset.id);
+                    }
+                    let draft = self.safety.draft_mut(&conv_id);
+                    if draft.media_asset_ids.len() < 4 && !draft.media_asset_ids.contains(&asset.id)
+                    {
+                        draft.media_asset_ids.push(asset.id.clone());
+                    }
+                    self.media_assets.push(asset);
+                }
+                DeskEvent::FileUploadFailed {
+                    conv_id,
+                    config_gen,
+                    detail,
+                } => {
+                    if !self.config_gen.is_current(config_gen) {
+                        return;
+                    }
+                    self.finish_upload(&conv_id);
+                    self.set_error(detail);
+                }
                 DeskEvent::Connected(ok) => {
                     self.safety.on_connected(ok);
                     if !ok {
@@ -2368,6 +2615,7 @@ impl CitiLapDeskState {
                         event_type: if resync { "resync" } else { "connected" }.to_string(),
                         seq,
                         conv_id: String::new(),
+                        ..Default::default()
                     };
                     if self.safety.on_sse_frame(&frame) == DeskSseAction::ResyncAll
                         || !self.safety.bootstrap_loaded
@@ -2377,6 +2625,133 @@ impl CitiLapDeskState {
                     self.zalo_push_retry_attempts = 0;
                     self.next_zalo_push_retry_at = None;
                     self.flush_pending_zalo_pushes();
+                }
+                DeskEvent::SseSyncConnected {
+                    latest_cursor,
+                    replay_count,
+                    has_more,
+                    resync_required,
+                    ..
+                } => {
+                    self.sse_connected = true;
+                    self.fallback_poll_in_flight = false;
+                    self.fallback_poll_fail_streak = 0;
+                    self.next_fallback_poll_at = None;
+                    if resync_required {
+                        if let Some(cache) = &self.local_cache {
+                            cache.clear_sync_snapshot();
+                        }
+                        self.safety.mark_resync_required(latest_cursor);
+                        self.dispatch_full_resync();
+                    } else if !self.safety.bootstrap_loaded {
+                        self.dispatch_full_resync();
+                    } else if has_more && replay_count == 0 {
+                        let after = self.safety.sync_cursor().unwrap_or(0);
+                        self.dispatch_fetch_sync(after);
+                    } else if replay_count == 0 {
+                        match self.safety.sync_cursor() {
+                            Some(cur) if latest_cursor < cur => {
+                                self.safety.mark_resync_required(latest_cursor);
+                                self.dispatch_full_resync();
+                            }
+                            Some(cur) if latest_cursor > cur => {
+                                self.dispatch_fetch_sync(cur);
+                            }
+                            Some(_) => {
+                                self.safety.set_sync_cursor_monotonic(latest_cursor);
+                            }
+                            None => {
+                                self.safety.set_sync_cursor_monotonic(latest_cursor);
+                            }
+                        }
+                    }
+                    self.zalo_push_retry_attempts = 0;
+                    self.next_zalo_push_retry_at = None;
+                    self.flush_pending_zalo_pushes();
+                }
+                DeskEvent::SseSyncEvent(ev) => {
+                    self.sse_connected = true;
+                    self.fallback_poll_in_flight = false;
+                    self.fallback_poll_fail_streak = 0;
+                    self.next_fallback_poll_at = None;
+                    self.next_zalo_relay_poll_at = None;
+                    let conv_id = ev.conversation_id.clone();
+                    let effect = self.safety.apply_sync_event(&ev, &mut self.bridge_threads);
+                    if !effect.duplicate_cursor {
+                        self.mirror_bridge_thread_cache(&conv_id);
+                        self.rebuild_unified_threads();
+                        if effect.refresh_bootstrap {
+                            if let Some(h) = &self.handle {
+                                let _ = h.cmd_tx.send(DeskCmd::Bootstrap);
+                            }
+                        }
+                        if effect.refresh_threads {
+                            if self.safety.threads_loading_more {
+                                self.pending_threads_refresh = true;
+                            } else {
+                                self.dispatch_fetch_threads(false);
+                            }
+                        }
+                        if effect.refresh_active_messages {
+                            self.dispatch_refresh_active_messages();
+                        }
+                    }
+                }
+                DeskEvent::SyncDeltaLoaded(resp) => {
+                    self.fallback_poll_in_flight = false;
+                    self.fallback_poll_fail_streak = 0;
+                    self.next_fallback_poll_at = None;
+                    let touched_ids: Vec<String> = resp
+                        .events
+                        .iter()
+                        .map(|e| e.conversation_id.clone())
+                        .filter(|id| !id.is_empty())
+                        .collect();
+                    let batch = self
+                        .safety
+                        .apply_sync_response(&resp, &mut self.bridge_threads);
+                    if batch.resync_required {
+                        if let Some(cache) = &self.local_cache {
+                            cache.clear_sync_snapshot();
+                        }
+                        self.dispatch_full_resync();
+                    } else {
+                        for cid in touched_ids {
+                            self.mirror_bridge_thread_cache(&cid);
+                        }
+                        self.rebuild_unified_threads();
+                        if batch.refresh_bootstrap {
+                            if let Some(h) = &self.handle {
+                                let _ = h.cmd_tx.send(DeskCmd::Bootstrap);
+                            }
+                        }
+                        if batch.refresh_threads {
+                            if self.safety.threads_loading_more {
+                                self.pending_threads_refresh = true;
+                            } else {
+                                self.dispatch_fetch_threads(false);
+                            }
+                        }
+                        if batch.refresh_active_messages {
+                            self.dispatch_refresh_active_messages();
+                        }
+                        if resp.has_more {
+                            if self.sync_catchup_steps < MAX_DELTA_CATCHUP_STEPS {
+                                self.sync_catchup_steps = self.sync_catchup_steps.saturating_add(1);
+                                self.dispatch_fetch_sync(resp.next_cursor);
+                            } else {
+                                self.dispatch_full_resync();
+                            }
+                        } else {
+                            self.sync_catchup_steps = 0;
+                        }
+                    }
+                }
+                DeskEvent::SyncDeltaFailed(_) => {
+                    self.fallback_poll_in_flight = false;
+                    self.fallback_poll_fail_streak =
+                        self.fallback_poll_fail_streak.saturating_add(1);
+                    self.next_fallback_poll_at = None;
                 }
                 DeskEvent::SseDisconnected => {
                     self.sse_connected = false;
@@ -2402,12 +2777,14 @@ impl CitiLapDeskState {
                         self.fallback_poll_fail_streak = 0;
                         self.next_fallback_poll_at = None;
                         let DeskBootstrap {
+                            current_user,
                             accounts,
                             connections,
                             preset_tags,
                             quick_replies,
                             ..
                         } = boot;
+                        self.current_user = current_user;
                         self.accounts = accounts;
                         self.connections = connections;
                         self.preset_tags = preset_tags;
@@ -2522,6 +2899,15 @@ impl CitiLapDeskState {
                             self.bridge_thread_cache.insert(th.id.clone(), th.clone());
                         }
                         merge_desk_threads(&mut self.bridge_threads, response.threads, append);
+                        if !append && !self.has_active_filters() {
+                            if let Some(cache) = &self.local_cache {
+                                let _ = cache.save_sync_snapshot(
+                                    &self.cfg.base_url,
+                                    self.safety.sync_cursor().unwrap_or(0),
+                                    &self.bridge_threads,
+                                );
+                            }
+                        }
                         self.rebuild_unified_threads();
                         if let Some(sel_id) = self.safety.selected_conv_id.clone() {
                             if let Some((uin, tid)) = parse_native_zalo_conv_id(&sel_id) {
@@ -2594,6 +2980,17 @@ impl CitiLapDeskState {
                         .apply_messages_loaded_with_mode(request_seq, &mode, *detail)
                     {
                         self.messages_initial_load_failed = false;
+                        if !is_older {
+                            if let (Some(cache), Some(active_c)) =
+                                (&self.local_cache, &self.safety.active_conv)
+                            {
+                                let _ = cache.save_thread_messages(
+                                    &self.cfg.base_url,
+                                    active_c,
+                                    &self.safety.active_messages,
+                                );
+                            }
+                        }
                         if is_older {
                             if let Some(anchor) = prev_first_id {
                                 let new_first_id = self
@@ -2709,26 +3106,39 @@ impl CitiLapDeskState {
                     }
                 }
                 DeskEvent::ReadFinished(res) => {
+                    if let Some(cur) = res.sync_cursor.filter(|&c| c >= 0) {
+                        self.safety.set_sync_cursor_monotonic(cur);
+                    }
                     self.safety.apply_read_result(&res);
                     if res.ok && !res.conflict {
                         if let Some(row) =
                             self.bridge_threads.iter_mut().find(|t| t.id == res.conv_id)
                         {
-                            row.is_unread = res.is_unread.unwrap_or(false);
-                            row.unread_count = res.unread_count.unwrap_or(0);
-                            if res.unread_version.is_some() {
-                                row.unread_version = res.unread_version.clone();
+                            if is_unread_version_acceptable(
+                                row.unread_version.as_deref(),
+                                res.unread_version.as_deref(),
+                            ) {
+                                row.is_unread = res.is_unread.unwrap_or(false);
+                                row.unread_count = res.unread_count.unwrap_or(0);
+                                if res.unread_version.is_some() {
+                                    row.unread_version = res.unread_version.clone();
+                                }
                             }
                         }
                         if let Some(mut cached) =
                             self.bridge_thread_cache.get(&res.conv_id).cloned()
                         {
-                            cached.is_unread = res.is_unread.unwrap_or(false);
-                            cached.unread_count = res.unread_count.unwrap_or(0);
-                            if res.unread_version.is_some() {
-                                cached.unread_version = res.unread_version.clone();
+                            if is_unread_version_acceptable(
+                                cached.unread_version.as_deref(),
+                                res.unread_version.as_deref(),
+                            ) {
+                                cached.is_unread = res.is_unread.unwrap_or(false);
+                                cached.unread_count = res.unread_count.unwrap_or(0);
+                                if res.unread_version.is_some() {
+                                    cached.unread_version = res.unread_version.clone();
+                                }
+                                self.bridge_thread_cache.insert(cached.id.clone(), cached);
                             }
-                            self.bridge_thread_cache.insert(cached.id.clone(), cached);
                         }
                         self.rebuild_unified_threads();
                         self.dispatch_fetch_threads(false);
@@ -2737,6 +3147,50 @@ impl CitiLapDeskState {
                         if self.safety.selected_conv_id.as_deref() == Some(res.conv_id.as_str()) {
                             self.dispatch_refresh_active_messages();
                         }
+                    }
+                }
+                DeskEvent::UnreadFinished(res) => {
+                    if let Some(cur) = res.sync_cursor.filter(|&c| c >= 0) {
+                        self.safety.set_sync_cursor_monotonic(cur);
+                    }
+                    if res.ok && !res.conflict {
+                        let unread = res.is_unread.unwrap_or(true);
+                        let count = res.unread_count.unwrap_or(1);
+                        if let Some(conv) = self
+                            .safety
+                            .active_conv
+                            .as_mut()
+                            .filter(|c| c.id == res.conv_id)
+                        {
+                            if is_unread_version_acceptable(
+                                conv.unread_version.as_deref(),
+                                res.unread_version.as_deref(),
+                            ) {
+                                conv.is_unread = unread;
+                                conv.unread_count = count;
+                                if res.unread_version.is_some() {
+                                    conv.unread_version = res.unread_version.clone();
+                                }
+                            }
+                        }
+                        if let Some(row) =
+                            self.bridge_threads.iter_mut().find(|t| t.id == res.conv_id)
+                        {
+                            if is_unread_version_acceptable(
+                                row.unread_version.as_deref(),
+                                res.unread_version.as_deref(),
+                            ) {
+                                row.is_unread = unread;
+                                row.unread_count = count;
+                                if res.unread_version.is_some() {
+                                    row.unread_version = res.unread_version.clone();
+                                }
+                            }
+                        }
+                        self.mirror_bridge_thread_cache(&res.conv_id);
+                        self.rebuild_unified_threads();
+                    } else if !res.detail.trim().is_empty() {
+                        self.set_error(res.detail);
                     }
                 }
                 DeskEvent::SendFinished {
@@ -2844,6 +3298,32 @@ impl CitiLapDeskState {
                 DeskEvent::Error(err) => {
                     self.set_error(err);
                 }
+                DeskEvent::ThreadClaimed {
+                    conv_id,
+                    ok,
+                    handoff_state,
+                    handoff_version,
+                    assignment,
+                    detail,
+                } => {
+                    if ok {
+                        if let Some(conv) = self.safety.active_conv.as_mut().filter(|c| c.id == conv_id) {
+                            if !handoff_state.is_empty() { conv.handoff_state = handoff_state.clone(); }
+                            if let Some(ver) = handoff_version { conv.handoff_version = Some(ver); }
+                            if assignment.is_some() { conv.assignment = assignment.clone(); }
+                        }
+                        if let Some(row) = self.bridge_threads.iter_mut().find(|t| t.id == conv_id) {
+                            if !handoff_state.is_empty() { row.handoff_state = handoff_state.clone(); }
+                            if let Some(ver) = handoff_version { row.handoff_version = Some(ver); }
+                            if assignment.is_some() { row.assignment = assignment.clone(); }
+                        }
+                        self.mirror_bridge_thread_cache(&conv_id);
+                        self.rebuild_unified_threads();
+                        self.set_notice("Đã tiếp nhận hội thoại.".to_string());
+                    } else if !detail.is_empty() {
+                        self.set_error(detail);
+                    }
+                }
                 DeskEvent::RealtimeBump {
                     conv_id,
                     seq,
@@ -2854,6 +3334,7 @@ impl CitiLapDeskState {
                         self.fallback_poll_in_flight = false;
                         self.fallback_poll_fail_streak = 0;
                         self.next_fallback_poll_at = None;
+                        self.next_zalo_relay_poll_at = None;
                     }
                     match self.safety.on_sse_event(false, seq, &conv_id) {
                         DeskSseAction::IgnoreDuplicate => {}
@@ -3046,6 +3527,34 @@ impl CitiLapDeskState {
                                 pal.danger_text,
                                 pal,
                             );
+                        }
+                        if let Some(user) = self.current_user.clone() {
+                            if width >= 1020.0 && !user.display_name.trim().is_empty() {
+                                paint_status_pill(
+                                    ui,
+                                    &format!("Sale: {}", truncate_chars(user.display_name.trim(), 16)),
+                                    pal.primary_hover,
+                                    pal,
+                                );
+                            }
+                            if !user.is_master_token && self.safety.connected {
+                                let is_busy = user.availability_status == "BUSY_AT_COUNTER";
+                                let avail_lbl = if is_busy { "Bận tại quầy" } else { "Đang trực" };
+                                if toolbar_button(ui, avail_lbl, is_busy, pal)
+                                    .on_hover_text("Chuyển trạng thái nhận khách tự động từ AI")
+                                    .clicked()
+                                {
+                                    let next_status = if is_busy { "ONLINE" } else { "BUSY_AT_COUNTER" };
+                                    if let Some(u) = self.current_user.as_mut() {
+                                        u.availability_status = next_status.to_string();
+                                    }
+                                    if let Some(h) = &self.handle {
+                                        let _ = h.cmd_tx.send(DeskCmd::SetAvailability {
+                                            status: next_status.to_string(),
+                                        });
+                                    }
+                                }
+                            }
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3325,7 +3834,135 @@ impl CitiLapDeskState {
         }
     }
 
+    fn queue_picked_attachments(&mut self, cid: &str, paths: Vec<std::path::PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if validate_bridge_base_url(&self.cfg.base_url).is_err() {
+            self.set_error(unsafe_bridge_url_vietnamese_error().into());
+            return;
+        }
+        let mut supported_images = Vec::new();
+        let mut supported_files = Vec::new();
+        let mut unsupported_files = Vec::new();
+        let can_send_file = self.safety.check_attach_file(cid).is_ok();
+        for path in paths {
+            match classify_desk_attachment_path(&path) {
+                DeskAttachmentSupport::SupportedImage => supported_images.push(path),
+                DeskAttachmentSupport::SupportedFile if can_send_file => supported_files.push(path),
+                DeskAttachmentSupport::SupportedFile => {
+                    let file_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "tep_dinh_kem".to_string());
+                    let ext = crate::chat::attachment_file_extension(&file_name);
+                    let kind = if attachments::is_video_path(&path) {
+                        DeskPendingAttachmentKind::Video
+                    } else if attachments::is_image_path(&path) {
+                        DeskPendingAttachmentKind::Image
+                    } else {
+                        DeskPendingAttachmentKind::Document
+                    };
+                    unsupported_files.push(DeskPendingLocalAttachment {
+                        path,
+                        file_name,
+                        ext,
+                        kind,
+                        unsupported_reason:
+                            "Kênh hiện tại chưa hỗ trợ gửi tệp đính kèm (chỉ hỗ trợ ảnh PNG, JPEG, WebP)."
+                                .to_string(),
+                    });
+                }
+                DeskAttachmentSupport::Unsupported { kind, reason } => {
+                    let file_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "tep_dinh_kem".to_string());
+                    let ext = crate::chat::attachment_file_extension(&file_name);
+                    unsupported_files.push(DeskPendingLocalAttachment {
+                        path,
+                        file_name,
+                        ext,
+                        kind,
+                        unsupported_reason: reason.to_string(),
+                    });
+                }
+            }
+        }
+        if !supported_images.is_empty() {
+            self.queue_images(cid, supported_images);
+        }
+        if !supported_files.is_empty() {
+            self.queue_files(cid, supported_files);
+        }
+        if !unsupported_files.is_empty() {
+            let mut added = 0usize;
+            let mut first_reason = String::new();
+            let entry = self
+                .pending_local_attachments
+                .entry(cid.to_owned())
+                .or_default();
+            for item in unsupported_files {
+                if entry.iter().any(|existing| existing.path == item.path) {
+                    continue;
+                }
+                if entry.len() >= attachments::MAX_PENDING_ATTACHMENTS {
+                    break;
+                }
+                if first_reason.is_empty() {
+                    first_reason = item.unsupported_reason.clone();
+                }
+                entry.push(item);
+                added += 1;
+            }
+            if added > 0 {
+                self.set_error(format!(
+                    "{first_reason} Đã giữ {added} tệp chờ — hãy bỏ tệp trước khi gửi."
+                ));
+            }
+        }
+    }
+
+    fn queue_files(&mut self, cid: &str, paths: Vec<std::path::PathBuf>) {
+        if validate_bridge_base_url(&self.cfg.base_url).is_err() {
+            self.set_error(unsafe_bridge_url_vietnamese_error().into());
+            return;
+        }
+        if let Err(reason) = self.safety.check_attach_file(cid) {
+            self.set_error(reason.vietnamese_message().into());
+            return;
+        }
+        for path in paths {
+            let count = self.safety.draft(cid).media_asset_ids.len();
+            if count + self.uploads.get(cid).copied().unwrap_or_default() >= 4 {
+                self.set_error("Mỗi tin chỉ đính kèm tối đa 4 tệp hoặc ảnh.".into());
+                break;
+            }
+            if let Some(h) = &self.handle {
+                let config_gen = self.config_gen.capture();
+                if h.cmd_tx
+                    .send(DeskCmd::UploadFile {
+                        conv_id: cid.to_owned(),
+                        path,
+                        config_gen,
+                    })
+                    .is_ok()
+                {
+                    *self.uploads.entry(cid.to_owned()).or_default() += 1;
+                } else {
+                    self.set_error("Đã mất kết nối tải tệp.".into());
+                }
+            }
+        }
+    }
+
     fn queue_images(&mut self, cid: &str, paths: Vec<std::path::PathBuf>) {
+        if validate_bridge_base_url(&self.cfg.base_url).is_err() {
+            self.set_error(unsafe_bridge_url_vietnamese_error().into());
+            return;
+        }
         if let Err(reason) = self.safety.check_attach_media(cid) {
             self.set_error(reason.vietnamese_message().into());
             return;
@@ -3336,7 +3973,7 @@ impl CitiLapDeskState {
                 self.set_error("Mỗi tin chỉ đính kèm tối đa 4 ảnh.".into());
                 break;
             }
-            if !attachments::is_image_path(&path) {
+            if !is_bridge_supported_image_path(&path) {
                 self.set_error("Chọn ảnh PNG, JPEG hoặc WebP.".into());
                 continue;
             }
@@ -3355,6 +3992,105 @@ impl CitiLapDeskState {
                     self.set_error("Đã mất kết nối tải ảnh.".into());
                 }
             }
+        }
+    }
+
+    fn has_unsupported_local_attachments(&self, conv_id: &str) -> bool {
+        self.pending_local_attachments
+            .get(conv_id)
+            .is_some_and(|items| !items.is_empty())
+    }
+
+    fn evaluate_composer_send_gate(&self, conv: &DeskThread) -> DeskComposerSendGate {
+        if validate_bridge_base_url(&self.cfg.base_url).is_err() {
+            return DeskComposerSendGate {
+                can_click_send: false,
+                block_reason: Some(unsafe_bridge_url_vietnamese_error().to_string()),
+                show_inline_hint: true,
+            };
+        }
+        if self.has_unsupported_local_attachments(&conv.id) {
+            return DeskComposerSendGate {
+                can_click_send: false,
+                block_reason: Some(
+                    "Đang có tệp chưa được Bridge hỗ trợ gửi — hãy bỏ tệp đính kèm trước khi gửi tin."
+                        .to_string(),
+                ),
+                show_inline_hint: true,
+            };
+        }
+        let send_check = self.safety.check_send_message(&conv.id);
+        let draft_snap = self.safety.draft(&conv.id);
+        let draft_non_empty =
+            !draft_snap.text.trim().is_empty() || !draft_snap.media_asset_ids.is_empty();
+        let auto_bind_conflict_msg = parse_native_zalo_conv_id(&conv.id)
+            .and_then(|(conv_uin, _)| self.auto_bind_conflict_errors.get(conv_uin))
+            .cloned();
+        let can_queue_native_zalo_send = parse_native_zalo_conv_id(&conv.id).is_some_and(
+            |(conv_uin, _)| {
+                self.native_zalo.logged_in
+                    && self.native_zalo.user_uin.trim() == conv_uin
+                    && !self.auto_bind_conflict_errors.contains_key(conv_uin)
+                    && !matches!(
+                        native_zalo_routing_state(
+                            conv_uin,
+                            &self.connections,
+                            &self.accounts,
+                            self.safety.stop_all,
+                        ),
+                        NativeZaloRoutingState::AccountPaused | NativeZaloRoutingState::StopAll
+                    )
+            },
+        ) && self.safety.connected
+            && self.safety.bootstrap_loaded
+            && !self.safety.stop_all
+            && draft_non_empty
+            && draft_snap.media_asset_ids.is_empty();
+        if !is_native_zalo_conv_id(&conv.id) {
+            if let Some(lock_msg) =
+                check_colleague_composer_soft_lock(conv, self.current_user.as_ref())
+            {
+                return DeskComposerSendGate {
+                    can_click_send: false,
+                    block_reason: Some(lock_msg),
+                    show_inline_hint: true,
+                };
+            }
+        }
+        if send_check.is_ok() || can_queue_native_zalo_send {
+            return DeskComposerSendGate {
+                can_click_send: true,
+                block_reason: None,
+                show_inline_hint: false,
+            };
+        }
+        if let Some(msg) = auto_bind_conflict_msg {
+            return DeskComposerSendGate {
+                can_click_send: false,
+                show_inline_hint: conv.send_block_reason.trim().is_empty(),
+                block_reason: Some(msg),
+            };
+        }
+        match send_check {
+            Err(reason) => {
+                let show_inline_hint = conv.send_block_reason.trim().is_empty()
+                    && !matches!(
+                        reason,
+                        DeskSendBlockReason::EmptyPayload
+                            | DeskSendBlockReason::UncertainPending
+                            | DeskSendBlockReason::StopAllActive
+                    );
+                DeskComposerSendGate {
+                    can_click_send: false,
+                    block_reason: Some(reason.vietnamese_message().to_string()),
+                    show_inline_hint,
+                }
+            }
+            Ok(_) => DeskComposerSendGate {
+                can_click_send: true,
+                block_reason: None,
+                show_inline_hint: false,
+            },
         }
     }
 
@@ -3446,9 +4182,77 @@ impl CitiLapDeskState {
         }
     }
 
+    pub(super) fn tick_background_relay(&mut self, ctx: &egui::Context) -> Vec<DeskZaloRelayedTask> {
+        let now_secs = ctx.input(|i| i.time);
+        self.poll_events(ctx, now_secs);
+        self.maybe_poll_zalo_outbound_relay(now_secs);
+        let mut relayed = Vec::new();
+        let mut keep = Vec::new();
+        for act in self.pending_zalo_actions.drain(..) {
+            match act {
+                DeskNativeZaloAction::ExecuteRelayedSend(task) => relayed.push(task),
+                other => keep.push(other),
+            }
+        }
+        self.pending_zalo_actions = keep;
+        relayed
+    }
+
+    fn maybe_poll_zalo_outbound_relay(&mut self, now_secs: f64) {
+        if self.zalo_relay_in_flight
+            || !self.safety.connected
+            || !self.safety.bootstrap_loaded
+            || self.safety.stop_all
+            || !self.native_zalo.logged_in
+            || !should_use_zalo_relay_mode(&self.cfg.base_url)
+        {
+            return;
+        }
+        let uin = self.native_zalo.user_uin.trim().to_string();
+        if uin.is_empty() || !has_enabled_zalo_ctdozlite_connection(&uin, &self.connections) {
+            return;
+        }
+        if self.next_zalo_relay_poll_at.is_some_and(|due| now_secs < due) {
+            return;
+        }
+        if let Some(h) = &self.handle {
+            if h.cmd_tx
+                .send(DeskCmd::PollZaloOutboundRelay { uin })
+                .is_ok()
+            {
+                self.zalo_relay_in_flight = true;
+                self.next_zalo_relay_poll_at = Some(now_secs + 4.0);
+            }
+        }
+    }
+
+    pub(super) fn on_zalo_relay_send_finished(
+        &mut self,
+        task: DeskZaloRelayedTask,
+        outcome: String,
+        external_msg_id: String,
+        error_message: String,
+    ) {
+        if let Some(h) = &self.handle {
+            let _ = h.cmd_tx.send(DeskCmd::CompleteZaloOutboundRelay {
+                uin: task.uin,
+                task_id: task.task_id,
+                task_lease_generation: task.task_lease_generation,
+                account_lock_generation: task.account_lock_generation,
+                outcome,
+                external_msg_id,
+                error_message,
+                staged_file_paths: task.staged_file_paths,
+            });
+        } else {
+            self.zalo_relay_in_flight = false;
+        }
+    }
+
     pub fn render_workspace(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         self.ensure_started(ui.ctx());
         let ctx = ui.ctx().clone();
+        self.maybe_poll_zalo_outbound_relay(ctx.input(|i| i.time));
         let backend = SystemTextClipboard;
         let win32_down = win32_paste_chord_down(&ctx);
         self.sync_os_clipboard_paste_input_with(&ctx, win32_down, &backend);
@@ -5976,6 +6780,17 @@ impl CitiLapDeskState {
         }
 
         let ch_color = channel_badge_color(&conv.channel_short, pal);
+        let zalo_call_check = if conv.channel_type == "ZALO" && conv.peer_kind != "GROUP" {
+            Some(self.resolve_selected_zalo_call_target(
+                self.native_zalo.logged_in,
+                &self.native_zalo.user_uin,
+                self.native_account_switch_in_flight,
+                self.native_has_active_call,
+                &self.native_zalo.hidden_ids,
+            ))
+        } else {
+            None
+        };
 
         egui::Frame::NONE
             .fill(pal.bg_elevated)
@@ -6024,14 +6839,7 @@ impl CitiLapDeskState {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    if conv.channel_type == "ZALO" && conv.peer_kind != "GROUP" {
-                        let call_check = self.resolve_selected_zalo_call_target(
-                            self.native_zalo.logged_in,
-                            &self.native_zalo.user_uin,
-                            self.native_account_switch_in_flight,
-                            self.native_has_active_call,
-                            &self.native_zalo.hidden_ids,
-                        );
+                    if let Some(ref call_check) = zalo_call_check {
                         let call_ok = call_check.is_ok();
                         let voice_resp = ui
                             .add_enabled(
@@ -6117,11 +6925,11 @@ impl CitiLapDeskState {
                             video_resp
                         };
                         if video_resp.clicked() {
-                            if let Ok(target) = call_check {
+                            if let Ok(ref target) = call_check {
                                 self.pending_zalo_actions
                                     .push(DeskNativeZaloAction::StartCall {
-                                        partner_id: target.partner_id,
-                                        partner_name: target.partner_name,
+                                        partner_id: target.partner_id.clone(),
+                                        partner_name: target.partner_name.clone(),
                                         is_video: true,
                                     });
                             }
@@ -6136,6 +6944,23 @@ impl CitiLapDeskState {
                             };
                             paint_mini_badge(ui, badge, pal.warning, pal);
                             return;
+                        }
+                        let self_uid = self.current_user.as_ref().map(|u| u.user_id.as_str()).unwrap_or("");
+                        let needs_claim = conv.handoff_state == "WAITING_HUMAN"
+                            || conv.assignment.as_ref().is_some_and(|a| !a.assigned_user_id.is_empty() && !self_uid.is_empty() && a.assigned_user_id != self_uid);
+                        if needs_claim {
+                            if ui.add(egui::Button::new(RichText::new("Tiếp nhận").color(pal.primary_fg).strong().size(11.0)).fill(pal.primary).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(66.0, 24.0))).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Nhận quyền phụ trách và chuyển sang Sale trực").clicked() {
+                                if let Some(h) = &self.handle {
+                                    let _ = h.cmd_tx.send(DeskCmd::ClaimThread { conv_id: conv.id.clone() });
+                                }
+                            }
+                        }
+                        if let Some(ref asgn) = conv.assignment {
+                            if asgn.is_night_shift_queued {
+                                paint_mini_badge(ui, "Hàng đợi ca đêm", pal.warning, pal);
+                            } else if !asgn.assigned_display_name.trim().is_empty() {
+                                paint_mini_badge(ui, &format!("Phụ trách: {}", truncate_chars(asgn.assigned_display_name.trim(), 16)), pal.accent_online, pal);
+                            }
                         }
                         egui::Frame::NONE
                             .fill(pal.bg_input_track)
@@ -6310,8 +7135,18 @@ impl CitiLapDeskState {
 
         let has_quote = !self.safety.draft(&conv.id).reply_to_id.is_empty();
         let has_media = !self.safety.draft(&conv.id).media_asset_ids.is_empty();
-        let composer_reserve =
-            118.0 + if has_quote { 28.0 } else { 0.0 } + if has_media { 46.0 } else { 0.0 };
+        let has_local_pending = self.has_unsupported_local_attachments(&conv.id);
+        let uploading_count = self.uploads.get(&conv.id).copied().unwrap_or(0);
+        let send_gate = self.evaluate_composer_send_gate(&conv);
+        let composer_reserve = 122.0
+            + if has_quote { 28.0 } else { 0.0 }
+            + if has_media || has_local_pending || uploading_count > 0 {
+                68.0
+            } else {
+                0.0
+            }
+            + if has_local_pending { 22.0 } else { 0.0 }
+            + if send_gate.show_inline_hint { 20.0 } else { 0.0 };
         let stream_h = (ui.available_height() - composer_reserve - 10.0).max(1.0);
 
         let now_secs = ui.ctx().input(|i| i.time);
@@ -6350,6 +7185,7 @@ impl CitiLapDeskState {
         let mut save_image_req: Option<String> = None;
         let mut expand_album_toggle: Option<(String, bool)> = None;
         let mut open_doc_req: Option<(String, String, String)> = None;
+        let mut call_again_req: Option<(String, String, bool)> = None;
 
         ui.add_space(6.0);
         workspace::render_chat_stream_frame(
@@ -6403,51 +7239,88 @@ impl CitiLapDeskState {
                     return;
                 }
 
-                let max_bubble_w = (ui.available_width() * 0.76).min(560.0);
+                let avail_w = ui.available_width().max(120.0);
+                let max_bubble_w = (avail_w * 0.72).clamp(140.0_f32.min(avail_w), 520.0).min(avail_w);
                 let msg_slice = &self.safety.active_messages;
+                let album_runs = desk_photo_album_run_lengths(msg_slice);
                 let mut last_day = None;
-                for (msg_idx, m) in msg_slice.iter().enumerate() {
-                    let day = chrono::DateTime::from_timestamp_millis(m.created_at_ms)
-                        .filter(|_| m.created_at_ms > 0)
-                        .and_then(|d| d.checked_add_signed(chrono::Duration::hours(7)))
-                        .map(|d| d.date_naive());
+                for msg_idx in 0..msg_slice.len() {
+                    if album_runs.get(msg_idx).copied() == Some(0) {
+                        continue;
+                    }
+                    let run_len = album_runs.get(msg_idx).copied().unwrap_or(1).max(1);
+                    let run_end = (msg_idx + run_len).min(msg_slice.len());
+                    let run_slice = &msg_slice[msg_idx..run_end];
+                    let m = &msg_slice[msg_idx];
+                    let last_in_run = &msg_slice[run_end - 1];
+                    let day = desk_vn_day(m.created_at_ms);
                     let prev_day = if msg_idx > 0 { last_day } else { None };
                     if day != last_day {
                         if let Some(d) = day {
                             ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new(d.format("%d/%m/%Y").to_string())
-                                        .small()
-                                        .color(pal.text_muted),
-                                );
+                                egui::Frame::NONE
+                                    .fill(pal.bg_elevated.gamma_multiply(0.85))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(10, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(d.format("%d/%m/%Y").to_string())
+                                                .small()
+                                                .color(pal.text_muted),
+                                        );
+                                    });
                             });
                             ui.add_space(6.0);
                         }
                         last_day = day;
                     }
+                    let call_card = if run_slice.len() == 1 {
+                        extract_desk_call_card_view(m)
+                    } else {
+                        None
+                    };
+                    let prev_is_call = msg_idx > 0
+                        && extract_desk_call_card_view(&msg_slice[msg_idx - 1]).is_some();
+                    let next_is_call = msg_slice
+                        .get(run_end)
+                        .is_some_and(|nm| extract_desk_call_card_view(nm).is_some());
                     let clustered_with_prev = msg_idx > 0
+                        && call_card.is_none()
+                        && !prev_is_call
                         && day == prev_day
                         && messages_cluster_together(&msg_slice[msg_idx - 1], m);
-                    let next_day = msg_slice.get(msg_idx + 1).and_then(|nm| {
-                        chrono::DateTime::from_timestamp_millis(nm.created_at_ms)
-                            .filter(|_| nm.created_at_ms > 0)
-                            .and_then(|d| d.checked_add_signed(chrono::Duration::hours(7)))
-                            .map(|d| d.date_naive())
+                    let next_day = msg_slice
+                        .get(run_end)
+                        .and_then(|nm| desk_vn_day(nm.created_at_ms));
+                    let clustered_with_next = msg_slice.get(run_end).is_some_and(|nm| {
+                        call_card.is_none()
+                            && !next_is_call
+                            && next_day == day
+                            && messages_cluster_together(last_in_run, nm)
                     });
-                    let clustered_with_next = msg_slice
-                        .get(msg_idx + 1)
-                        .is_some_and(|nm| next_day == day && messages_cluster_together(m, nm));
+                    let album_urls: Vec<String> = if run_slice.len() >= 2 {
+                        run_slice
+                            .iter()
+                            .flat_map(|item| item.resolved_image_urls().into_iter())
+                            .collect()
+                    } else if call_card.is_none()
+                        && matches!(m.content_kind.as_str(), "IMAGE" | "IMAGE_LIST" | "PHOTO")
+                    {
+                        let imgs = m.resolved_image_urls();
+                        if imgs.len() >= 2 { imgs } else { Vec::new() }
+                    } else {
+                        Vec::new()
+                    };
                     let is_out = m.sender_origin != "CUSTOMER";
-                    let is_bare_sticker = is_sticker_message(m)
+                    let is_bare_sticker = run_slice.len() == 1
+                        && call_card.is_none()
+                        && is_sticker_message(m)
                         && m.delivery_error.trim().is_empty()
                         && m.reply_to.is_none();
-                    let layout = if is_out {
-                        Layout::right_to_left(Align::TOP)
-                    } else {
-                        Layout::left_to_right(Align::TOP)
-                    };
                     let (is_highlighted, scroll_here, fade_alpha) = match &active_jump_target {
-                        Some((tid, until, pending)) if tid == &m.id => {
+                        Some((tid, until, pending))
+                            if run_slice.iter().any(|item| item.id == *tid) =>
+                        {
                             let rem = (*until - now_secs).max(0.0);
                             let alpha = ((rem / 1.8) as f32).clamp(0.0, 1.0);
                             (*until > now_secs || *pending, *pending, alpha)
@@ -6457,71 +7330,146 @@ impl CitiLapDeskState {
                     if is_highlighted {
                         ui.ctx().request_repaint();
                     }
-                    ui.with_layout(layout, |ui| {
-                        let bg = if is_bare_sticker {
-                            Color32::TRANSPARENT
-                        } else if is_out {
-                            pal.bubble_out_bg
+                    let display_sender = if !m.sender_name.trim().is_empty() {
+                        m.sender_name.trim()
+                    } else if !is_out {
+                        conv.customer_name.trim()
+                    } else {
+                        ""
+                    };
+                    let sender_accent =
+                        theme::avatar_color_for(display_sender, conv.peer_kind == "GROUP");
+                    let bg = if is_bare_sticker {
+                        Color32::TRANSPARENT
+                    } else if call_card.is_some() {
+                        pal.bg_elevated
+                    } else if is_out {
+                        pal.bubble_out_bg
+                    } else {
+                        pal.bubble_in_bg
+                    };
+                    let fg = if is_out {
+                        pal.bubble_out_text
+                    } else {
+                        pal.bubble_in_text
+                    };
+                    let meta = if is_out {
+                        pal.bubble_out_meta
+                    } else {
+                        pal.bubble_in_meta
+                    };
+                    let stroke = if is_highlighted {
+                        Stroke::new(
+                            2.2_f32,
+                            pal.primary_hover.gamma_multiply(fade_alpha.clamp(0.35, 1.0)),
+                        )
+                    } else if is_bare_sticker {
+                        Stroke::NONE
+                    } else if let Some(ref card) = call_card {
+                        let call_accent = if card.is_missed_or_failed {
+                            messages::CALL_CARD_MISSED_COLOR
                         } else {
-                            pal.bubble_in_bg
+                            messages::CALL_CARD_CONNECTED_COLOR
                         };
-                        let fg = if is_out {
-                            pal.bubble_out_text
-                        } else {
-                            pal.bubble_in_text
-                        };
-                        let meta = if is_out {
-                            pal.bubble_out_meta
-                        } else {
-                            pal.bubble_in_meta
-                        };
-                        let stroke = if is_highlighted {
-                            Stroke::new(
-                                2.2_f32,
-                                pal.primary_hover.gamma_multiply(fade_alpha.clamp(0.35, 1.0)),
-                            )
-                        } else if is_bare_sticker {
-                            Stroke::NONE
-                        } else if is_out {
-                            Stroke::new(1.0_f32, pal.primary.gamma_multiply(0.25))
-                        } else {
-                            Stroke::new(1.0_f32, pal.bubble_in_border)
-                        };
-                        let inner_margin = if is_bare_sticker {
-                            Margin::symmetric(2, 2)
-                        } else {
-                            Margin::symmetric(12, 8)
-                        };
-                        let bubble_resp = egui::Frame::NONE
-                            .fill(bg)
-                            .stroke(stroke)
-                            .corner_radius(CornerRadius::same(11))
-                            .inner_margin(inner_margin)
-                            .show(ui, |ui| {
-                                ui.set_max_width(max_bubble_w);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 3.0;
-                                    if !clustered_with_prev {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} · {}",
-                                                m.sender_name, m.created_at_vn
-                                            ))
+                        Stroke::new(1.2_f32, pal.soft_stroke(call_accent))
+                    } else if is_out {
+                        Stroke::new(1.0_f32, pal.primary.gamma_multiply(0.28))
+                    } else {
+                        Stroke::new(1.0_f32, pal.bubble_in_border)
+                    };
+                    let inner_margin = if is_bare_sticker {
+                        Margin::symmetric(2, 2)
+                    } else {
+                        Margin::symmetric(11, 7)
+                    };
+                    let inner_max_w = (max_bubble_w - 22.0).max(96.0);
+                    let status = match last_in_run.delivery_status.as_str() {
+                        "queued" => "Đang chờ",
+                        "sending" => "Đang gửi",
+                        "sent"
+                            if clustered_with_next
+                                && last_in_run.delivery_error.trim().is_empty() =>
+                        {
+                            ""
+                        }
+                        "sent" => "Đã gửi",
+                        "delivered" => "Đã nhận",
+                        "failed" => "Không gửi được",
+                        "uncertain" => "Chưa xác nhận · cần đối soát",
+                        "blocked" => "Đã chặn",
+                        _ => "",
+                    };
+                    let safe_delivery_err =
+                        sanitize_desk_error_text(&last_in_run.delivery_error, 180);
+                    let show_ts = !last_in_run.created_at_vn.trim().is_empty()
+                        && (!clustered_with_next
+                            || call_card.is_some()
+                            || !album_urls.is_empty()
+                            || !status.is_empty()
+                            || !safe_delivery_err.is_empty());
+                    let show_quote_btn = m.can_quote
+                        && conv.capabilities.quote
+                        && !self.safety.is_sending(&conv.id)
+                        && call_card.is_none();
+                    let render_bubble_contents =
+                        |ui: &mut egui::Ui,
+                         images: &mut DeskBoundedLru<DeskImage>,
+                         expanded_albums: &HashSet<String>,
+                         active_messages: &[crate::citilap_bridge::DeskMessage],
+                         handle: Option<&DeskBridgeHandle>,
+                         media_gen: &RequestGeneration,
+                         quote_jump_req: &mut Option<String>,
+                         quote_missing_notice: &mut bool,
+                         expand_album_toggle: &mut Option<(String, bool)>,
+                         open_album_req: &mut Option<(Vec<String>, usize, String, String)>,
+                         copy_image_req: &mut Option<String>,
+                         save_image_req: &mut Option<String>,
+                         open_doc_req: &mut Option<(String, String, String)>,
+                         call_again_req: &mut Option<(String, String, bool)>,
+                         quote: &mut Option<String>| {
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                ui.set_max_width(inner_max_w);
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                if !clustered_with_prev
+                                    && !display_sender.is_empty()
+                                    && !is_bare_sticker
+                                {
+                                    let sender_rt = if !is_out && conv.peer_kind == "GROUP" {
+                                        RichText::new(truncate_chars(display_sender, 26))
+                                            .color(sender_accent)
+                                            .strong()
+                                            .size(11.0)
+                                    } else if !is_out {
+                                        RichText::new(truncate_chars(display_sender, 26))
                                             .color(meta)
-                                            .size(10.5),
-                                        );
-                                    }
-                                    if let Some(reference) = &m.reply_to {
-                                        let target_idx = resolve_desk_quote_target_index(
-                                            &self.safety.active_messages,
-                                            reference,
-                                        );
-                                        let original = target_idx
-                                            .and_then(|idx| self.safety.active_messages.get(idx))
-                                            .map(|p| p.content_text.as_str())
-                                            .unwrap_or("Tin trước đó");
-                                        let quote_resp = ui
-                                            .add(
+                                            .strong()
+                                            .size(11.0)
+                                    } else {
+                                        RichText::new(truncate_chars(display_sender, 26))
+                                            .color(meta)
+                                            .size(10.5)
+                                    };
+                                    ui.label(sender_rt);
+                                }
+                                if let Some(reference) = &m.reply_to {
+                                    let target_idx = resolve_desk_quote_target_index(
+                                        active_messages,
+                                        reference,
+                                    );
+                                    let original = target_idx
+                                        .and_then(|idx| active_messages.get(idx))
+                                        .map(|p| p.content_text.as_str())
+                                        .unwrap_or("Tin trước đó");
+                                    let quote_resp = egui::Frame::NONE
+                                        .fill(pal.soft_tint(pal.primary))
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            pal.soft_stroke(pal.primary),
+                                        ))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(7, 4))
+                                        .show(ui, |ui| {
+                                            ui.add(
                                                 egui::Label::new(
                                                     RichText::new(format!(
                                                         "Trả lời · {}",
@@ -6538,20 +7486,179 @@ impl CitiLapDeskState {
                                                 .sense(Sense::click()),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text("Bấm để nhảy tới tin gốc");
-                                        if quote_resp.clicked() {
-                                            if let Some(idx) = target_idx {
-                                                if let Some(target_msg) =
-                                                    self.safety.active_messages.get(idx)
-                                                {
-                                                    quote_jump_req = Some(target_msg.id.clone());
-                                                }
-                                            } else {
-                                                quote_missing_notice = true;
+                                            .on_hover_text("Bấm để nhảy tới tin gốc")
+                                        })
+                                        .inner;
+                                    if quote_resp.clicked() {
+                                        if let Some(idx) = target_idx {
+                                            if let Some(target_msg) = active_messages.get(idx) {
+                                                *quote_jump_req = Some(target_msg.id.clone());
                                             }
+                                        } else {
+                                            *quote_missing_notice = true;
                                         }
                                     }
-                                    let text = if m.media_urls.is_empty() {
+                                }
+                                if let Some(ref card) = call_card {
+                                    let call_w = inner_max_w.min(256.0);
+                                    let action_mode = match zalo_call_check.as_ref() {
+                                        Some(Ok(_)) => messages::CallCardActionMode::Enabled,
+                                        Some(Err(reason)) => {
+                                            messages::CallCardActionMode::Disabled(
+                                                reason.vietnamese_message(),
+                                            )
+                                        }
+                                        None => messages::CallCardActionMode::Disabled(
+                                            "Kênh này chưa hỗ trợ gọi trực tiếp từ Desk.",
+                                        ),
+                                    };
+                                    if let Some(messages::BubbleAction::CallAgain { is_video }) =
+                                        messages::render_call_card_widget_with_action(
+                                            ui,
+                                            card,
+                                            pal,
+                                            call_w,
+                                            action_mode,
+                                        )
+                                    {
+                                        if let Some(Ok(target)) = zalo_call_check.as_ref() {
+                                            *call_again_req = Some((
+                                                target.partner_id.clone(),
+                                                target.partner_name.clone(),
+                                                is_video,
+                                            ));
+                                        }
+                                    }
+                                } else if !album_urls.is_empty() {
+                                    let expanded = expanded_albums.contains(&m.id);
+                                    let total = album_urls.len();
+                                    let grid_w = album_grid_width(total, inner_max_w);
+                                    let (shown, hidden) = visible_tiles(total, expanded);
+                                    let collapsible = collapse_limit(total).is_some();
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let (icon_r, _) = ui.allocate_exact_size(
+                                            Vec2::splat(13.0),
+                                            Sense::hover(),
+                                        );
+                                        draw_lucide_icon(
+                                            ui.painter(),
+                                            icon_r.center(),
+                                            lucide::IMAGE,
+                                            13.0,
+                                            meta,
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("{total} ảnh"))
+                                                .color(meta)
+                                                .strong()
+                                                .size(11.5),
+                                        );
+                                        if expanded && collapsible {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button("Thu gọn")
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        *expand_album_toggle =
+                                                            Some((m.id.clone(), false));
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    });
+                                    let old_spacing = ui.spacing().item_spacing;
+                                    ui.spacing_mut().item_spacing = Vec2::splat(ALBUM_GAP);
+                                    let mut next_idx = 0usize;
+                                    for cols in album_row_plan(shown, album_columns(total)) {
+                                        let h = row_height(cols, grid_w);
+                                        let widths = row_tile_widths(cols, grid_w);
+                                        ui.horizontal(|ui| {
+                                            for w in widths {
+                                                if let Some(url) = album_urls.get(next_idx) {
+                                                    let overflow = (next_idx + 1 == shown
+                                                        && hidden > 0)
+                                                        .then_some(hidden);
+                                                    let tile_idx = next_idx;
+                                                    let size =
+                                                        Vec2::new(w.max(24.0), h.max(24.0));
+                                                    let mut tile_ctx = DeskAlbumTileCtx {
+                                                        images,
+                                                        handle,
+                                                        media_gen,
+                                                        pal,
+                                                    };
+                                                    match render_desk_album_tile(
+                                                        ui,
+                                                        url,
+                                                        size,
+                                                        overflow,
+                                                        &mut tile_ctx,
+                                                    ) {
+                                                        DeskAlbumTileAction::Expand => {
+                                                            *expand_album_toggle =
+                                                                Some((m.id.clone(), true));
+                                                        }
+                                                        DeskAlbumTileAction::Open => {
+                                                            *open_album_req = Some((
+                                                                album_urls.clone(),
+                                                                tile_idx,
+                                                                m.sender_name.clone(),
+                                                                m.created_at_vn.clone(),
+                                                            ));
+                                                        }
+                                                        DeskAlbumTileAction::Copy => {
+                                                            *copy_image_req = Some(url.clone());
+                                                        }
+                                                        DeskAlbumTileAction::Save => {
+                                                            *save_image_req = Some(url.clone());
+                                                        }
+                                                        DeskAlbumTileAction::None => {}
+                                                    }
+                                                }
+                                                next_idx += 1;
+                                            }
+                                        });
+                                    }
+                                    ui.spacing_mut().item_spacing = old_spacing;
+                                    if expanded && collapsible {
+                                        ui.vertical_centered(|ui| {
+                                            if ui
+                                                .small_button(format!(
+                                                    "{} Thu gọn",
+                                                    lucide::CHEVRON_UP
+                                                ))
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                *expand_album_toggle = Some((m.id.clone(), false));
+                                            }
+                                        });
+                                    }
+                                    if let Some(cap) = run_slice
+                                        .iter()
+                                        .map(|item| item.caption_text.trim())
+                                        .find(|s| !s.is_empty())
+                                    {
+                                        ui.add_space(3.0);
+                                        let display_cap = normalize_emoji_display_spacing(cap);
+                                        messages::render_chat_markdown_block_opts(
+                                            ui,
+                                            &display_cap,
+                                            fg,
+                                            pal,
+                                            true,
+                                            conv.channel_type == "ZALO",
+                                        );
+                                    }
+                                } else {
+                                    let resolved_urls = m.resolved_media_urls();
+                                    let text = if resolved_urls.is_empty() {
                                         &m.content_text
                                     } else {
                                         &m.caption_text
@@ -6567,93 +7674,12 @@ impl CitiLapDeskState {
                                             conv.channel_type == "ZALO",
                                         );
                                     }
-                                    let is_album = m.media_urls.len() >= 2
-                                        && matches!(
-                                            m.content_kind.as_str(),
-                                            "IMAGE" | "IMAGE_LIST" | "PHOTO"
-                                        );
-                                    if is_album {
-                                        let expanded = self.expanded_albums.contains(&m.id);
-                                        let max_grid_w = (max_bubble_w - 24.0).max(120.0);
-                                        let total = m.media_urls.len();
-                                        let grid_w = album_grid_width(total, max_grid_w);
-                                        let (shown, hidden) = visible_tiles(total, expanded);
-                                        let collapsible = collapse_limit(total).is_some();
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!("{total} ảnh"))
-                                                    .color(meta)
-                                                    .strong()
-                                                    .size(11.0),
-                                            );
-                                            if expanded
-                                                && collapsible
-                                                && ui.small_button("Thu gọn").clicked()
-                                            {
-                                                expand_album_toggle = Some((m.id.clone(), false));
-                                            }
-                                        });
-                                        let old_spacing = ui.spacing().item_spacing;
-                                        ui.spacing_mut().item_spacing = Vec2::splat(ALBUM_GAP);
-                                        let mut next_idx = 0usize;
-                                        for cols in album_row_plan(shown, album_columns(total)) {
-                                            let h = row_height(cols, grid_w);
-                                            let widths = row_tile_widths(cols, grid_w);
-                                            ui.horizontal(|ui| {
-                                                for w in widths {
-                                                    if let Some(url) = m.media_urls.get(next_idx) {
-                                                        let overflow = (next_idx + 1 == shown
-                                                            && hidden > 0)
-                                                            .then_some(hidden);
-                                                        let tile_idx = next_idx;
-                                                        let size = Vec2::new(w.max(24.0), h.max(24.0));
-                                                        let mut tile_ctx = DeskAlbumTileCtx {
-                                                            images: &mut self.images,
-                                                            handle: self.handle.as_ref(),
-                                                            media_gen: &self.media_gen,
-                                                            pal,
-                                                        };
-                                                        match render_desk_album_tile(
-                                                            ui,
-                                                            url,
-                                                            size,
-                                                            overflow,
-                                                            &mut tile_ctx,
-                                                        ) {
-                                                            DeskAlbumTileAction::Expand => {
-                                                                expand_album_toggle =
-                                                                    Some((m.id.clone(), true));
-                                                            }
-                                                            DeskAlbumTileAction::Open => {
-                                                                open_album_req = Some((
-                                                                    m.media_urls.clone(),
-                                                                    tile_idx,
-                                                                    m.sender_name.clone(),
-                                                                    m.created_at_vn.clone(),
-                                                                ));
-                                                            }
-                                                            DeskAlbumTileAction::Copy => {
-                                                                copy_image_req = Some(url.clone());
-                                                            }
-                                                            DeskAlbumTileAction::Save => {
-                                                                save_image_req = Some(url.clone());
-                                                            }
-                                                            DeskAlbumTileAction::None => {}
-                                                        }
-                                                    }
-                                                    next_idx += 1;
-                                                }
-                                            });
-                                        }
-                                        ui.spacing_mut().item_spacing = old_spacing;
-                                    } else if m.content_kind == "VIDEO" {
-                                        let thumb_url = m
-                                            .media_urls
+                                    if m.content_kind == "VIDEO" {
+                                        let thumb_url = resolved_urls
                                             .iter()
                                             .find(|u| is_video_thumbnail_url(u))
                                             .map(String::as_str);
-                                        let video_link = m
-                                            .media_urls
+                                        let video_link = resolved_urls
                                             .iter()
                                             .find(|u| {
                                                 !is_video_thumbnail_url(u)
@@ -6667,14 +7693,14 @@ impl CitiLapDeskState {
                                             match render_desk_video_thumb(
                                                 ui,
                                                 t_url,
-                                                max_bubble_w.min(280.0),
-                                                &mut self.images,
-                                                self.handle.as_ref(),
-                                                &self.media_gen,
+                                                inner_max_w.min(280.0),
+                                                images,
+                                                handle,
+                                                media_gen,
                                                 pal,
                                             ) {
                                                 DeskPictureAction::Open { url: u } => {
-                                                    open_album_req = Some((
+                                                    *open_album_req = Some((
                                                         vec![u],
                                                         0,
                                                         m.sender_name.clone(),
@@ -6682,10 +7708,10 @@ impl CitiLapDeskState {
                                                     ));
                                                 }
                                                 DeskPictureAction::Copy { url: u } => {
-                                                    copy_image_req = Some(u);
+                                                    *copy_image_req = Some(u);
                                                 }
                                                 DeskPictureAction::Save { url: u } => {
-                                                    save_image_req = Some(u);
+                                                    *save_image_req = Some(u);
                                                 }
                                                 DeskPictureAction::None => {}
                                             }
@@ -6693,8 +7719,82 @@ impl CitiLapDeskState {
                                         if let Some(v_url) = video_link {
                                             ui.hyperlink_to("Mở video", v_url);
                                         }
+                                    } else if !m.attachments.is_empty() {
+                                        for att in &m.attachments {
+                                            let url = att.preferred_fetch_url();
+                                            if url.is_empty() {
+                                                continue;
+                                            }
+                                            if att.is_file() || m.content_kind == "FILE" {
+                                                let (fname, ext) = resolve_desk_file_name(m, url);
+                                                let size_hint = format_attachment_size(att.size_bytes);
+                                                let display_name = if size_hint.is_empty() {
+                                                    fname.clone()
+                                                } else {
+                                                    format!("{fname} · {size_hint}")
+                                                };
+                                                if render_desk_file_card(
+                                                    ui,
+                                                    &display_name,
+                                                    &ext,
+                                                    url,
+                                                    max_bubble_w,
+                                                    pal,
+                                                ) {
+                                                    *open_doc_req =
+                                                        Some((url.to_string(), fname, ext));
+                                                }
+                                            } else if att.is_image()
+                                                || matches!(
+                                                    m.content_kind.as_str(),
+                                                    "IMAGE" | "IMAGE_LIST" | "STICKER" | "PHOTO"
+                                                )
+                                            {
+                                                let pic_is_sticker = is_sticker_message(m);
+                                                let pic_edge = if pic_is_sticker {
+                                                    132.0
+                                                } else {
+                                                    inner_max_w.min(280.0)
+                                                };
+                                                let thumb_url = att.preferred_thumb_url();
+                                                match desk_picture_with_menu(
+                                                    ui,
+                                                    thumb_url,
+                                                    pic_edge,
+                                                    pic_is_sticker,
+                                                    images,
+                                                    handle,
+                                                    media_gen,
+                                                ) {
+                                                    DeskPictureAction::Open { .. } => {
+                                                        *open_album_req = Some((
+                                                            vec![url.to_string()],
+                                                            0,
+                                                            m.sender_name.clone(),
+                                                            m.created_at_vn.clone(),
+                                                        ));
+                                                    }
+                                                    DeskPictureAction::Copy { url: u } => {
+                                                        *copy_image_req = Some(u);
+                                                    }
+                                                    DeskPictureAction::Save { url: u } => {
+                                                        *save_image_req = Some(u);
+                                                    }
+                                                    DeskPictureAction::None => {}
+                                                }
+                                            } else if is_safe_https_external_url(url) {
+                                                let label = match m.content_kind.as_str() {
+                                                    "VIDEO" => "Mở video",
+                                                    "AUDIO" => "Nghe âm thanh",
+                                                    "LOCATION" => "Xem vị trí",
+                                                    "LINK" => "Mở liên kết",
+                                                    _ => "Xem bản gốc",
+                                                };
+                                                ui.hyperlink_to(label, url);
+                                            }
+                                        }
                                     } else {
-                                        for url in &m.media_urls {
+                                        for url in &resolved_urls {
                                             if m.content_kind == "FILE" {
                                                 let (fname, ext) = resolve_desk_file_name(m, url);
                                                 if render_desk_file_card(
@@ -6705,7 +7805,7 @@ impl CitiLapDeskState {
                                                     max_bubble_w,
                                                     pal,
                                                 ) {
-                                                    open_doc_req =
+                                                    *open_doc_req =
                                                         Some((url.clone(), fname, ext));
                                                 }
                                             } else if matches!(
@@ -6716,19 +7816,19 @@ impl CitiLapDeskState {
                                                 let pic_edge = if pic_is_sticker {
                                                     132.0
                                                 } else {
-                                                    max_bubble_w.min(280.0)
+                                                    inner_max_w.min(280.0)
                                                 };
                                                 match desk_picture_with_menu(
                                                     ui,
                                                     url,
                                                     pic_edge,
                                                     pic_is_sticker,
-                                                    &mut self.images,
-                                                    self.handle.as_ref(),
-                                                    &self.media_gen,
+                                                    images,
+                                                    handle,
+                                                    media_gen,
                                                 ) {
                                                     DeskPictureAction::Open { url: u } => {
-                                                        open_album_req = Some((
+                                                        *open_album_req = Some((
                                                             vec![u],
                                                             0,
                                                             m.sender_name.clone(),
@@ -6736,10 +7836,10 @@ impl CitiLapDeskState {
                                                         ));
                                                     }
                                                     DeskPictureAction::Copy { url: u } => {
-                                                        copy_image_req = Some(u);
+                                                        *copy_image_req = Some(u);
                                                     }
                                                     DeskPictureAction::Save { url: u } => {
-                                                        save_image_req = Some(u);
+                                                        *save_image_req = Some(u);
                                                     }
                                                     DeskPictureAction::None => {}
                                                 }
@@ -6755,63 +7855,141 @@ impl CitiLapDeskState {
                                             }
                                         }
                                     }
-                                    if m.can_quote
-                                        && conv.capabilities.quote
-                                        && !self.safety.is_sending(&conv.id)
-                                        && ui.small_button("Trả lời").clicked()
-                                    {
-                                        quote = Some(m.id.clone());
-                                    }
-                                    let status = match m.delivery_status.as_str() {
-                                        "queued" => "Đang chờ",
-                                        "sending" => "Đang gửi",
-                                        "sent" if clustered_with_next
-                                            && m.delivery_error.trim().is_empty() =>
-                                        {
-                                            ""
+                                }
+                                if !is_bare_sticker
+                                    && (show_ts || !status.is_empty() || show_quote_btn)
+                                {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                                        if show_ts {
+                                            ui.label(
+                                                RichText::new(&last_in_run.created_at_vn)
+                                                    .color(meta)
+                                                    .size(10.5),
+                                            );
                                         }
-                                        "sent" => "Đã gửi",
-                                        "failed" => "Không gửi được",
-                                        "uncertain" => "Chưa xác nhận · cần đối soát",
-                                        "blocked" => "Đã chặn",
-                                        _ => "",
-                                    };
-                                    let safe_delivery_err =
-                                        sanitize_desk_error_text(&m.delivery_error, 180);
-                                    if !status.is_empty() {
-                                        ui.label(RichText::new(status).small().color(
-                                            if matches!(
-                                                m.delivery_status.as_str(),
-                                                "failed" | "uncertain" | "blocked"
-                                            ) || !safe_delivery_err.is_empty()
-                                            {
-                                                pal.danger_text
-                                            } else {
-                                                meta
-                                            },
-                                        ))
-                                        .on_hover_text(&safe_delivery_err);
-                                    }
-                                    if !safe_delivery_err.is_empty() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&safe_delivery_err)
-                                                    .small()
-                                                    .color(pal.danger_text),
-                                            )
-                                            .wrap(),
-                                        );
-                                    }
-                                });
+                                        if !status.is_empty() {
+                                            ui.label(RichText::new(status).small().color(
+                                                if matches!(
+                                                    last_in_run.delivery_status.as_str(),
+                                                    "failed" | "uncertain" | "blocked"
+                                                ) || !safe_delivery_err.is_empty()
+                                                {
+                                                    pal.danger_text
+                                                } else {
+                                                    meta
+                                                },
+                                            ))
+                                            .on_hover_text(&safe_delivery_err);
+                                        }
+                                        if show_quote_btn && ui.small_button("Trả lời").clicked() {
+                                            *quote = Some(m.id.clone());
+                                        }
+                                    });
+                                }
+                                if !safe_delivery_err.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&safe_delivery_err)
+                                                .small()
+                                                .color(pal.danger_text),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                             });
-                        if scroll_here {
-                            bubble_resp.response.scroll_to_me(Some(egui::Align::Center));
-                            scrolled_jump_target = true;
-                        } else if older_anchor_id.as_deref() == Some(m.id.as_str()) {
-                            bubble_resp.response.scroll_to_me(Some(egui::Align::TOP));
-                            scrolled_older_anchor = true;
-                        }
-                    });
+                        };
+
+                    let row_anchor_hit = older_anchor_id
+                        .as_deref()
+                        .is_some_and(|aid| run_slice.iter().any(|item| item.id == aid));
+                    let bubble_response = if is_out {
+                        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                            ui.add_space(4.0);
+                            egui::Frame::NONE
+                                .fill(bg)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(inner_margin)
+                                .show(ui, |ui| {
+                                    render_bubble_contents(
+                                        ui,
+                                        &mut self.images,
+                                        &self.expanded_albums,
+                                        &self.safety.active_messages,
+                                        self.handle.as_ref(),
+                                        &self.media_gen,
+                                        &mut quote_jump_req,
+                                        &mut quote_missing_notice,
+                                        &mut expand_album_toggle,
+                                        &mut open_album_req,
+                                        &mut copy_image_req,
+                                        &mut save_image_req,
+                                        &mut open_doc_req,
+                                        &mut call_again_req,
+                                        &mut quote,
+                                    );
+                                })
+                                .response
+                        })
+                        .inner
+                    } else {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if !clustered_with_prev {
+                                let av_url = resolve_desk_message_avatar_url(&conv, m);
+                                let mut avatar_ctx = DeskAvatarCtx {
+                                    avatars: &mut self.avatars,
+                                    loading_avatars: &mut self.loading_avatars,
+                                    handle: self.handle.as_ref(),
+                                    avatar_gen: &self.avatar_gen,
+                                };
+                                paint_avatar_circle(
+                                    ui,
+                                    av_url,
+                                    display_sender,
+                                    sender_accent,
+                                    28.0,
+                                    &mut avatar_ctx,
+                                );
+                            } else {
+                                let _ = ui.allocate_exact_size(Vec2::new(28.0, 1.0), Sense::hover());
+                            }
+                            egui::Frame::NONE
+                                .fill(bg)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(inner_margin)
+                                .show(ui, |ui| {
+                                    render_bubble_contents(
+                                        ui,
+                                        &mut self.images,
+                                        &self.expanded_albums,
+                                        &self.safety.active_messages,
+                                        self.handle.as_ref(),
+                                        &self.media_gen,
+                                        &mut quote_jump_req,
+                                        &mut quote_missing_notice,
+                                        &mut expand_album_toggle,
+                                        &mut open_album_req,
+                                        &mut copy_image_req,
+                                        &mut save_image_req,
+                                        &mut open_doc_req,
+                                        &mut call_again_req,
+                                        &mut quote,
+                                    );
+                                })
+                                .response
+                        })
+                        .inner
+                    };
+                    if scroll_here {
+                        bubble_response.scroll_to_me(Some(egui::Align::Center));
+                        scrolled_jump_target = true;
+                    } else if row_anchor_hit {
+                        bubble_response.scroll_to_me(Some(egui::Align::TOP));
+                        scrolled_older_anchor = true;
+                    }
                     ui.add_space(if clustered_with_next { 2.5 } else { 7.5 });
                 }
                 ui.add_space(6.0);
@@ -6863,6 +8041,14 @@ impl CitiLapDeskState {
         if let Some((url, fname, ext)) = open_doc_req {
             self.open_document_preview(url, fname, ext);
         }
+        if let Some((partner_id, partner_name, is_video)) = call_again_req {
+            self.pending_zalo_actions
+                .push(DeskNativeZaloAction::StartCall {
+                    partner_id,
+                    partner_name,
+                    is_video,
+                });
+        }
         if let Some(id) = quote {
             if let Err(reason) = self.safety.set_draft_reply_to(&conv.id, &id) {
                 self.set_error(reason.vietnamese_message().to_string());
@@ -6877,13 +8063,27 @@ impl CitiLapDeskState {
         let is_sending = self.safety.is_sending(&conv.id) || self.uploads.contains_key(&conv.id);
         if is_sending {
             self.emoji_popover_open = false;
+            self.attach_menu_open = false;
         }
         let mut send_requested = false;
         let mut emoji_anchor = Rect::NOTHING;
+        let mut attach_anchor = Rect::NOTHING;
 
         let mut private_requested = false;
-        let attach = self.safety.check_attach_media(&conv.id).is_ok();
-        if attach {
+        let bridge_url_safe = validate_bridge_base_url(&self.cfg.base_url).is_ok();
+        let attach_check = self.safety.check_attach_media(&conv.id);
+        let file_attach_check = self.safety.check_attach_file(&conv.id);
+        let attach_block_reason = if !bridge_url_safe {
+            Some(unsafe_bridge_url_vietnamese_error().to_string())
+        } else {
+            attach_check
+                .as_ref()
+                .err()
+                .map(|r| r.vietnamese_message().to_string())
+        };
+        let attach = bridge_url_safe && attach_check.is_ok();
+        let attach_any = bridge_url_safe && (attach_check.is_ok() || file_attach_check.is_ok());
+        if attach_any {
             let paths: Vec<std::path::PathBuf> = ui.input(|i| {
                 i.raw
                     .dropped_files
@@ -6892,9 +8092,16 @@ impl CitiLapDeskState {
                     .collect()
             });
             if !paths.is_empty() {
-                self.queue_images(&conv.id, paths);
+                self.queue_picked_attachments(&conv.id, paths);
             }
         }
+        let media_snapshot = self.safety.draft(&conv.id).media_asset_ids;
+        let local_pending_snapshot = self
+            .pending_local_attachments
+            .get(&conv.id)
+            .cloned()
+            .unwrap_or_default();
+        let mut pick_action: Option<attachments::PickMode> = None;
         egui::Frame::NONE
             .fill(pal.bg_elevated)
             .stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.85)))
@@ -6902,9 +8109,50 @@ impl CitiLapDeskState {
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(attach && !is_sending, egui::Button::new("Ảnh")).on_hover_text("Chọn ảnh, kéo thả hoặc dán bằng Ctrl+V").clicked() {
-                        if let Some(paths) = attachments::pick_attachments(attachments::PickMode::Images) {
-                            self.queue_images(&conv.id, paths);
+                    let img_btn = ui
+                        .add_enabled(
+                            attach && !is_sending,
+                            egui::Button::new(format!("{} Ảnh", lucide::IMAGE))
+                                .fill(pal.bg_input)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Chọn ảnh PNG/JPG/WebP, kéo thả hoặc dán bằng Ctrl+V");
+                    let img_btn = if let Some(ref reason) = attach_block_reason {
+                        img_btn.on_disabled_hover_text(reason.as_str())
+                    } else {
+                        img_btn
+                    };
+                    if img_btn.clicked() {
+                        pick_action = Some(attachments::PickMode::Images);
+                    }
+                    let attach_btn = ui
+                        .add_enabled(
+                            !is_sending,
+                            egui::Button::new(format!("{} Đính kèm", lucide::PAPERCLIP))
+                                .fill(if self.attach_menu_open {
+                                    pal.soft_tint(pal.primary)
+                                } else {
+                                    pal.bg_input
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if self.attach_menu_open {
+                                        pal.primary
+                                    } else {
+                                        pal.border
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Mở menu đính kèm ảnh / tệp / thư mục");
+                    attach_anchor = attach_btn.rect;
+                    if attach_btn.clicked() {
+                        self.attach_menu_open = !self.attach_menu_open;
+                        if self.attach_menu_open {
+                            self.emoji_popover_open = false;
                         }
                     }
                     let emoji_btn = ui
@@ -6930,6 +8178,9 @@ impl CitiLapDeskState {
                     emoji_anchor = emoji_btn.rect;
                     if emoji_btn.clicked() {
                         self.emoji_popover_open = !self.emoji_popover_open;
+                        if self.emoji_popover_open {
+                            self.attach_menu_open = false;
+                        }
                     }
                     let current = self.safety.draft(&conv.id);
                     let shortcut = current.text.trim().strip_prefix('/');
@@ -6972,37 +8223,244 @@ impl CitiLapDeskState {
                     });
                 }
                 ui.add_space(4.0);
-                let media_snapshot = self.safety.draft(&conv.id).media_asset_ids;
-                if !media_snapshot.is_empty() {
-                    let mut remove_idx: Option<usize> = None;
+                if !media_snapshot.is_empty()
+                    || !local_pending_snapshot.is_empty()
+                    || uploading_count > 0
+                {
+                    let mut remove_media_idx: Option<usize> = None;
+                    let mut remove_local_idx: Option<usize> = None;
+                    let mut clear_all_attachments = false;
                     let mut open_draft_img: Option<usize> = None;
                     let mut copy_draft_img: Option<String> = None;
                     let mut save_draft_img: Option<String> = None;
                     let draft_urls: Vec<String> = media_snapshot
                         .iter()
-                        .map(|mid| format!("/api/media/files/{mid}"))
+                        .map(|mid| {
+                            self.media_assets
+                                .iter()
+                                .find(|a| a.id == *mid)
+                                .map(DeskMediaAsset::preferred_fetch_url)
+                                .unwrap_or_else(|| format!("/api/media/files/{mid}"))
+                        })
                         .collect();
+                    let file_cnt = media_snapshot
+                        .iter()
+                        .filter(|mid| self.safety.is_file_asset(mid))
+                        .count();
+                    let img_cnt = media_snapshot.len().saturating_sub(file_cnt);
+                    let mut summary = if file_cnt > 0 {
+                        format!("{} {} ảnh · {} tệp", lucide::PAPERCLIP, img_cnt, file_cnt)
+                    } else {
+                        format!("{} {} / 4 ảnh", lucide::PAPERCLIP, media_snapshot.len())
+                    };
+                    if uploading_count > 0 {
+                        summary.push_str(&format!(" · {uploading_count} đang tải"));
+                    }
+                    if !local_pending_snapshot.is_empty() {
+                        summary.push_str(&format!(
+                            " · {} tệp chưa hỗ trợ",
+                            local_pending_snapshot.len()
+                        ));
+                    }
                     ui.horizontal(|ui| {
-                        for (idx, url) in draft_urls.iter().enumerate() {
-                            match desk_picture_with_menu(
-                                ui,
-                                url,
-                                36.0,
-                                false,
-                                &mut self.images,
-                                self.handle.as_ref(),
-                                &self.media_gen,
-                            ) {
-                                DeskPictureAction::Open { .. } => open_draft_img = Some(idx),
-                                DeskPictureAction::Copy { url: u } => copy_draft_img = Some(u),
-                                DeskPictureAction::Save { url: u } => save_draft_img = Some(u),
-                                DeskPictureAction::None => {}
+                        ui.label(
+                            RichText::new(summary)
+                                .size(11.0)
+                                .color(if local_pending_snapshot.is_empty() {
+                                    pal.primary_hover
+                                } else {
+                                    pal.warning
+                                })
+                                .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !is_sending,
+                                    egui::Button::new(
+                                        RichText::new(format!("{} Hủy tất cả", lucide::X))
+                                            .size(11.0)
+                                            .color(pal.text_secondary),
+                                    )
+                                    .fill(pal.bg_input)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                clear_all_attachments = true;
                             }
-                            if ui.add_enabled(!is_sending, egui::Button::new("×")).on_hover_text("Bỏ ảnh").clicked() {
-                                remove_idx = Some(idx);
-                            }
-                        }
+                        });
                     });
+                    egui::ScrollArea::horizontal()
+                        .id_salt(("desk_pending_strip", &conv.id))
+                        .max_height(56.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for (idx, url) in draft_urls.iter().enumerate() {
+                                    let mid = media_snapshot.get(idx).map(String::as_str).unwrap_or("");
+                                    if self.safety.is_file_asset(mid) {
+                                        let title = self
+                                            .media_assets
+                                            .iter()
+                                            .find(|a| a.id == mid)
+                                            .map(|a| {
+                                                if !a.title.trim().is_empty() {
+                                                    a.title.clone()
+                                                } else {
+                                                    a.file_name.clone()
+                                                }
+                                            })
+                                            .unwrap_or_else(|| "Tệp đính kèm".to_string());
+                                        let ext = crate::chat::attachment_file_extension(&title);
+                                        let (bcol, bfb) = desk_file_badge_colors(&ext);
+                                        let btxt = if !ext.is_empty() && ext.len() <= 4 {
+                                            ext.to_ascii_uppercase()
+                                        } else {
+                                            bfb.to_string()
+                                        };
+                                        egui::Frame::NONE
+                                            .fill(pal.bg_input)
+                                            .stroke(Stroke::new(1.0_f32, pal.border))
+                                            .corner_radius(CornerRadius::same(7))
+                                            .inner_margin(Margin::symmetric(6, 4))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let (brect, _) = ui.allocate_exact_size(
+                                                        Vec2::new(28.0, 26.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        brect,
+                                                        CornerRadius::same(4),
+                                                        bcol,
+                                                    );
+                                                    ui.painter().text(
+                                                        brect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        btxt,
+                                                        FontId::proportional(8.8),
+                                                        Color32::WHITE,
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(truncate_chars(&title, 18))
+                                                            .color(pal.text_primary)
+                                                            .size(11.0),
+                                                    );
+                                                });
+                                            });
+                                    } else {
+                                        match desk_picture_with_menu(
+                                            ui,
+                                            url,
+                                            44.0,
+                                            false,
+                                            &mut self.images,
+                                            self.handle.as_ref(),
+                                            &self.media_gen,
+                                        ) {
+                                            DeskPictureAction::Open { .. } => {
+                                                open_draft_img = Some(idx)
+                                            }
+                                            DeskPictureAction::Copy { url: u } => {
+                                                copy_draft_img = Some(u)
+                                            }
+                                            DeskPictureAction::Save { url: u } => {
+                                                save_draft_img = Some(u)
+                                            }
+                                            DeskPictureAction::None => {}
+                                        }
+                                    }
+                                    if ui
+                                        .add_enabled(!is_sending, egui::Button::new("×"))
+                                        .on_hover_text("Bỏ đính kèm")
+                                        .clicked()
+                                    {
+                                        remove_media_idx = Some(idx);
+                                    }
+                                }
+                                for (idx, att) in local_pending_snapshot.iter().enumerate() {
+                                    let (badge_col, badge_fallback) =
+                                        desk_file_badge_colors(&att.ext);
+                                    let badge_txt = match att.kind {
+                                        DeskPendingAttachmentKind::Video => "VIDEO".to_string(),
+                                        DeskPendingAttachmentKind::Image
+                                        | DeskPendingAttachmentKind::Document => {
+                                            if !att.ext.is_empty() && att.ext.len() <= 4 {
+                                                att.ext.to_ascii_uppercase()
+                                            } else {
+                                                badge_fallback.to_string()
+                                            }
+                                        }
+                                    };
+                                    egui::Frame::NONE
+                                        .fill(pal.bg_input)
+                                        .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.warning)))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(6, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let (brect, _) = ui.allocate_exact_size(
+                                                    Vec2::new(30.0, 28.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    brect,
+                                                    CornerRadius::same(4),
+                                                    badge_col,
+                                                );
+                                                ui.painter().text(
+                                                    brect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    badge_txt,
+                                                    FontId::proportional(8.8),
+                                                    Color32::WHITE,
+                                                );
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                                    ui.label(
+                                                        RichText::new(truncate_chars(
+                                                            &att.file_name,
+                                                            20,
+                                                        ))
+                                                        .color(pal.text_primary)
+                                                        .size(11.0),
+                                                    );
+                                                    paint_mini_badge(
+                                                        ui,
+                                                        "Chưa hỗ trợ",
+                                                        pal.warning,
+                                                        pal,
+                                                    );
+                                                });
+                                                if ui
+                                                    .add_enabled(
+                                                        !is_sending,
+                                                        egui::Button::new("×"),
+                                                    )
+                                                    .on_hover_text("Bỏ tệp")
+                                                    .clicked()
+                                                {
+                                                    remove_local_idx = Some(idx);
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                        });
+                    if !local_pending_snapshot.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Bridge hiện chưa hỗ trợ gửi tệp đính kèm (chỉ hỗ trợ ảnh PNG, JPEG, WebP). Hãy bấm × để bỏ tệp trước khi gửi.",
+                                )
+                                .color(pal.warning)
+                                .size(10.8),
+                            )
+                            .wrap(),
+                        );
+                    }
                     if let Some(idx) = open_draft_img {
                         self.image_viewer = DeskImageViewerState::open(
                             draft_urls,
@@ -7017,18 +8475,52 @@ impl CitiLapDeskState {
                     if let Some(u) = save_draft_img {
                         self.trigger_save_image(ui.ctx(), &u);
                     }
-                    if let Some(i) = remove_idx {
-                        let d = self.safety.draft_mut(&conv.id);
-                        if i < d.media_asset_ids.len() {
-                            d.media_asset_ids.remove(i);
-                        }
+                    if clear_all_attachments {
+                        self.safety.draft_mut(&conv.id).media_asset_ids.clear();
+                        self.pending_local_attachments.remove(&conv.id);
                         self.safety.prune_empty_draft(&conv.id);
+                    } else {
+                        if let Some(i) = remove_media_idx {
+                            let d = self.safety.draft_mut(&conv.id);
+                            if i < d.media_asset_ids.len() {
+                                d.media_asset_ids.remove(i);
+                            }
+                            self.safety.prune_empty_draft(&conv.id);
+                        }
+                        if let Some(i) = remove_local_idx {
+                            if let Some(list) = self.pending_local_attachments.get_mut(&conv.id) {
+                                if i < list.len() {
+                                    list.remove(i);
+                                }
+                                if list.is_empty() {
+                                    self.pending_local_attachments.remove(&conv.id);
+                                }
+                            }
+                        }
                     }
                     ui.add_space(5.0);
                 }
 
                 let show_private_reply = conv.capabilities.private_reply;
                 let mut send_block_hint: Option<String> = None;
+                let self_uid = self.current_user.as_ref().map(|u| u.user_id.as_str()).unwrap_or("");
+                let soft_lock_banner = format_colleague_typing_banner(&conv.presence, self_uid)
+                    .or_else(|| check_colleague_composer_soft_lock(&conv, self.current_user.as_ref()));
+                if let Some(typing_banner) = soft_lock_banner {
+                    egui::Frame::NONE.fill(pal.soft_tint(pal.warning)).stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.warning))).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(typing_banner).color(pal.warning).strong().size(11.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(egui::Button::new(RichText::new("Tiếp quản").color(pal.text_primary).size(10.5)).fill(pal.bg_elevated).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(5))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    if let Some(h) = &self.handle {
+                                        let _ = h.cmd_tx.send(DeskCmd::ClaimThread { conv_id: conv.id.clone() });
+                                    }
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
                 ui.horizontal(|ui| {
                     let btn_reserve = if show_private_reply { 184.0 } else { 88.0 };
                     let input_w = (ui.available_width() - btn_reserve).max(120.0);
@@ -7055,6 +8547,16 @@ impl CitiLapDeskState {
                             )).inner
                         })
                         .inner;
+                    if resp.changed() && !is_native_zalo_conv_id(&conv.id) && !self.safety.draft(&conv.id).text.trim().is_empty() {
+                        let now_t = ui.input(|i| i.time);
+                        let should_ping = self.last_typing_presence_at.as_ref().is_none_or(|(cid, t)| cid != &conv.id || (now_t - *t) >= 5.0);
+                        if should_ping {
+                            self.last_typing_presence_at = Some((conv.id.clone(), now_t));
+                            if let Some(h) = &self.handle {
+                                let _ = h.cmd_tx.send(DeskCmd::PostPresence { conv_id: conv.id.clone(), state: "typing".to_string() });
+                            }
+                        }
+                    }
                     self.safety.prune_empty_draft(&conv.id);
 
                     let has_text_paste = ui.input(|i| {
@@ -7074,38 +8576,11 @@ impl CitiLapDeskState {
                             }
                         }
                         if !paths.is_empty() {
-                            self.queue_images(&conv.id, paths);
+                            self.queue_picked_attachments(&conv.id, paths);
                         }
                     }
-                    let send_check = self.safety.check_send_message(&conv.id);
-                    let draft_snap = self.safety.draft(&conv.id);
-                    let draft_non_empty =
-                        !draft_snap.text.trim().is_empty() || !draft_snap.media_asset_ids.is_empty();
-                    let auto_bind_conflict_msg = parse_native_zalo_conv_id(&conv.id)
-                        .and_then(|(conv_uin, _)| self.auto_bind_conflict_errors.get(conv_uin))
-                        .cloned();
-                    let can_queue_native_zalo_send = parse_native_zalo_conv_id(&conv.id)
-                        .is_some_and(|(conv_uin, _)| {
-                            self.native_zalo.logged_in
-                                && self.native_zalo.user_uin.trim() == conv_uin
-                                && !self.auto_bind_conflict_errors.contains_key(conv_uin)
-                                && !matches!(
-                                    native_zalo_routing_state(
-                                        conv_uin,
-                                        &self.connections,
-                                        &self.accounts,
-                                        self.safety.stop_all,
-                                    ),
-                                    NativeZaloRoutingState::AccountPaused
-                                        | NativeZaloRoutingState::StopAll
-                                )
-                        })
-                        && self.safety.connected
-                        && self.safety.bootstrap_loaded
-                        && !self.safety.stop_all
-                        && draft_non_empty
-                        && draft_snap.media_asset_ids.is_empty();
-                    let can_click_send = send_check.is_ok() || can_queue_native_zalo_send;
+                    let gate = self.evaluate_composer_send_gate(&conv);
+                    let can_click_send = gate.can_click_send;
                     let is_waiting_ensure =
                         self.pending_send_after_ensure.as_deref() == Some(conv.id.as_str());
                     let enter_send = !is_sending
@@ -7137,10 +8612,8 @@ impl CitiLapDeskState {
                         .add_enabled(!is_sending && !is_waiting_ensure && can_click_send, send_btn)
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let btn_resp = if !can_click_send {
-                        if let Some(ref msg) = auto_bind_conflict_msg {
-                            btn_resp.on_disabled_hover_text(msg.as_str())
-                        } else if let Err(ref reason) = send_check {
-                            btn_resp.on_disabled_hover_text(reason.vietnamese_message())
+                        if let Some(ref reason) = gate.block_reason {
+                            btn_resp.on_disabled_hover_text(reason.as_str())
                         } else {
                             btn_resp
                         }
@@ -7153,6 +8626,10 @@ impl CitiLapDeskState {
 
                     if show_private_reply {
                         let priv_check = self.safety.check_private_reply(&conv.id);
+                        let can_private = !is_sending
+                            && bridge_url_safe
+                            && !has_local_pending
+                            && priv_check.is_ok();
                         let priv_btn = egui::Button::new(
                             RichText::new("Nhắn riêng")
                                 .strong()
@@ -7164,9 +8641,15 @@ impl CitiLapDeskState {
                         .corner_radius(CornerRadius::same(8))
                         .min_size(Vec2::new(84.0, 44.0));
                         let priv_resp = ui
-                            .add_enabled(!is_sending && priv_check.is_ok(), priv_btn)
+                            .add_enabled(can_private, priv_btn)
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let priv_resp = if let Err(ref reason) = priv_check {
+                        let priv_resp = if !bridge_url_safe {
+                            priv_resp.on_disabled_hover_text(unsafe_bridge_url_vietnamese_error())
+                        } else if has_local_pending {
+                            priv_resp.on_disabled_hover_text(
+                                "Đang có tệp chưa được Bridge hỗ trợ gửi — hãy bỏ tệp trước.",
+                            )
+                        } else if let Err(ref reason) = priv_check {
                             priv_resp.on_disabled_hover_text(reason.vietnamese_message())
                         } else {
                             priv_resp
@@ -7175,19 +8658,8 @@ impl CitiLapDeskState {
                             private_requested = true;
                         }
                     }
-                    if !can_click_send && conv.send_block_reason.trim().is_empty() {
-                        if let Some(msg) = auto_bind_conflict_msg.clone() {
-                            send_block_hint = Some(msg);
-                        } else if let Err(ref reason) = send_check {
-                            if !matches!(
-                                reason,
-                                DeskSendBlockReason::EmptyPayload
-                                    | DeskSendBlockReason::UncertainPending
-                                    | DeskSendBlockReason::StopAllActive
-                            ) {
-                                send_block_hint = Some(reason.vietnamese_message().to_string());
-                            }
-                        }
+                    if gate.show_inline_hint {
+                        send_block_hint = gate.block_reason;
                     }
                 });
                 if let Some(hint) = send_block_hint {
@@ -7202,6 +8674,140 @@ impl CitiLapDeskState {
                     );
                 }
             });
+
+        if self.attach_menu_open && !is_sending {
+            let ctx = ui.ctx().clone();
+            let screen = ctx.content_rect();
+            let pop_w = (screen.width() - 16.0).max(200.0).min(276.0);
+            let pop_h = 152.0;
+            let min_x = screen.left() + 8.0;
+            let max_x = (screen.right() - pop_w - 8.0).max(min_x);
+            let min_y = screen.top() + 8.0;
+            let max_y = (screen.bottom() - pop_h - 8.0).max(min_y);
+            let anchor_x = if attach_anchor == Rect::NOTHING {
+                min_x
+            } else {
+                attach_anchor.left()
+            };
+            let anchor_y = if attach_anchor == Rect::NOTHING {
+                max_y
+            } else {
+                attach_anchor.top() - pop_h - 8.0
+            };
+            let pos = egui::pos2(
+                anchor_x.clamp(min_x.min(max_x), max_x),
+                anchor_y.clamp(min_y.min(max_y), max_y),
+            );
+            let mut close_menu = ctx.input(|i| i.key_pressed(Key::Escape));
+            let area_resp = egui::Area::new(egui::Id::unique("citilap_desk_attach_menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .show(&ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(pal.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width((pop_w - 16.0).max(168.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Đính kèm")
+                                        .strong()
+                                        .color(pal.text_primary)
+                                        .size(11.5),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        close_menu = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            let row_w = ui.available_width().max(120.0);
+                            for (label, mode, tip) in [
+                                (
+                                    format!("{}  Chọn ảnh (PNG, JPG, WebP)", lucide::IMAGE),
+                                    attachments::PickMode::Images,
+                                    "Tải tối đa 4 ảnh PNG, JPEG hoặc WebP lên Bridge",
+                                ),
+                                (
+                                    format!("{}  Chọn tệp đính kèm", lucide::FILE_TEXT),
+                                    attachments::PickMode::Files,
+                                    "Tải ảnh hoặc tệp được hỗ trợ lên Bridge (khi kênh bật send_file)",
+                                ),
+                                (
+                                    format!("{}  Chọn thư mục", lucide::FOLDER_OPEN),
+                                    attachments::PickMode::Folder,
+                                    "Quét tệp cấp 1 trong thư mục (chỉ ảnh PNG/JPG/WebP được tải lên)",
+                                ),
+                            ] {
+                                let resp = ui
+                                    .add_enabled(
+                                        if mode == attachments::PickMode::Files {
+                                            attach_any
+                                        } else {
+                                            attach
+                                        },
+                                        egui::Button::new(
+                                            RichText::new(label)
+                                                .color(if (mode == attachments::PickMode::Files && attach_any) || attach {
+                                                    pal.text_primary
+                                                } else {
+                                                    pal.text_muted
+                                                })
+                                                .size(11.5),
+                                        )
+                                        .fill(pal.bg_input)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(row_w, 26.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(tip);
+                                let resp = if let Some(ref reason) = attach_block_reason {
+                                    resp.on_disabled_hover_text(reason.as_str())
+                                } else {
+                                    resp
+                                };
+                                if resp.clicked() {
+                                    pick_action = Some(mode);
+                                    close_menu = true;
+                                }
+                            }
+                            ui.add_space(3.0);
+                            let (note, note_col) = if let Some(ref reason) = attach_block_reason {
+                                (reason.as_str(), pal.warning)
+                            } else {
+                                (
+                                    "Tối đa 4 ảnh/tin (PNG, JPEG, WebP) · Tệp khác chưa hỗ trợ gửi qua Bridge.",
+                                    pal.text_muted,
+                                )
+                            };
+                            ui.add(
+                                egui::Label::new(RichText::new(note).color(note_col).size(10.3))
+                                    .wrap(),
+                            );
+                        });
+                });
+            if ctx.input(|i| i.pointer.any_click())
+                && !area_resp.response.hovered()
+                && ctx
+                    .input(|i| i.pointer.interact_pos())
+                    .is_some_and(|p| !attach_anchor.contains(p) && !area_resp.response.rect.contains(p))
+            {
+                close_menu = true;
+            }
+            if close_menu {
+                self.attach_menu_open = false;
+            }
+        }
+
+        if let Some(mode) = pick_action {
+            if let Some(paths) = attachments::pick_attachments(mode) {
+                self.queue_picked_attachments(&conv.id, paths);
+            }
+        }
 
         if self.emoji_popover_open && !is_sending {
             let ctx = ui.ctx().clone();
@@ -7294,7 +8900,11 @@ impl CitiLapDeskState {
             }
         }
 
-        if send_requested && !self.uploads.contains_key(&conv.id) {
+        if send_requested
+            && !self.uploads.contains_key(&conv.id)
+            && !self.has_unsupported_local_attachments(&conv.id)
+            && bridge_url_safe
+        {
             if is_native_zalo_conv_id(&conv.id)
                 && self.safety.connected
                 && self.safety.bootstrap_loaded
@@ -7365,7 +8975,11 @@ impl CitiLapDeskState {
             }
         }
 
-        if private_requested && !self.uploads.contains_key(&conv.id) {
+        if private_requested
+            && !self.uploads.contains_key(&conv.id)
+            && !self.has_unsupported_local_attachments(&conv.id)
+            && bridge_url_safe
+        {
             match self
                 .safety
                 .prepare_private_reply(&conv.id, &self.sender_name)
@@ -8375,19 +9989,20 @@ impl CitiLapDeskState {
                         .show(ui, |ui| {
                             ui.set_width((ui.available_width() - 4.0).max(160.0));
                             ui.horizontal(|ui| {
-                                let url = format!("/api/media/files/{}", asset.id);
+                                let url = asset.preferred_fetch_url();
+                                let thumb = if !asset.thumb_url.trim().is_empty() { asset.thumb_url.trim().to_string() } else { url.clone() };
                                 match desk_picture_with_menu(
                                     ui,
-                                    &url,
+                                    &thumb,
                                     42.0,
                                     false,
                                     &mut self.images,
                                     self.handle.as_ref(),
                                     &self.media_gen,
                                 ) {
-                                    DeskPictureAction::Open { url: u } => {
+                                    DeskPictureAction::Open { .. } => {
                                         self.image_viewer = DeskImageViewerState::open(
-                                            vec![u],
+                                            vec![url],
                                             0,
                                             asset.title.clone(),
                                             String::new(),
@@ -8570,6 +10185,417 @@ fn looks_like_zalo_phone(raw: &str) -> bool {
     }
     let digits = cleaned.strip_prefix('+').unwrap_or(&cleaned);
     (8..=15).contains(&digits.len()) && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+fn desk_vn_day(ts_ms: i64) -> Option<chrono::NaiveDate> {
+    chrono::DateTime::from_timestamp_millis(ts_ms)
+        .filter(|_| ts_ms > 0)
+        .and_then(|d| d.checked_add_signed(chrono::Duration::hours(7)))
+        .map(|d| d.date_naive())
+}
+
+pub(crate) fn is_bridge_supported_image_path(path: &std::path::Path) -> bool {
+    if !attachments::is_image_path(path) {
+        return false;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"))
+}
+
+fn is_bridge_supported_file_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| {
+            matches!(
+                e.as_str(),
+                "pdf"
+                    | "zip"
+                    | "docx"
+                    | "xlsx"
+                    | "pptx"
+                    | "txt"
+                    | "csv"
+                    | "mp3"
+                    | "ogg"
+                    | "wav"
+                    | "m4a"
+                    | "mp4"
+                    | "webm"
+                    | "gif"
+            )
+        })
+}
+
+fn format_attachment_size(size_bytes: u64) -> String {
+    if size_bytes == 0 {
+        String::new()
+    } else if size_bytes >= 1024 * 1024 {
+        format!("{:.1} MB", size_bytes as f64 / (1024.0 * 1024.0))
+    } else if size_bytes >= 1024 {
+        format!("{} KB", (size_bytes + 512) / 1024)
+    } else {
+        format!("{size_bytes} B")
+    }
+}
+
+fn classify_desk_attachment_path(path: &std::path::Path) -> DeskAttachmentSupport {
+    if is_bridge_supported_image_path(path) {
+        DeskAttachmentSupport::SupportedImage
+    } else if is_bridge_supported_file_path(path) {
+        DeskAttachmentSupport::SupportedFile
+    } else if attachments::is_image_path(path) {
+        DeskAttachmentSupport::Unsupported {
+            kind: DeskPendingAttachmentKind::Image,
+            reason: "Bridge hiện chỉ hỗ trợ ảnh PNG, JPEG hoặc WebP.",
+        }
+    } else if attachments::is_video_path(path) {
+        DeskAttachmentSupport::Unsupported {
+            kind: DeskPendingAttachmentKind::Video,
+            reason: "Bridge hiện chưa hỗ trợ gửi video trực tiếp.",
+        }
+    } else {
+        DeskAttachmentSupport::Unsupported {
+            kind: DeskPendingAttachmentKind::Document,
+            reason: "Bridge hiện chưa hỗ trợ gửi tệp đính kèm (chỉ hỗ trợ ảnh PNG, JPEG, WebP).",
+        }
+    }
+}
+
+fn resolve_desk_message_avatar_url<'a>(
+    conv: &'a DeskThread,
+    _msg: &'a crate::citilap_bridge::DeskMessage,
+) -> &'a str {
+    if conv.peer_kind != "GROUP" {
+        conv.avatar_url.as_str()
+    } else {
+        ""
+    }
+}
+
+fn is_desk_single_photo_for_group(m: &crate::citilap_bridge::DeskMessage) -> bool {
+    matches!(m.content_kind.as_str(), "IMAGE" | "PHOTO")
+        && !is_sticker_message(m)
+        && m.resolved_image_urls().len() == 1
+        && m.delivery_error.trim().is_empty()
+        && !matches!(m.delivery_status.as_str(), "failed" | "uncertain" | "blocked")
+}
+
+fn desk_photo_album_run_lengths(msgs: &[crate::citilap_bridge::DeskMessage]) -> Vec<usize> {
+    let proxies: Vec<ChatMessage> = msgs
+        .iter()
+        .map(|m| ChatMessage {
+            id: m.id.clone(),
+            sender: m.sender_name.clone(),
+            is_outgoing: m.sender_origin != "CUSTOMER",
+            ts: m.created_at_ms,
+            reply_to_id: m.reply_to.is_some().then(|| "quote".to_string()),
+            media_group: None,
+            ..Default::default()
+        })
+        .collect();
+    let proxy_refs: Vec<&ChatMessage> = proxies.iter().collect();
+    let raw_runs = crate::photo_album_layout::album_run_lengths(
+        &proxy_refs,
+        |pm| {
+            msgs.iter()
+                .find(|m| m.id == pm.id)
+                .is_some_and(is_desk_single_photo_for_group)
+        },
+        |pm| {
+            msgs.iter()
+                .find(|m| m.id == pm.id)
+                .is_some_and(|m| !m.caption_text.trim().is_empty())
+        },
+    );
+    let mut out = vec![1usize; msgs.len()];
+    let mut i = 0usize;
+    while i < msgs.len() {
+        let raw_len = raw_runs.get(i).copied().unwrap_or(1);
+        if raw_len < 2 {
+            out[i] = if raw_len == 0 { 1 } else { raw_len };
+            i += 1;
+            continue;
+        }
+        let end = (i + raw_len).min(msgs.len());
+        let mut sub_start = i;
+        while sub_start < end {
+            let mut sub_end = sub_start + 1;
+            let mut run_has_caption = !msgs[sub_start].caption_text.trim().is_empty();
+            while sub_end < end {
+                let prev = &msgs[sub_end - 1];
+                let curr = &msgs[sub_end];
+                let same_day = desk_vn_day(prev.created_at_ms) == desk_vn_day(curr.created_at_ms);
+                let same_sender = prev.sender_origin == curr.sender_origin
+                    && prev.sender_name == curr.sender_name;
+                let curr_has_quote = curr.reply_to.is_some();
+                let curr_has_caption = !curr.caption_text.trim().is_empty();
+                if !same_day || !same_sender || curr_has_quote || (run_has_caption && curr_has_caption)
+                {
+                    break;
+                }
+                run_has_caption |= curr_has_caption;
+                sub_end += 1;
+            }
+            let sub_len = sub_end - sub_start;
+            if sub_len >= 2 {
+                out[sub_start] = sub_len;
+                for slot in &mut out[sub_start + 1..sub_end] {
+                    *slot = 0;
+                }
+            } else {
+                out[sub_start] = 1;
+            }
+            sub_start = sub_end;
+        }
+        i = end;
+    }
+    out
+}
+
+fn parse_desk_call_duration_secs(raw: &str) -> Option<u64> {
+    if let Some(secs) = raw.find('(').and_then(|open| {
+        let rest = &raw[open + 1..];
+        let close = rest.find("s)")?;
+        rest[..close].trim().parse::<u64>().ok()
+    }) {
+        return Some(secs);
+    }
+    for token in raw.split(|c: char| c.is_whitespace() || matches!(c, '·' | ',' | ';' | '(' | ')' | '—' | '-'))
+    {
+        let clean = token.trim();
+        if let Some(secs) = crate::history_sync::parse_colon_duration_secs(clean) {
+            return Some(secs);
+        }
+        if let Some(num) = clean.strip_suffix('s') {
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(secs) = num.parse::<u64>() {
+                    return Some(secs);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_desk_call_card_view(
+    msg: &crate::citilap_bridge::DeskMessage,
+) -> Option<messages::CallCardView> {
+    let primary_text = if !msg.content_text.trim().is_empty() {
+        msg.content_text.trim()
+    } else {
+        msg.caption_text.trim()
+    };
+    let kind_upper = msg.content_kind.trim().to_ascii_uppercase();
+    if let Some(ref call_meta) = msg.call_metadata {
+        let lower_status = call_meta.status.trim().to_ascii_lowercase();
+        let lower_type = call_meta.call_type.trim().to_ascii_lowercase();
+        let lower_dir = call_meta.direction.trim().to_ascii_lowercase();
+        let lower_text = primary_text.to_lowercase();
+        let is_video = lower_type.contains("video")
+            || kind_upper.contains("VIDEO")
+            || lower_text.contains("video")
+            || primary_text.starts_with("📹");
+        let is_incoming = if lower_dir.contains("in") {
+            true
+        } else if lower_dir.contains("out") {
+            false
+        } else {
+            msg.sender_origin == "CUSTOMER"
+        };
+        let is_missed_or_failed = matches!(
+            lower_status.as_str(),
+            "missed" | "declined" | "rejected" | "failed" | "cancelled" | "canceled" | "busy"
+                | "no_answer"
+        ) || (lower_status.is_empty() && call_meta.duration_seconds == Some(0));
+        let title = if is_video {
+            if is_incoming {
+                if is_missed_or_failed {
+                    "Cuộc gọi video nhỡ"
+                } else {
+                    "Cuộc gọi video đến"
+                }
+            } else if is_missed_or_failed {
+                "Bạn đã hủy"
+            } else {
+                "Cuộc gọi video đi"
+            }
+        } else if is_incoming {
+            if is_missed_or_failed {
+                "Cuộc gọi thoại nhỡ"
+            } else {
+                "Cuộc gọi thoại đến"
+            }
+        } else if is_missed_or_failed {
+            "Bạn đã hủy"
+        } else {
+            "Cuộc gọi thoại đi"
+        }
+        .to_string();
+        let dir_prefix = if is_incoming { "Đến ·" } else { "Đi ·" };
+        let status_badge = if is_missed_or_failed {
+            match lower_status.as_str() {
+                "declined" | "rejected" => format!("{dir_prefix} Đã từ chối cuộc gọi"),
+                "failed" => format!("{dir_prefix} Cuộc gọi thất bại"),
+                "busy" => format!("{dir_prefix} Người nhận đang bận"),
+                "cancelled" | "canceled" => format!("{dir_prefix} Đã hủy cuộc gọi"),
+                _ if is_incoming => format!("{dir_prefix} Bạn đã bỏ lỡ cuộc gọi này"),
+                _ => format!("{dir_prefix} Người nhận không nghe máy"),
+            }
+        } else {
+            match call_meta
+                .duration_seconds
+                .filter(|&s| s > 0)
+                .or_else(|| parse_desk_call_duration_secs(primary_text))
+            {
+                Some(s) if s >= 3600 => format!(
+                    "{dir_prefix} {} giờ {} phút {} giây",
+                    s / 3600,
+                    (s % 3600) / 60,
+                    s % 60
+                ),
+                Some(s) => format!("{dir_prefix} {} phút {} giây", s / 60, s % 60),
+                None if matches!(lower_status.as_str(), "ringing") => {
+                    format!("{dir_prefix} Đang đổ chuông")
+                }
+                None if matches!(lower_status.as_str(), "answered" | "ongoing" | "connected") => {
+                    format!("{dir_prefix} Đã kết nối")
+                }
+                None => format!("{dir_prefix} Đã kết thúc"),
+            }
+        };
+        return Some(messages::CallCardView {
+            title,
+            status_badge,
+            reason: None,
+            is_video,
+            is_missed_or_failed,
+        });
+    }
+    let explicit_call_kind = matches!(
+        kind_upper.as_str(),
+        "CALL"
+            | "VOICE_CALL"
+            | "AUDIO_CALL"
+            | "VIDEO_CALL"
+            | "CALL_VOICE"
+            | "CALL_VIDEO"
+            | "CALL_LOG"
+            | "MISSED_CALL"
+    );
+    let proxy = ChatMessage {
+        id: if !msg.external_msg_id.trim().is_empty() {
+            msg.external_msg_id.trim().to_string()
+        } else {
+            msg.id.clone()
+        },
+        is_outgoing: msg.sender_origin != "CUSTOMER",
+        text: primary_text.to_string(),
+        link_desc: explicit_call_kind.then(|| {
+            if kind_upper.contains("VIDEO") {
+                "Cuộc gọi video".to_string()
+            } else {
+                "Cuộc gọi thoại".to_string()
+            }
+        }),
+        ..Default::default()
+    };
+    if let Some(mut card) = messages::extract_call_card_view(&proxy) {
+        if kind_upper.contains("VIDEO") {
+            card.is_video = true;
+        }
+        if kind_upper == "MISSED_CALL" {
+            card.is_missed_or_failed = true;
+        }
+        return Some(card);
+    }
+    if !explicit_call_kind {
+        return None;
+    }
+    let lower = primary_text.to_lowercase();
+    let is_video = kind_upper.contains("VIDEO")
+        || lower.contains("video")
+        || primary_text.starts_with("📹");
+    let is_incoming = msg.sender_origin == "CUSTOMER";
+    let secs_opt = parse_desk_call_duration_secs(primary_text);
+    let has_missed_keyword = [
+        "nhỡ",
+        "missed",
+        "hủy",
+        "cancel",
+        "từ chối",
+        "declined",
+        "rejected",
+        "thất bại",
+        "failed",
+        "không nghe",
+        "no answer",
+        "bận",
+        "busy",
+        "gián đoạn",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    let is_missed_or_failed =
+        kind_upper == "MISSED_CALL" || secs_opt == Some(0) || has_missed_keyword;
+    let title = if is_video {
+        if is_incoming {
+            if is_missed_or_failed {
+                "Cuộc gọi video nhỡ"
+            } else {
+                "Cuộc gọi video đến"
+            }
+        } else if is_missed_or_failed {
+            "Bạn đã hủy"
+        } else {
+            "Cuộc gọi video đi"
+        }
+    } else if is_incoming {
+        if is_missed_or_failed {
+            "Cuộc gọi thoại nhỡ"
+        } else {
+            "Cuộc gọi thoại đến"
+        }
+    } else if is_missed_or_failed {
+        "Bạn đã hủy"
+    } else {
+        "Cuộc gọi thoại đi"
+    }
+    .to_string();
+    let dir_prefix = if is_incoming { "Đến ·" } else { "Đi ·" };
+    let status_badge = if is_missed_or_failed {
+        if lower.contains("declined") || lower.contains("rejected") || lower.contains("từ chối") {
+            format!("{dir_prefix} Đã từ chối cuộc gọi")
+        } else if lower.contains("failed") || lower.contains("thất bại") {
+            format!("{dir_prefix} Cuộc gọi thất bại")
+        } else if lower.contains("busy") || lower.contains("bận") {
+            format!("{dir_prefix} Người nhận đang bận")
+        } else if is_incoming {
+            format!("{dir_prefix} Bạn đã bỏ lỡ cuộc gọi này")
+        } else {
+            format!("{dir_prefix} Người nhận không nghe máy")
+        }
+    } else {
+        match secs_opt {
+            Some(s) if s >= 3600 => format!(
+                "{dir_prefix} {} giờ {} phút {} giây",
+                s / 3600,
+                (s % 3600) / 60,
+                s % 60
+            ),
+            Some(s) => format!("{dir_prefix} {} phút {} giây", s / 60, s % 60),
+            None => format!("{dir_prefix} Đã kết thúc"),
+        }
+    };
+    Some(messages::CallCardView {
+        title,
+        status_badge,
+        reason: None,
+        is_video,
+        is_missed_or_failed,
+    })
 }
 
 fn is_sticker_message(m: &crate::citilap_bridge::DeskMessage) -> bool {
@@ -8822,6 +10848,15 @@ fn render_desk_album_tile(
             return DeskAlbumTileAction::Expand;
         }
         return DeskAlbumTileAction::None;
+    }
+
+    if resp.hovered() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            rounding,
+            Stroke::new(1.6_f32, pal.primary),
+            egui::StrokeKind::Middle,
+        );
     }
 
     let mut menu_act = DeskPictureAction::None;
