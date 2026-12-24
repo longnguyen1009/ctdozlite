@@ -284,7 +284,79 @@ pub fn notify_running(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Try to become the only process for `dir` with fail-closed semantics. Never blocks.
+///
+/// Unlike [`acquire`], this NEVER fails open on `ERROR_SHARING_VIOLATION` (even when no
+/// `Local\` show event is visible across logon sessions or non-GUI holders).
+///
+/// # Errors
+/// Returns an error when the lock file cannot be opened for a reason other than another holder.
+#[cfg(unix)]
+pub fn acquire_strict(dir: &Path) -> std::io::Result<Acquired> {
+    acquire(dir)
+}
+
+/// Try to become the only process for `dir` with fail-closed semantics. Never blocks.
+///
+/// Unlike [`acquire`], this NEVER fails open on `ERROR_SHARING_VIOLATION` (even when no
+/// `Local\` show event is visible across logon sessions or non-GUI holders).
+///
+/// # Errors
+/// Returns an error when the lock file cannot be opened for a reason other than another holder.
+#[cfg(windows)]
+pub fn acquire_strict(dir: &Path) -> std::io::Result<Acquired> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(dir.join(LOCK_FILE))
+    {
+        Ok(file) => Ok(Acquired::Primary(InstanceGuard {
+            _lock: Some(file),
+            show_event: create_show_event(dir),
+        })),
+        Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+            Ok(Acquired::AlreadyRunning)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Strict acquisition is unavailable on unsupported targets without an OS lock; fail closed.
+///
+/// # Errors
+/// Always returns `Unsupported`.
+#[cfg(not(any(unix, windows)))]
+pub fn acquire_strict(_dir: &Path) -> std::io::Result<Acquired> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "single-instance lock unsupported on this target",
+    ))
+}
+
 impl InstanceGuard {
+    /// True only when this guard actually holds an OS-enforced exclusive lock handle.
+    pub fn has_exclusive_lock(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self._lock.is_some()
+        }
+        #[cfg(unix)]
+        {
+            true
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+
     /// Serve show requests on a dedicated thread, calling `on_show` for each one. The thread
     /// blocks on `accept`, never on the UI thread (INV-3), and lives until the process exits.
     /// Requests sent before this call wait in the socket backlog.

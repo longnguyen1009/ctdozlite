@@ -104,6 +104,24 @@ fn main() -> Result<()> {
             }
         });
     }
+    let managed_uin = std::env::var("CTDOZLITE_MANAGED_UIN").ok();
+    let api_only_flag = args.iter().any(|a| a == "--api-only");
+    let pre_api_port = data_dir::api_port(&args);
+    let managed_headless_api = api_only_flag && managed_uin.is_some();
+    if managed_headless_api {
+        let has_explicit_dir = args
+            .iter()
+            .any(|a| a == "--data-dir" || a.starts_with("--data-dir="));
+        if !has_explicit_dir {
+            anyhow::bail!("Chế độ nền quản lý yêu cầu --data-dir cô lập.");
+        }
+        let Some(p) = pre_api_port else {
+            anyhow::bail!("Chế độ nền quản lý yêu cầu --api-port trong khoảng 17890..17909.");
+        };
+        if !(17890..=17909).contains(&p) {
+            anyhow::bail!("Cổng API chế độ nền quản lý phải nằm trong 17890..17909.");
+        }
+    }
     #[cfg(windows)]
     if data_dir::set_persistent_directory(&args)? {
         return Ok(());
@@ -242,7 +260,26 @@ fn main() -> Result<()> {
     let mut instance_guard = None;
     // `--logout` also probes the lock, even in a headless mode, so it never deletes the
     // session of a GUI that is running on the same data folder.
-    if launches_gui || force_logout {
+    if managed_headless_api {
+        if force_logout || force_gui || force_qr || force_tui || force_mcp || agent_mode || tg_bridge {
+            anyhow::bail!("Chế độ nền quản lý không hỗ trợ cờ tương tác hoặc đăng xuất.");
+        }
+        let here = std::path::Path::new(".");
+        match single_instance::acquire_strict(here) {
+            Ok(single_instance::Acquired::Primary(guard)) if guard.has_exclusive_lock() => {
+                instance_guard = Some(guard);
+            }
+            Ok(single_instance::Acquired::Primary(_)) => {
+                anyhow::bail!("Không thể xác minh khóa phiên chạy độc quyền cho chế độ nền.");
+            }
+            Ok(single_instance::Acquired::AlreadyRunning) => {
+                anyhow::bail!("Thư mục dữ liệu đang được tiến trình ctdozlite khác sử dụng.");
+            }
+            Err(err) => {
+                anyhow::bail!("Không thể khóa phiên chạy độc quyền cho chế độ nền: {err}");
+            }
+        }
+    } else if launches_gui || force_logout {
         let here = std::path::Path::new(".");
         match single_instance::acquire(here) {
             // A probe-only launch drops the guard at once, releasing the lock.
@@ -371,12 +408,50 @@ fn main() -> Result<()> {
         || (!force_tui && !force_qr && !args.iter().any(|a| a.starts_with("--phone")));
 
     if let Some(port) = api_port {
-        account_manager::set_active_uin(&cli_uin);
         if args.iter().any(|a| a == "--api-only") {
+            if let Some(expected_uin) = managed_uin {
+                let db_path = if account_manager::is_safe_uin(&expected_uin) {
+                    store::db_path_for_account(&expected_uin)
+                } else {
+                    String::new()
+                };
+                if cli_uin == expected_uin && account_manager::is_safe_uin(&expected_uin) {
+                    account_manager::set_active_uin(&expected_uin);
+                } else {
+                    account_manager::set_active_uin("");
+                }
+                let initial_state = zalo_rust::background_accounts::validate_managed_session(
+                    &s,
+                    &expected_uin,
+                    &db_path,
+                );
+                let ctx = zalo_rust::background_accounts::ManagedStatusContext::new(
+                    expected_uin.clone(),
+                    initial_state,
+                );
+                let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s));
+                println!(
+                    "🌐 Chế độ nền quản lý đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status"
+                );
+                return run_async(async move {
+                    let _guard = instance_guard;
+                    if initial_state == zalo_rust::background_accounts::ManagedState::Starting {
+                        tokio::spawn(zalo_rust::background_accounts::run_managed_inbound(
+                            shared.clone(),
+                            expected_uin,
+                            db_path.clone(),
+                            ctx.clone(),
+                        ));
+                    }
+                    api_mcp::run_local_http_server_managed(shared, port, db_path, Some(ctx)).await
+                });
+            }
+            account_manager::set_active_uin(&cli_uin);
             let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s));
             println!("🌐 REST API & MCP HTTP server đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status");
             return run_async(api_mcp::run_local_http_server(shared, port, cli_db));
         }
+        account_manager::set_active_uin(&cli_uin);
         if launch_gui {
             std::env::set_var("CTDOZLITE_API_PORT", port.to_string());
         }

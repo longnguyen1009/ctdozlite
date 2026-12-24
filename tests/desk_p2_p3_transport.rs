@@ -54,6 +54,7 @@ fn quote_ready_state() -> DeskSafetyState {
             private_reply: false,
             spec_card: true,
             quote: true,
+            ..Default::default()
         },
         ..Default::default()
     };

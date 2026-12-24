@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
+use crate::background_accounts::{ManagedState, ManagedStatusContext};
 use crate::chat;
 use crate::scheduler;
 use crate::session::Session;
@@ -230,13 +231,45 @@ fn load_account_threads(uin: &str, store: &MessageStore, max_msgs: usize) -> Vec
     threads
 }
 
+fn effective_managed_state(session: &Session, ctx: &ManagedStatusContext) -> ManagedState {
+    if !crate::account_manager::is_safe_uin(ctx.expected_uin()) {
+        return ManagedState::WrongUin;
+    }
+    let Some(login) = session.login.as_ref() else {
+        return ManagedState::NeedsQr;
+    };
+    if login.uin != ctx.expected_uin() {
+        return ManagedState::WrongUin;
+    }
+    if !crate::background_accounts::should_listen(session) {
+        return ManagedState::NeedsQr;
+    }
+    ctx.state()
+}
+
+async fn check_managed_access(
+    session: &Arc<Mutex<Session>>,
+    managed: Option<&ManagedStatusContext>,
+) -> Option<(u16, Value)> {
+    let ctx = managed?;
+    let eff = {
+        let guard = session.lock().await;
+        effective_managed_state(&guard, ctx)
+    };
+    if matches!(eff, ManagedState::WrongUin | ManagedState::NeedsQr) {
+        Some((403, json!({ "error": PROFILE_ACCESS_ERROR })))
+    } else {
+        None
+    }
+}
+
 /// Handle a single MCP JSON-RPC 2.0 request object and return the JSON-RPC response (`None` for notifications).
 pub async fn handle_mcp_request(
     session: &Arc<Mutex<Session>>,
     req: &Value,
     db_path: &str,
 ) -> Option<Value> {
-    handle_mcp_request_bound(session, req, db_path, &None).await
+    handle_mcp_request_bound_managed(session, req, db_path, &None, None).await
 }
 
 /// Bound variant: `bound = Some(thread_id)` locks thread-scoped tools to one thread.
@@ -245,6 +278,16 @@ pub async fn handle_mcp_request_bound(
     req: &Value,
     db_path: &str,
     bound: &BoundThread,
+) -> Option<Value> {
+    handle_mcp_request_bound_managed(session, req, db_path, bound, None).await
+}
+
+async fn handle_mcp_request_bound_managed(
+    session: &Arc<Mutex<Session>>,
+    req: &Value,
+    db_path: &str,
+    bound: &BoundThread,
+    managed: Option<&ManagedStatusContext>,
 ) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -304,6 +347,9 @@ pub async fn handle_mcp_request_bound(
             }
         })),
         "resources/read" => {
+            if check_managed_access(session, managed).await.is_some() {
+                return Some(history_rpc_denial(req_id));
+            }
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
             let content = match uri {
                 "zalo://threads" | "zalo://scheduled" => {
@@ -539,7 +585,8 @@ pub async fn handle_mcp_request_bound(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let (status, payload) = execute_tool_call(session, name, &args, db_path, bound).await;
+            let (status, payload) =
+                execute_tool_call_managed(session, name, &args, db_path, bound, managed).await;
             if status == 403 {
                 return Some(history_rpc_denial(req_id));
             }
@@ -689,16 +736,22 @@ fn check_thread_bound(bound: &BoundThread, tool: &str, got: Option<&str>) -> Opt
     }
 }
 
-async fn execute_tool_call(
+async fn execute_tool_call_managed(
     session: &Arc<Mutex<Session>>,
     name: &str,
     args: &Value,
     db_path: &str,
     bound: &BoundThread,
+    managed: Option<&ManagedStatusContext>,
 ) -> (u16, Value) {
+    if name != "zalo_status" {
+        if let Some(denied) = check_managed_access(session, managed).await {
+            return denied;
+        }
+    }
     match name {
         "zalo_status" => {
-            let (logged_in, uin, display_name) = {
+            let (logged_in, uin, display_name, managed_verdict) = {
                 let s = session.lock().await;
                 let logged_in = s.login.is_some() && s.zpw_sek.is_some();
                 let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
@@ -707,8 +760,34 @@ async fn execute_tool_call(
                     .as_ref()
                     .map(|l| l.display_name.clone())
                     .unwrap_or_default();
-                (logged_in, uin, display_name)
+                let managed_verdict = managed.map(|ctx| effective_managed_state(&s, ctx));
+                (logged_in, uin, display_name, managed_verdict)
             };
+            if let Some(state) = managed_verdict {
+                if matches!(state, ManagedState::WrongUin | ManagedState::NeedsQr) {
+                    let reported_logged_in = if state == ManagedState::NeedsQr {
+                        false
+                    } else {
+                        logged_in
+                    };
+                    return (
+                        200,
+                        json!({
+                            "ok": true,
+                            "app": "ctdozlite",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "logged_in": reported_logged_in,
+                            "uin": uin,
+                            "display_name": display_name,
+                            "threads_in_db": 0,
+                            "pending_scheduled": 0,
+                            "managed_mode": true,
+                            "managed_state": state.as_str(),
+                            "listener_active": false,
+                        }),
+                    );
+                }
+            }
             let counts = with_history(
                 uin.clone(),
                 db_path,
@@ -723,23 +802,45 @@ async fn execute_tool_call(
             .await;
             let (thread_count, scheduled_count) = match counts {
                 Err(error) if error.is::<ProfileAccessDenied>() => {
-                    return history_api_error(error, 400)
+                    if let Some(ctx) = managed {
+                        ctx.set_state(ManagedState::WrongUin);
+                        return (
+                            200,
+                            json!({
+                                "ok": true,
+                                "app": "ctdozlite",
+                                "version": env!("CARGO_PKG_VERSION"),
+                                "logged_in": logged_in,
+                                "uin": uin,
+                                "display_name": display_name,
+                                "threads_in_db": 0,
+                                "pending_scheduled": 0,
+                                "managed_mode": true,
+                                "managed_state": ManagedState::WrongUin.as_str(),
+                                "listener_active": false,
+                            }),
+                        );
+                    }
+                    return history_api_error(error, 400);
                 }
                 _ => counts.ok().flatten().unwrap_or_default(),
             };
-            (
-                200,
-                json!({
-                    "ok": true,
-                    "app": "ctdozlite",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "logged_in": logged_in,
-                    "uin": uin,
-                    "display_name": display_name,
-                    "threads_in_db": thread_count,
-                    "pending_scheduled": scheduled_count,
-                }),
-            )
+            let mut payload = json!({
+                "ok": true,
+                "app": "ctdozlite",
+                "version": env!("CARGO_PKG_VERSION"),
+                "logged_in": logged_in,
+                "uin": uin,
+                "display_name": display_name,
+                "threads_in_db": thread_count,
+                "pending_scheduled": scheduled_count,
+            });
+            if let Some(state) = managed_verdict {
+                payload["managed_mode"] = json!(true);
+                payload["managed_state"] = json!(state.as_str());
+                payload["listener_active"] = json!(state == ManagedState::Connected);
+            }
+            (200, payload)
         }
         "zalo_list_threads" => {
             let limit = args
@@ -1298,6 +1399,18 @@ pub async fn handle_rest_request(
     body: &str,
     db_path: &str,
 ) -> (u16, Value) {
+    handle_rest_request_with_managed(session, method, path_and_query, body, db_path, None).await
+}
+
+/// Handle a REST API request with optional opt-in managed headless state context.
+pub async fn handle_rest_request_with_managed(
+    session: &Arc<Mutex<Session>>,
+    method: &str,
+    path_and_query: &str,
+    body: &str,
+    db_path: &str,
+    managed: Option<&ManagedStatusContext>,
+) -> (u16, Value) {
     let (path, query_str) = path_and_query
         .split_once('?')
         .unwrap_or((path_and_query, ""));
@@ -1312,19 +1425,21 @@ pub async fn handle_rest_request(
 
     match (method, path) {
         ("GET", "/api/v1/status") | ("GET", "/health") => {
-            execute_tool_call(session, "zalo_status", &json!({}), db_path, &None).await
+            execute_tool_call_managed(session, "zalo_status", &json!({}), db_path, &None, managed)
+                .await
         }
         ("GET", "/api/v1/threads") => {
             let limit = query_params
                 .get("limit")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(100);
-            execute_tool_call(
+            execute_tool_call_managed(
                 session,
                 "zalo_list_threads",
                 &json!({ "limit": limit }),
                 db_path,
                 &None,
+                managed,
             )
             .await
         }
@@ -1337,12 +1452,13 @@ pub async fn handle_rest_request(
                 .get("limit")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(100);
-            execute_tool_call(
+            execute_tool_call_managed(
                 session,
                 "zalo_get_messages",
                 &json!({ "thread_id": tid, "limit": limit }),
                 db_path,
                 &None,
+                managed,
             )
             .await
         }
@@ -1352,18 +1468,27 @@ pub async fn handle_rest_request(
                 .get("limit")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(50);
-            execute_tool_call(
+            execute_tool_call_managed(
                 session,
                 "zalo_search_messages",
                 &json!({ "query": q, "limit": limit }),
                 db_path,
                 &None,
+                managed,
             )
             .await
         }
         ("POST", "/api/v1/messages/send") => {
             let payload: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
-            execute_tool_call(session, "zalo_send_message", &payload, db_path, &None).await
+            execute_tool_call_managed(
+                session,
+                "zalo_send_message",
+                &payload,
+                db_path,
+                &None,
+                managed,
+            )
+            .await
         }
         ("POST", "/api/v1/messages/schedule") => {
             let payload: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
@@ -1373,16 +1498,20 @@ pub async fn handle_rest_request(
                     normalized["when"] = json!(ts.to_string());
                 }
             }
-            execute_tool_call(
+            execute_tool_call_managed(
                 session,
                 "zalo_schedule_message",
                 &normalized,
                 db_path,
                 &None,
+                managed,
             )
             .await
         }
         ("GET", "/api/v1/scheduled") => {
+            if let Some(denied) = check_managed_access(session, managed).await {
+                return denied;
+            }
             let tid = query_params.get("thread_id").cloned();
             match with_history(
                 session_account(session).await,
@@ -1401,6 +1530,9 @@ pub async fn handle_rest_request(
             }
         }
         ("DELETE", p) if p.starts_with("/api/v1/scheduled/") => {
+            if let Some(denied) = check_managed_access(session, managed).await {
+                return denied;
+            }
             let id_str = p.trim_start_matches("/api/v1/scheduled/").trim();
             let Ok(id) = id_str.parse::<i64>() else {
                 return (400, json!({ "ok": false, "error": "Invalid scheduled id" }));
@@ -1427,8 +1559,15 @@ pub async fn handle_rest_request(
                 .get("limit")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(50);
-            execute_tool_call(session, "zalo_list_unread", &json!({ "limit": limit }), db_path, &None)
-                .await
+            execute_tool_call_managed(
+                session,
+                "zalo_list_unread",
+                &json!({ "limit": limit }),
+                db_path,
+                &None,
+                managed,
+            )
+            .await
         }
         ("POST", p) if p.starts_with("/api/v1/threads/") && p.ends_with("/read") => {
             let tid = p
@@ -1440,14 +1579,31 @@ pub async fn handle_rest_request(
                 payload = json!({});
             }
             payload["thread_id"] = json!(url_decode(tid));
-            execute_tool_call(session, "zalo_mark_read", &payload, db_path, &None).await
+            execute_tool_call_managed(session, "zalo_mark_read", &payload, db_path, &None, managed)
+                .await
         }
         ("POST", "/api/v1/messages/send-file") => {
             let payload: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
-            execute_tool_call(session, "zalo_send_file", &payload, db_path, &None).await
+            execute_tool_call_managed(
+                session,
+                "zalo_send_file",
+                &payload,
+                db_path,
+                &None,
+                managed,
+            )
+            .await
         }
-        ("GET", "/api/v1/autoreply") => (200, json!({ "ok": true, "rules": load_autoreply_rules() })),
+        ("GET", "/api/v1/autoreply") => {
+            if let Some(denied) = check_managed_access(session, managed).await {
+                return denied;
+            }
+            (200, json!({ "ok": true, "rules": load_autoreply_rules() }))
+        }
         ("POST", "/api/v1/autoreply") => {
+            if let Some(denied) = check_managed_access(session, managed).await {
+                return denied;
+            }
             let payload: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
             if let Some(arr) = payload.get("rules").and_then(Value::as_array) {
                 let rules: Vec<AutoReplyRule> = arr
@@ -1459,17 +1615,21 @@ pub async fn handle_rest_request(
                     Err(e) => (500, json!({ "ok": false, "error": e.to_string() })),
                 }
             } else {
-                execute_tool_call(
+                execute_tool_call_managed(
                     session,
                     "zalo_configure_autoreply",
                     &payload,
                     db_path,
                     &None,
+                    managed,
                 )
                 .await
             }
         }
         ("GET", "/api/v1/export") => {
+            if let Some(denied) = check_managed_access(session, managed).await {
+                return denied;
+            }
             let result = with_history(
                 session_account(session).await,
                 db_path,
@@ -1502,7 +1662,7 @@ pub async fn handle_rest_request(
             )
         }
         ("POST", "/api/v1/mcp") => match serde_json::from_str::<Value>(body) {
-            Ok(req) => match handle_mcp_request(session, &req, db_path).await {
+            Ok(req) => match handle_mcp_request_bound_managed(session, &req, db_path, &None, managed).await {
                 Some(resp) if resp["error"]["code"] == PROFILE_ACCESS_RPC_CODE => (403, resp),
                 Some(resp) => (200, resp),
                 None => (202, json!({ "ok": true })),
@@ -1621,6 +1781,16 @@ pub async fn run_local_http_server(
     port: u16,
     db_path: String,
 ) -> Result<()> {
+    run_local_http_server_managed(session, port, db_path, None).await
+}
+
+/// Spawn the local HTTP REST & MCP server with optional opt-in managed headless state.
+pub async fn run_local_http_server_managed(
+    session: Arc<Mutex<Session>>,
+    port: u16,
+    db_path: String,
+    managed: Option<ManagedStatusContext>,
+) -> Result<()> {
     let expected_token = std::env::var("CTDOZLITE_API_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -1633,6 +1803,7 @@ pub async fn run_local_http_server(
         let sess = session.clone();
         let db = db_path.clone();
         let tok = expected_token.clone();
+        let managed_ctx = managed.clone();
         tokio::spawn(async move {
             let (head, body_part) = match read_http_request(&mut stream).await {
                 Ok(parsed) => parsed,
@@ -1675,8 +1846,15 @@ pub async fn run_local_http_server(
                 return;
             }
 
-            let (status, json_val) =
-                handle_rest_request(&sess, method, path, &body_part, &db).await;
+            let (status, json_val) = handle_rest_request_with_managed(
+                &sess,
+                method,
+                path,
+                &body_part,
+                &db,
+                managed_ctx.as_ref(),
+            )
+            .await;
             let status_text = match status {
                 200 => "200 OK",
                 202 => "202 Accepted",

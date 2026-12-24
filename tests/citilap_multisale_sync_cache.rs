@@ -256,6 +256,7 @@ fn colleague_composer_soft_lock_blocks_typing_and_other_sale_owner() {
         role: "SALE".to_string(),
         is_master_token: false,
         availability_status: "ONLINE".to_string(),
+        ..Default::default()
     };
     let master = DeskCurrentUser {
         user_id: "usr_master_owner".to_string(),

@@ -259,6 +259,7 @@ fn p2_thread_list_cursor_filters_append_dedup_and_stale_guard() {
         q: "thinkpad".to_string(),
         unread_only: true,
         cursor: Some("cur_page_2".to_string()),
+        ..ThreadQuery::default()
     };
     let params = build_threads_query_params(&q, 60);
     assert!(params.contains(&("limit", "60".to_string())));
@@ -540,4 +541,371 @@ fn sort_public_addrs_ipv4_first_and_desk_thread_avatar_url_defaults() {
     }))
     .expect("deserialize missing avatar_url");
     assert_eq!(missing_av.avatar_url, "");
+}
+
+#[test]
+fn p10_verified_source_badge_and_unverified_hides_uin() {
+    use zalo_rust::citilap_bridge::{DeskSourceRefs, format_verified_source_badge};
+
+    let verified_thread = DeskThread {
+        id: "conv_z1".to_string(),
+        channel_short: "Zalo".to_string(),
+        account_id: "acc_zalo_10001".to_string(),
+        account_name: "Zalo Shop 01".to_string(),
+        source_refs: DeskSourceRefs {
+            provider: "zalo_ctdozlite".to_string(),
+            connection_id: Some("conn_ctdo_10001".to_string()),
+            connection_label: Some("Zalo Shop 01".to_string()),
+            channel_label: "Zalo".to_string(),
+            verified_uin: Some("10001".to_string()),
+            verified: true,
+            badge_text: "Zalo · Zalo Shop 01 · UIN 10001".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (badge, ok) = format_verified_source_badge(&verified_thread);
+    assert!(ok);
+    assert_eq!(badge, "Gửi bằng: Zalo · Zalo Shop 01 · UIN 10001");
+
+    // Disabled / unverified thread must NOT claim verified and must NOT expose UIN
+    let unverified_thread = DeskThread {
+        id: "conv_z2".to_string(),
+        channel_short: "Zalo".to_string(),
+        account_id: "acc_zalo_10002".to_string(),
+        account_name: "Zalo Shop 02".to_string(),
+        send_block_reason: "Kết nối đã tắt".to_string(),
+        source_refs: DeskSourceRefs {
+            provider: "zalo_ctdozlite".to_string(),
+            verified_uin: Some("10002".to_string()),
+            verified: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (bad_badge, bad_ok) = format_verified_source_badge(&unverified_thread);
+    assert!(!bad_ok);
+    assert!(bad_badge.starts_with("Nguồn chưa xác minh:"));
+    assert!(!bad_badge.contains("10002"));
+}
+
+#[test]
+fn p10_filtered_sync_empty_page_drain_sse_next_cursor_and_resync_preserves_uncertain() {
+    use zalo_rust::citilap_bridge::{DeskSyncEvent, DeskSyncResponse};
+
+    let mut safety = DeskSafetyState::default();
+    safety.set_sync_cursor_monotonic(10);
+    let mut threads = vec![DeskThread {
+        id: "conv_a".to_string(),
+        account_id: "acc_a".to_string(),
+        ..Default::default()
+    }];
+
+    // 1. Filtered sync response for account A must NOT advance global sync_cursor past B events
+    let filt_resp = DeskSyncResponse {
+        ok: true,
+        after_cursor: 10,
+        next_cursor: 15,
+        latest_cursor: 15,
+        filtered: true,
+        has_more: false,
+        resync_required: false,
+        events: vec![DeskSyncEvent {
+            cursor: 15,
+            event_type: "thread.updated".to_string(),
+            conversation_id: "conv_a".to_string(),
+            account_id: "acc_a".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let _ = safety.apply_sync_response(&filt_resp, &mut threads);
+    assert_eq!(safety.sync_cursor(), Some(10));
+
+    // 2. Unfiltered empty permission-filtered page with has_more=true MUST advance next_cursor
+    let perm_empty_page = DeskSyncResponse {
+        ok: true,
+        after_cursor: 10,
+        next_cursor: 13,
+        latest_cursor: 15,
+        filtered: false,
+        has_more: true,
+        resync_required: false,
+        events: vec![],
+        ..Default::default()
+    };
+    let b1 = safety.apply_sync_response(&perm_empty_page, &mut threads);
+    assert!(!b1.resync_required);
+    assert_eq!(safety.sync_cursor(), Some(13));
+
+    // 3. SSE init frame parses next_cursor and has_more cleanly
+    let mut sse_buf = "id: 25\ndata: {\"type\":\"connected\",\"latest_cursor\":25,\"next_cursor\":20,\"replay_count\":3,\"has_more\":true}\n\n".to_string();
+    let frames = parse_sse_frames(&mut sse_buf);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].latest_cursor, Some(25));
+    assert_eq!(frames[0].next_cursor, Some(20));
+    assert!(frames[0].has_more);
+
+    // 4. resync_required + apply_threads_loaded anchors to snapshot sync_cursor without
+    // dropping concurrent commits or local uncertain request identity
+    safety.on_connected(true);
+    safety.on_bootstrap_loaded(&DeskBootstrap {
+        ok: true,
+        latest_cursor: 13,
+        ..Default::default()
+    });
+    let sel_seq = safety.select_thread("conv_a".to_string());
+    let _ = safety.apply_messages_loaded(
+        sel_seq,
+        DeskThreadDetailResponse {
+            ok: true,
+            conversation: DeskThread {
+                id: "conv_a".to_string(),
+                account_id: "acc_a".to_string(),
+                capabilities: DeskCapabilities {
+                    send_text: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    use zalo_rust::citilap_bridge::{DeskDeliveryOutcome, DeskPostOutcome, OutboundActionKind};
+
+    safety.draft_mut("conv_a").text = "Tin gui truoc resync".to_string();
+    let req = safety
+        .prepare_send_message("conv_a", "Sale A")
+        .expect("prepare send");
+    let req_id = req.client_request_id.clone();
+    let _ = safety.apply_send_result(
+        "conv_a",
+        OutboundActionKind::SendMessage,
+        &req_id,
+        DeskPostOutcome {
+            outcome: DeskDeliveryOutcome::Uncertain,
+            action: "SEND".to_string(),
+            client_request_id: Some(req_id.clone()),
+            delivery_status: "uncertain".to_string(),
+            detail: "Mat ket noi khi gui".to_string(),
+            http_status: 200,
+            stop_all_triggered: false,
+            version_conflict: false,
+            message_id: None,
+            created_task_id: None,
+        },
+    );
+    assert!(safety.is_uncertain_blocked("conv_a"));
+    assert_eq!(
+        safety.pending_uncertain_request_id("conv_a").as_deref(),
+        Some(req_id.as_str())
+    );
+
+    safety.mark_resync_required(30);
+    assert!(safety.is_resync_pending());
+    let req_seq = safety.begin_fetch_threads(false);
+    let threads_resp = DeskThreadsResponse {
+        ok: true,
+        sync_cursor: Some(28),
+        threads: vec![DeskThread {
+            id: "conv_a".to_string(),
+            account_id: "acc_a".to_string(),
+            has_unresolved_send: true,
+            previous_send_uncertain: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(safety.apply_threads_loaded(req_seq, false, &threads_resp));
+    assert!(!safety.is_resync_pending());
+    assert_eq!(safety.sync_cursor(), Some(28));
+    assert!(safety.is_uncertain_blocked("conv_a"));
+    assert_eq!(
+        safety.pending_uncertain_request_id("conv_a").as_deref(),
+        Some(req_id.as_str())
+    );
+}
+
+#[test]
+fn p10_real_gui_event_path_sse_multipage_replay_cut_and_catchup() {
+    use zalo_rust::citilap_bridge::{
+        DeskCmd, DeskEvent, DeskEventEnvelope, DeskSyncEvent, DeskSyncResponse,
+    };
+    use zalo_rust::gui::DeskNativeZaloTestHarness;
+
+    let ctx = eframe::egui::Context::default();
+    let mut harness = DeskNativeZaloTestHarness::new(
+        vec![DeskThread {
+            id: "conv_p10".to_string(),
+            account_id: "acc_zalo_10001".to_string(),
+            customer_name: "Khach P10".to_string(),
+            ..Default::default()
+        }],
+        vec![],
+    );
+    let (evt_tx, cmd_rx) = harness.attach_mock_channel_pair_for_test();
+    let cfg_gen = harness.current_config_gen_for_test();
+    let send_ev = |event: DeskEvent| {
+        evt_tx
+            .send(DeskEventEnvelope {
+                config_gen: cfg_gen,
+                event,
+            })
+            .expect("send mock event");
+    };
+    let drain_cmds = || -> Vec<DeskCmd> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            out.push(cmd);
+        }
+        out
+    };
+
+    // 1. Multi-page SSE replay (has_more=true, replay_count=3) MUST apply all page-1 events
+    //    (11, 12, 13) before starting /sync catch-up at 13, and suppress live events during catchup.
+    harness.set_sync_cursor_for_test(10);
+    send_ev(DeskEvent::SseSyncConnected {
+        latest_cursor: 16,
+        next_cursor: Some(13),
+        replay_count: 3,
+        has_more: true,
+        resync_required: false,
+        resync_reason: None,
+    });
+    harness.poll_events_at_for_test(&ctx, 1.0);
+    assert!(!harness.sync_catchup_pending_for_test());
+    assert_eq!(harness.sse_replay_remaining_for_test(), 3);
+    assert!(drain_cmds()
+        .iter()
+        .all(|c| !matches!(c, DeskCmd::FetchSync { .. })));
+
+    // Deliver page-1 replayed events 11, 12, duplicate 12, then 13
+    for (cur, text) in [(11, "msg 11"), (12, "msg 12"), (12, "dup 12"), (13, "msg 13")] {
+        send_ev(DeskEvent::SseSyncEvent(DeskSyncEvent {
+            cursor: cur,
+            event_type: "message.created".to_string(),
+            conversation_id: "conv_p10".to_string(),
+            account_id: "acc_zalo_10001".to_string(),
+            entity_id: format!("m_{cur}"),
+            created_at_ms: cur * 1000,
+            data: json!({"message_id": format!("m_{cur}"), "content_text": text}),
+            ..Default::default()
+        }));
+    }
+    harness.poll_events_at_for_test(&ctx, 2.0);
+    assert_eq!(harness.sync_cursor_for_test(), Some(13));
+    assert!(harness.sync_catchup_pending_for_test());
+    let cmds_after_p1 = drain_cmds();
+    let fetch_after: Vec<i64> = cmds_after_p1
+        .iter()
+        .filter_map(|c| match c {
+            DeskCmd::FetchSync { query } => Some(query.after_cursor),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fetch_after, vec![13]);
+
+    // Live SSE event 17 arriving while /sync catch-up is pending MUST be suppressed (no cursor jump)
+    send_ev(DeskEvent::SseSyncEvent(DeskSyncEvent {
+        cursor: 17,
+        event_type: "message.created".to_string(),
+        conversation_id: "conv_p10".to_string(),
+        account_id: "acc_zalo_10001".to_string(),
+        entity_id: "m_17".to_string(),
+        created_at_ms: 17000,
+        data: json!({"message_id": "m_17", "content_text": "live 17"}),
+        ..Default::default()
+    }));
+    harness.poll_events_at_for_test(&ctx, 3.0);
+    assert_eq!(harness.sync_cursor_for_test(), Some(13));
+
+    // Deliver /sync catch-up page 14..16 (has_more=false)
+    send_ev(DeskEvent::SyncDeltaLoaded(DeskSyncResponse {
+        ok: true,
+        after_cursor: 13,
+        next_cursor: 16,
+        latest_cursor: 16,
+        filtered: false,
+        has_more: false,
+        resync_required: false,
+        events: vec![14, 15, 16]
+            .into_iter()
+            .map(|cur| DeskSyncEvent {
+                cursor: cur,
+                event_type: "thread.updated".to_string(),
+                conversation_id: "conv_p10".to_string(),
+                account_id: "acc_zalo_10001".to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }));
+    harness.poll_events_at_for_test(&ctx, 4.0);
+    assert_eq!(harness.sync_cursor_for_test(), Some(16));
+    assert!(!harness.sync_catchup_pending_for_test());
+    assert!(drain_cmds()
+        .iter()
+        .any(|c| matches!(c, DeskCmd::SeedSyncCursor { cursor: 16 })));
+
+    // 2. Cut right after init (before any replay frame arrives) -> reconnect cursor stays 16
+    send_ev(DeskEvent::SseSyncConnected {
+        latest_cursor: 25,
+        next_cursor: Some(20),
+        replay_count: 4,
+        has_more: true,
+        resync_required: false,
+        resync_reason: None,
+    });
+    send_ev(DeskEvent::SseDisconnected);
+    harness.poll_events_at_for_test(&ctx, 5.0);
+    assert_eq!(harness.sync_cursor_for_test(), Some(16));
+    assert!(drain_cmds()
+        .iter()
+        .any(|c| matches!(c, DeskCmd::SeedSyncCursor { cursor: 16 })));
+
+    // 3. Cut mid-replay after applying 17 & 18 -> reconnect cursor advances ONLY to 18
+    send_ev(DeskEvent::SseSyncConnected {
+        latest_cursor: 25,
+        next_cursor: Some(20),
+        replay_count: 4,
+        has_more: true,
+        resync_required: false,
+        resync_reason: None,
+    });
+    for cur in [17, 18] {
+        send_ev(DeskEvent::SseSyncEvent(DeskSyncEvent {
+            cursor: cur,
+            event_type: "thread.updated".to_string(),
+            conversation_id: "conv_p10".to_string(),
+            account_id: "acc_zalo_10001".to_string(),
+            ..Default::default()
+        }));
+    }
+    send_ev(DeskEvent::SseDisconnected);
+    harness.poll_events_at_for_test(&ctx, 6.0);
+    assert_eq!(harness.sync_cursor_for_test(), Some(18));
+    assert!(drain_cmds()
+        .iter()
+        .any(|c| matches!(c, DeskCmd::SeedSyncCursor { cursor: 18 })));
+
+    // 4. Empty permission-filtered replay page (replay_count=0, has_more=true, next_cursor=21, latest=25)
+    //    -> immediately fetches /sync starting at 21 without jumping to 25
+    send_ev(DeskEvent::SseSyncConnected {
+        latest_cursor: 25,
+        next_cursor: Some(21),
+        replay_count: 0,
+        has_more: true,
+        resync_required: false,
+        resync_reason: None,
+    });
+    harness.poll_events_at_for_test(&ctx, 7.0);
+    assert!(harness.sync_catchup_pending_for_test());
+    let perm_fetch: Vec<i64> = drain_cmds()
+        .iter()
+        .filter_map(|c| match c {
+            DeskCmd::FetchSync { query } => Some(query.after_cursor),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(perm_fetch, vec![21]);
 }

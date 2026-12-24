@@ -275,6 +275,336 @@ pub fn should_listen(session: &Session) -> bool {
     session.login.is_some() && has_cookie && !session.is_expired_marked()
 }
 
+/// Sanitized health state exposed by managed headless `--api-only` mode on `/api/v1/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedState {
+    Starting,
+    Connected,
+    NeedsQr,
+    WrongUin,
+    Error,
+}
+
+impl ManagedState {
+    /// Wire representation shared with Bridge.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "STARTING",
+            Self::Connected => "CONNECTED",
+            Self::NeedsQr => "NEEDS_QR",
+            Self::WrongUin => "WRONG_UIN",
+            Self::Error => "ERROR",
+        }
+    }
+}
+
+/// Shared state holder for a single managed headless account.
+#[derive(Debug, Clone)]
+pub struct ManagedStatusContext {
+    expected_uin: String,
+    state: Arc<std::sync::RwLock<ManagedState>>,
+}
+
+impl ManagedStatusContext {
+    /// Create a managed status holder pinned to `expected_uin`.
+    pub fn new(expected_uin: String, initial: ManagedState) -> Self {
+        Self {
+            expected_uin,
+            state: Arc::new(std::sync::RwLock::new(initial)),
+        }
+    }
+
+    /// Expected Zalo UIN bound to this managed process.
+    pub fn expected_uin(&self) -> &str {
+        &self.expected_uin
+    }
+
+    /// Current sanitized managed state.
+    pub fn state(&self) -> ManagedState {
+        *self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Update the sanitized managed state.
+    pub fn set_state(&self, next: ManagedState) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = next;
+    }
+}
+
+/// Verify stored session, expected UIN, and optional existing DB owner before listener activation.
+pub fn validate_managed_session(
+    session: &Session,
+    expected_uin: &str,
+    db_path: &str,
+) -> ManagedState {
+    use rusqlite::OptionalExtension;
+
+    if !account_manager::is_safe_uin(expected_uin) {
+        return ManagedState::WrongUin;
+    }
+    let Some(login) = session.login.as_ref() else {
+        return ManagedState::NeedsQr;
+    };
+    if login.uin != expected_uin {
+        return ManagedState::WrongUin;
+    }
+    if !should_listen(session) {
+        return ManagedState::NeedsQr;
+    }
+    if !db_path.is_empty() && std::path::Path::new(db_path).exists() {
+        let mut mismatch = false;
+        let check = crate::store::MessageStore::open_no_migrate_checked(db_path, |conn| {
+            let has_owner_table: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_owner')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_owner_table {
+                let owner: Option<String> = conn
+                    .query_row(
+                        "SELECT account_id FROM profile_owner WHERE id = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if owner.as_deref().is_some_and(|id| id != expected_uin) {
+                    mismatch = true;
+                    anyhow::bail!("Hồ sơ dữ liệu thuộc tài khoản khác");
+                }
+            }
+            let has_storage_meta: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'storage_meta')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_storage_meta {
+                let owner: Option<String> = conn
+                    .query_row(
+                        "SELECT value FROM storage_meta WHERE key = 'owner_uin'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if owner.as_deref().is_some_and(|id| id != expected_uin) {
+                    mismatch = true;
+                    anyhow::bail!("Cơ sở dữ liệu thuộc tài khoản khác");
+                }
+            }
+            Ok(())
+        });
+        if mismatch {
+            return ManagedState::WrongUin;
+        }
+        if check.is_err() {
+            return ManagedState::Error;
+        }
+    }
+    ManagedState::Starting
+}
+
+fn check_managed_session_identity(session: &Session, expected_uin: &str) -> Option<ManagedState> {
+    if !account_manager::is_safe_uin(expected_uin) {
+        return Some(ManagedState::WrongUin);
+    }
+    let Some(login) = session.login.as_ref() else {
+        return Some(ManagedState::NeedsQr);
+    };
+    if login.uin != expected_uin {
+        return Some(ManagedState::WrongUin);
+    }
+    if !should_listen(session) {
+        return Some(ManagedState::NeedsQr);
+    }
+    None
+}
+
+fn apply_managed_link_status(
+    session: &Session,
+    expected_uin: &str,
+    link: &crate::socket::LinkStatus,
+    ctx: &ManagedStatusContext,
+) -> bool {
+    if let Some(invalid) = check_managed_session_identity(session, expected_uin) {
+        ctx.set_state(invalid);
+        return false;
+    }
+    match link {
+        crate::socket::LinkStatus::Online => {
+            ctx.set_state(ManagedState::Connected);
+            true
+        }
+        crate::socket::LinkStatus::Connecting
+        | crate::socket::LinkStatus::Reconnecting { .. } => {
+            ctx.set_state(ManagedState::Starting);
+            true
+        }
+        crate::socket::LinkStatus::AuthRejected { .. } => {
+            ctx.set_state(ManagedState::NeedsQr);
+            false
+        }
+    }
+}
+
+/// Drive managed headless inbound persistence from a passive socket stream for exactly one UIN.
+///
+/// Writes directly to `db_path` (same account DB used by REST), deduplicates replays via SQLite,
+/// and never sends notifications, auto-replies, or outbound frames.
+pub async fn drive_managed_inbound(
+    session: Arc<tokio::sync::Mutex<Session>>,
+    expected_uin: String,
+    db_path: String,
+    ctx: ManagedStatusContext,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<crate::socket::WsEvent>,
+    mut link_status: tokio::sync::watch::Receiver<crate::socket::LinkStatus>,
+) {
+    let initial_ok = {
+        let guard = session.lock().await;
+        let current = link_status.borrow().clone();
+        apply_managed_link_status(&guard, &expected_uin, &current, &ctx)
+    };
+    if !initial_ok {
+        return;
+    }
+
+    let mut known = thread_shells(crate::chat::load_threads_cache_for(&expected_uin));
+    {
+        let guard = session.lock().await;
+        if let Some(cloud_id) = guard
+            .login
+            .as_ref()
+            .map(|l| l.send2me_id.trim())
+            .filter(|id| !id.is_empty() && *id != "0")
+        {
+            if !known.iter().any(|t| t.id == cloud_id) {
+                known.push(Thread {
+                    id: cloud_id.to_owned(),
+                    name: "Cloud của tôi".to_owned(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    loop {
+        tokio::select! {
+            changed = link_status.changed() => {
+                if changed.is_err() {
+                    let final_link = link_status.borrow().clone();
+                    if matches!(final_link, crate::socket::LinkStatus::AuthRejected { .. }) {
+                        ctx.set_state(ManagedState::NeedsQr);
+                    } else if !matches!(ctx.state(), ManagedState::WrongUin | ManagedState::NeedsQr) {
+                        ctx.set_state(ManagedState::Error);
+                    }
+                    break;
+                }
+                let current = link_status.borrow().clone();
+                let keep = {
+                    let guard = session.lock().await;
+                    apply_managed_link_status(&guard, &expected_uin, &current, &ctx)
+                };
+                if !keep {
+                    break;
+                }
+            }
+            maybe_event = events.recv() => {
+                let Some(event) = maybe_event else {
+                    let final_link = link_status.borrow().clone();
+                    if matches!(final_link, crate::socket::LinkStatus::AuthRejected { .. }) {
+                        ctx.set_state(ManagedState::NeedsQr);
+                    } else if !matches!(ctx.state(), ManagedState::WrongUin | ManagedState::NeedsQr) {
+                        ctx.set_state(ManagedState::Error);
+                    }
+                    break;
+                };
+                if !event.is_chat_ish() {
+                    continue;
+                }
+                let invalid = {
+                    let guard = session.lock().await;
+                    check_managed_session_identity(&guard, &expected_uin)
+                };
+                if let Some(bad_state) = invalid {
+                    ctx.set_state(bad_state);
+                    break;
+                }
+                let mut touched = known.clone();
+                crate::chat::merge_previews_for_account(&mut touched, &event.payload, Some(&expected_uin));
+                touched.retain(|t| !t.messages.is_empty());
+                if touched.is_empty() {
+                    continue;
+                }
+                for thread in &touched {
+                    if !known.iter().any(|k| k.id == thread.id) {
+                        let mut shell = thread.clone();
+                        shell.messages.clear();
+                        known.push(shell);
+                    }
+                }
+                let persist_db = db_path.clone();
+                let persist_uin = expected_uin.clone();
+                let write_res = tokio::task::spawn_blocking(move || -> std::result::Result<(), ManagedState> {
+                    crate::chat::with_account_storage_lock(|| {
+                        let mut store = crate::store::MessageStore::open(&persist_db)
+                            .map_err(|_| ManagedState::Error)?;
+                        let _ = store.conn.busy_timeout(Duration::from_secs(DB_BUSY_SECS));
+                        if store.ensure_storage_owner(&persist_uin).is_err() {
+                            return Err(ManagedState::WrongUin);
+                        }
+                        crate::store::persist_received_messages(&mut store, &touched)
+                            .map_err(|_| ManagedState::Error)?;
+                        Ok(())
+                    })
+                })
+                .await;
+                match write_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(ManagedState::WrongUin)) => {
+                        ctx.set_state(ManagedState::WrongUin);
+                        break;
+                    }
+                    Ok(Err(other)) => {
+                        ctx.set_state(other);
+                    }
+                    Err(_) => {
+                        ctx.set_state(ManagedState::Error);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Start one passive inbound listener for a validated managed headless account.
+pub async fn run_managed_inbound(
+    session: Arc<tokio::sync::Mutex<Session>>,
+    expected_uin: String,
+    db_path: String,
+    ctx: ManagedStatusContext,
+) {
+    let snapshot = session.lock().await.clone();
+    let check_uin = expected_uin.clone();
+    let check_db = db_path.clone();
+    let verdict = tokio::task::spawn_blocking(move || {
+        validate_managed_session(&snapshot, &check_uin, &check_db)
+    })
+    .await
+    .unwrap_or(ManagedState::Error);
+    if verdict != ManagedState::Starting {
+        ctx.set_state(verdict);
+        return;
+    }
+    ctx.set_state(ManagedState::Starting);
+    let sess_for_socket = session.lock().await.clone();
+    let (events, link_status) = crate::socket::spawn_passive_with_status(sess_for_socket);
+    drive_managed_inbound(session, expected_uin, db_path, ctx, events, link_status).await;
+}
+
 fn is_fresh(ts: i64, started_ms: i64) -> bool {
     ts <= 0 || crate::clock::normalize_ts_ms(ts) >= started_ms - FRESH_SLACK_MS
 }
