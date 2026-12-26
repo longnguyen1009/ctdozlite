@@ -4,17 +4,21 @@
 use super::*;
 use crate::citilap_bridge::{
     build_bridge_reconcile_action, build_bridge_web_root_url,
-    build_native_zalo_thread_and_messages, build_unified_threads_with_server_filter,
+    build_native_zalo_thread_and_messages, build_read_request_for_conversation,
+    build_unified_threads_with_server_filter, build_visible_read_request,
     can_mutate_crm, check_colleague_composer_soft_lock, collect_live_zalo_push_messages_filtered, collect_recent_zalo_ensure_messages,
-    count_unmatched_native_zalo_unread, exact_bridge_zalo_match, format_colleague_typing_banner, format_unresolved_task_summary,
-    has_enabled_zalo_ctdozlite_connection, is_desk_document_previewable, is_native_zalo_conv_id,
+    count_unmatched_native_zalo_unread, exact_bridge_zalo_match, format_colleague_typing_banner,
+    format_desk_thread_preview, format_unresolved_task_summary,
+    has_enabled_zalo_ctdozlite_connection, is_desk_document_previewable, is_generic_sender_name,
+    is_native_zalo_conv_id,
     is_safe_https_external_url, is_unread_version_acceptable, is_video_thumbnail_url,
     load_persisted_desk_settings_with_source,
     make_native_zalo_conv_id, mark_known_zalo_messages, merge_desk_threads,
     native_zalo_routing_state, normalize_native_zalo_avatar_url, normalize_sender_name,
     parse_desk_document_preview_if_current, parse_native_zalo_conv_id, resolve_desk_file_name,
-    resolve_desk_quote_target_index, resolve_zalo_call_target, sanitize_desk_error_text,
-    sanitize_desk_image_filename, same_bridge_origin, should_use_zalo_relay_mode,
+    resolve_desk_quote_preview, resolve_zalo_call_target, sanitize_desk_error_text,
+    sanitize_desk_image_filename, same_bridge_origin, same_desk_message_sender_identity,
+    should_use_zalo_relay_mode,
     save_persisted_desk_settings_to_path, LoadedDeskSettings,
     unsafe_bridge_url_vietnamese_error, validate_bridge_base_url, BridgeConfig, DeskAccount,
     DeskBootstrap, DeskBoundedLru, DeskBridgeHandle, DeskBulkAssignConflict,
@@ -35,7 +39,11 @@ use crate::citilap_bridge::{
     SendResultEffect, ThreadQuery, UncertainReconcileEffect, DEFAULT_DELTA_OVERLAP,
     DESK_QUICK_EMOJIS, DESK_RUNTIME_AVATAR_CACHE_ENTRIES, MAX_AVATAR_CACHE_RAW_BYTES,
     MAX_BRIDGE_THREAD_CACHE_ENTRIES, MAX_DELTA_CATCHUP_STEPS, MAX_IMAGE_CACHE_ENTRIES,
-    MAX_IMAGE_CACHE_RAW_BYTES, MAX_PENDING_ZALO_PUSH_MESSAGES, next_fallback_poll_secs,
+    MAX_IMAGE_CACHE_RAW_BYTES, next_fallback_poll_secs,
+};
+use crate::zalo_push_queue::{
+    now_epoch_ms, DurableZaloPushQueue, ZaloPushDiagnostic, ZaloPushFailureOutcome,
+    ZaloPushQueueScope, DEFAULT_ZALO_PUSH_BATCH_SIZE,
 };
 use crate::media_resources::RequestGeneration;
 use crate::photo_album_layout::{
@@ -189,12 +197,17 @@ pub(super) struct CitiLapDeskState {
     fallback_poll_fail_streak: u32,
     next_fallback_poll_at: Option<f64>,
     fallback_recovery_refresh_needed: bool,
-    pending_zalo_pushes: std::collections::VecDeque<(String, DeskZaloPushMessage)>,
-    zalo_push_retry_attempts: u8,
+    zalo_push_queue: Option<DurableZaloPushQueue>,
+    in_flight_prior_zalo_queues: HashMap<ZaloPushQueueScope, DurableZaloPushQueue>,
+    zalo_push_queue_root: Option<std::path::PathBuf>,
+    zalo_native_db_path_override: Option<std::path::PathBuf>,
     next_zalo_push_retry_at: Option<f64>,
     messages_initial_load_failed: bool,
     snap_chat_bottom_conv: Option<String>,
     older_scroll_anchor: Option<(String, String)>,
+    chat_at_bottom: HashMap<String, bool>,
+    unseen_while_scrolled_up: HashMap<String, usize>,
+    last_visible_mark_read_key: Option<(String, Option<String>)>,
     image_viewer: Option<DeskImageViewerState>,
     expanded_albums: HashSet<String>,
     doc_viewer: Option<DeskDocViewerState>,
@@ -521,6 +534,33 @@ impl DeskNativeZaloTestHarness {
         msgs: &[crate::citilap_bridge::DeskMessage],
     ) -> Vec<usize> {
         desk_photo_album_run_lengths(msgs)
+    }
+
+    pub fn album_run_lengths_for_peer_for_test(
+        msgs: &[crate::citilap_bridge::DeskMessage],
+        is_group: bool,
+    ) -> Vec<usize> {
+        desk_photo_album_run_lengths_for_peer(msgs, is_group)
+    }
+
+    pub fn messages_cluster_together_for_test(
+        prev: &crate::citilap_bridge::DeskMessage,
+        curr: &crate::citilap_bridge::DeskMessage,
+        is_group: bool,
+    ) -> bool {
+        desk_messages_cluster_together(prev, curr, is_group)
+    }
+
+    pub fn set_chat_at_bottom_for_test(&mut self, conv_id: &str, at_bottom: bool) {
+        self.state.chat_at_bottom.insert(conv_id.to_string(), at_bottom);
+    }
+
+    pub fn unseen_while_scrolled_up_for_test(&self, conv_id: &str) -> usize {
+        self.state
+            .unseen_while_scrolled_up
+            .get(conv_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn is_album_expanded(&self, msg_id: &str) -> bool {
@@ -1020,7 +1060,83 @@ impl DeskNativeZaloTestHarness {
     }
 
     pub fn pending_zalo_push_count(&self) -> usize {
-        self.state.pending_zalo_pushes.len()
+        self.state
+            .zalo_push_queue
+            .as_ref()
+            .map_or(0, DurableZaloPushQueue::pending_count)
+    }
+
+    pub fn set_zalo_push_queue_root_for_test(&mut self, root: std::path::PathBuf) {
+        self.state.zalo_push_queue_root = Some(root);
+        self.state.zalo_push_queue = None;
+        self.state.ensure_zalo_push_queue_for_active_scope();
+    }
+
+    pub fn set_zalo_native_db_path_for_test(&mut self, db_path: std::path::PathBuf) {
+        self.state.zalo_native_db_path_override = Some(db_path);
+    }
+
+    pub fn durable_zalo_unacked_count(&self) -> usize {
+        self.state
+            .zalo_push_queue
+            .as_ref()
+            .map_or(0, DurableZaloPushQueue::total_unacked_count)
+    }
+
+    pub fn durable_zalo_in_flight_count(&self) -> usize {
+        self.state
+            .zalo_push_queue
+            .as_ref()
+            .map_or(0, DurableZaloPushQueue::in_flight_count)
+    }
+
+    pub fn durable_zalo_quarantined_count(&self) -> usize {
+        self.state
+            .zalo_push_queue
+            .as_ref()
+            .map_or(0, DurableZaloPushQueue::quarantined_count)
+    }
+
+    pub fn zalo_push_diagnostics(&self) -> Vec<ZaloPushDiagnostic> {
+        self.state
+            .zalo_push_queue
+            .as_ref()
+            .map_or_else(Vec::new, DurableZaloPushQueue::diagnostics)
+    }
+
+    pub fn is_zalo_push_paused_for_auth(&self) -> bool {
+        self.state
+            .zalo_push_queue
+            .as_ref()
+            .is_some_and(DurableZaloPushQueue::is_paused_for_auth)
+    }
+
+    pub fn next_zalo_push_retry_at_for_test(&self) -> Option<f64> {
+        self.state.next_zalo_push_retry_at
+    }
+
+    pub fn flush_zalo_push_queue_for_test(&mut self) {
+        self.state.flush_pending_zalo_pushes();
+    }
+
+    pub fn ensure_zalo_push_queue_for_uin_for_test(&mut self, uin: &str) {
+        let _ = self.state.ensure_zalo_push_queue_for_uin(uin);
+    }
+
+    pub fn in_flight_prior_zalo_queues_len_for_test(&self) -> usize {
+        self.state.in_flight_prior_zalo_queues.len()
+    }
+
+    pub fn active_conv_marked_unread_manually(&self) -> Option<bool> {
+        self.state
+            .safety
+            .active_conv
+            .as_ref()
+            .map(|c| c.marked_unread_manually)
+    }
+
+    pub fn poll_events_for_test(&mut self, ctx: &egui::Context, now_secs: f64) {
+        self.state.poll_events(ctx, now_secs);
     }
 
     pub fn pending_uncertain_request_id(&self, conv_id: &str) -> Option<String> {
@@ -1080,6 +1196,10 @@ impl CitiLapDeskState {
         } = loaded;
         let (local_evt_tx, local_evt_rx) = channel();
         let local_cache = DeskLocalCacheStore::default_store();
+        let zalo_push_queue_root = path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(|p| p.join("desk_zalo_push_queue"));
         let state = Self {
             mode: DeskWorkspaceMode::Omnichannel,
             remember_token: cfg!(windows) && !token_from_ambient && !cfg.api_token.is_empty(),
@@ -1199,12 +1319,17 @@ impl CitiLapDeskState {
             fallback_poll_fail_streak: 0,
             next_fallback_poll_at: None,
             fallback_recovery_refresh_needed: false,
-            pending_zalo_pushes: std::collections::VecDeque::new(),
-            zalo_push_retry_attempts: 0,
+            zalo_push_queue: None,
+            in_flight_prior_zalo_queues: HashMap::new(),
+            zalo_push_queue_root,
+            zalo_native_db_path_override: None,
             next_zalo_push_retry_at: None,
             messages_initial_load_failed: false,
             snap_chat_bottom_conv: None,
             older_scroll_anchor: None,
+            chat_at_bottom: HashMap::new(),
+            unseen_while_scrolled_up: HashMap::new(),
+            last_visible_mark_read_key: None,
             image_viewer: None,
             expanded_albums: HashSet::new(),
             doc_viewer: None,
@@ -1361,7 +1486,7 @@ impl CitiLapDeskState {
             &self.accounts,
             self.safety.stop_all,
             &q,
-            self.bridge_threads_match_current_query,
+            self.bridge_threads_match_current_query && self.safety.connected,
         );
     }
 
@@ -1507,14 +1632,19 @@ impl CitiLapDeskState {
             self.auto_bind_in_flight_uins.clear();
             self.auto_bind_conflict_errors.clear();
             self.pending_send_after_ensure = None;
-            self.pending_zalo_pushes.clear();
-            self.zalo_push_retry_attempts = 0;
+            if let Some(prev_q) = self.zalo_push_queue.take() {
+                if prev_q.in_flight_count() > 0 {
+                    self.in_flight_prior_zalo_queues
+                        .insert(prev_q.scope().clone(), prev_q);
+                }
+            }
             self.next_zalo_push_retry_at = None;
             self.native_zalo = if snapshot.logged_in && !next_uin.is_empty() {
                 snapshot
             } else {
                 NativeZaloSnapshot::default()
             };
+            self.ensure_zalo_push_queue_for_active_scope();
             if self
                 .safety
                 .selected_conv_id
@@ -1525,9 +1655,11 @@ impl CitiLapDeskState {
             }
             self.rebuild_unified_threads();
             self.maybe_dispatch_auto_bind_zalo();
+            self.flush_pending_zalo_pushes();
             return;
         }
         self.native_zalo = snapshot;
+        self.ensure_zalo_push_queue_for_active_scope();
         self.rebuild_unified_threads();
         self.maybe_dispatch_auto_bind_zalo();
         if let Some(sel_id) = self.safety.selected_conv_id.clone() {
@@ -1556,7 +1688,7 @@ impl CitiLapDeskState {
     }
 
     fn dispatch_fetch_threads(&mut self, filters_changed: bool) {
-        if filters_changed {
+        if filters_changed && !self.safety.connected {
             self.bridge_threads_match_current_query = false;
         }
         self.rebuild_unified_threads();
@@ -1773,26 +1905,85 @@ impl CitiLapDeskState {
         }
     }
 
+    fn native_db_path_for_uin(&self, uin: &str) -> Option<std::path::PathBuf> {
+        if let Some(override_path) = self.zalo_native_db_path_override.as_ref() {
+            return Some(override_path.clone());
+        }
+        if self.zalo_push_queue_root.is_some() && !uin.trim().is_empty() {
+            return Some(std::path::PathBuf::from(
+                crate::store::db_path_for_account(uin.trim()),
+            ));
+        }
+        None
+    }
+
+    fn active_zalo_uin(&self) -> Option<String> {
+        if self.native_zalo.logged_in {
+            let clean = self.native_zalo.user_uin.trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+        None
+    }
+
+    fn ensure_zalo_push_queue_for_uin(&mut self, uin: &str) -> Option<&mut DurableZaloPushQueue> {
+        let scope = ZaloPushQueueScope::from_validated(&self.cfg.base_url, uin)?;
+        let needs_open = self
+            .zalo_push_queue
+            .as_ref()
+            .is_none_or(|q| q.scope() != &scope);
+        if needs_open {
+            if let Some(prev_q) = self.zalo_push_queue.take() {
+                if prev_q.in_flight_count() > 0 {
+                    self.in_flight_prior_zalo_queues
+                        .insert(prev_q.scope().clone(), prev_q);
+                }
+            }
+            let restored = self
+                .in_flight_prior_zalo_queues
+                .remove(&scope)
+                .unwrap_or_else(|| {
+                    DurableZaloPushQueue::open_scoped(self.zalo_push_queue_root.as_deref(), scope)
+                });
+            self.zalo_push_queue = Some(restored);
+        }
+        self.zalo_push_queue.as_mut()
+    }
+
+    fn ensure_zalo_push_queue_for_active_scope(&mut self) {
+        if let Some(uin) = self.active_zalo_uin() {
+            let _ = self.ensure_zalo_push_queue_for_uin(&uin);
+        } else {
+            if let Some(prev_q) = self.zalo_push_queue.take() {
+                if prev_q.in_flight_count() > 0 {
+                    self.in_flight_prior_zalo_queues
+                        .insert(prev_q.scope().clone(), prev_q);
+                }
+            }
+        }
+    }
+
+    fn reset_zalo_push_retry_and_flush(&mut self) {
+        self.ensure_zalo_push_queue_for_active_scope();
+        if let Some(q) = self.zalo_push_queue.as_mut() {
+            q.reset_retry_budget();
+        }
+        self.next_zalo_push_retry_at = None;
+        self.flush_pending_zalo_pushes();
+    }
+
     fn queue_pending_zalo_pushes(&mut self, uin: &str, messages: Vec<DeskZaloPushMessage>) {
         let clean_uin = uin.trim();
         if clean_uin.is_empty() || messages.is_empty() {
             return;
         }
-        let mut seen: HashSet<(String, String, String)> = self
-            .pending_zalo_pushes
-            .iter()
-            .map(|(u, m)| (u.clone(), m.thread_id.clone(), m.msg_id.clone()))
-            .collect();
-        for msg in messages {
-            let key = (clean_uin.to_string(), msg.thread_id.clone(), msg.msg_id.clone());
-            if seen.insert(key) {
-                self.pending_zalo_pushes.push_back((clean_uin.to_string(), msg));
-            }
+        if self.active_zalo_uin().as_deref() != Some(clean_uin) {
+            return;
         }
-        while self.pending_zalo_pushes.len() > MAX_PENDING_ZALO_PUSH_MESSAGES {
-            if let Some((u, m)) = self.pending_zalo_pushes.pop_front() {
-                seen.remove(&(u, m.thread_id, m.msg_id));
-            }
+        let db_path = self.native_db_path_for_uin(clean_uin);
+        if let Some(queue) = self.ensure_zalo_push_queue_for_uin(clean_uin) {
+            let _ = queue.enqueue_messages(messages, db_path.as_deref());
         }
     }
 
@@ -1800,39 +1991,55 @@ impl CitiLapDeskState {
         if !self.safety.connected
             || !self.safety.bootstrap_loaded
             || self.cfg.api_token.trim().is_empty()
-            || self.pending_zalo_pushes.is_empty()
         {
             return;
         }
-        let Some(h) = &self.handle else {
+        if self.handle.is_none() {
+            return;
+        }
+        let Some(active_uin) = self.active_zalo_uin() else {
             return;
         };
-        let drained: Vec<(String, DeskZaloPushMessage)> =
-            self.pending_zalo_pushes.drain(..).collect();
-        let mut order: Vec<String> = Vec::new();
-        let mut by_uin: HashMap<String, Vec<DeskZaloPushMessage>> = HashMap::new();
-        for (uin, msg) in drained {
-            if !by_uin.contains_key(&uin) {
-                order.push(uin.clone());
-            }
-            by_uin.entry(uin).or_default().push(msg);
+        let _ = self.ensure_zalo_push_queue_for_uin(&active_uin);
+        let Some(scope) = self.zalo_push_queue.as_ref().map(|q| q.scope().clone()) else {
+            return;
+        };
+        if scope.account_uin != active_uin {
+            return;
         }
-        let mut requeue: Vec<(String, Vec<DeskZaloPushMessage>)> = Vec::new();
-        for uin in order {
-            if let Some(messages) = by_uin.remove(&uin) {
-                if h.cmd_tx
-                    .send(DeskCmd::PushZaloEvents {
-                        uin: uin.clone(),
-                        messages: messages.clone(),
-                    })
-                    .is_err()
-                {
-                    requeue.push((uin, messages));
-                }
-            }
+        if !self
+            .zalo_push_queue
+            .as_ref()
+            .is_some_and(|q| q.matches_scope(&self.cfg.base_url, &scope.account_uin))
+        {
+            return;
         }
-        for (uin, messages) in requeue {
-            self.queue_pending_zalo_pushes(&uin, messages);
+        let db_path = self.native_db_path_for_uin(&scope.account_uin);
+        let batch = {
+            let Some(queue) = self.zalo_push_queue.as_mut() else {
+                return;
+            };
+            queue.take_next_batch(
+                now_epoch_ms(),
+                DEFAULT_ZALO_PUSH_BATCH_SIZE,
+                db_path.as_deref(),
+            )
+        };
+        let Some(batch) = batch else {
+            return;
+        };
+        let sent = self.handle.as_ref().is_some_and(|h| {
+            h.cmd_tx
+                .send(DeskCmd::PushZaloEvents {
+                    uin: scope.account_uin.clone(),
+                    messages: batch.messages,
+                })
+                .is_ok()
+        });
+        if !sent {
+            if let Some(queue) = self.zalo_push_queue.as_mut() {
+                queue.rollback_in_flight_to_pending();
+            }
         }
     }
 
@@ -1871,6 +2078,7 @@ impl CitiLapDeskState {
         self.quote_jump = None;
         self.older_scroll_anchor = None;
         self.snap_chat_bottom_conv = None;
+        self.last_visible_mark_read_key = None;
         self.emoji_popover_open = false;
         self.attach_menu_open = false;
         self.pending_cancel_task_confirm = None;
@@ -1898,6 +2106,9 @@ impl CitiLapDeskState {
             self.quote_jump = None;
             self.older_scroll_anchor = None;
             self.snap_chat_bottom_conv = Some(cid.clone());
+            self.chat_at_bottom.insert(cid.clone(), true);
+            self.unseen_while_scrolled_up.remove(&cid);
+            self.last_visible_mark_read_key = None;
             self.emoji_popover_open = false;
             self.attach_menu_open = false;
             self.pending_cancel_task_confirm = None;
@@ -2093,9 +2304,10 @@ impl CitiLapDeskState {
         self.fallback_poll_fail_streak = 0;
         self.next_fallback_poll_at = None;
         self.fallback_recovery_refresh_needed = false;
-        self.pending_zalo_pushes.clear();
-        self.zalo_push_retry_attempts = 0;
+        self.zalo_push_queue = None;
+        self.in_flight_prior_zalo_queues.clear();
         self.next_zalo_push_retry_at = None;
+        self.ensure_zalo_push_queue_for_active_scope();
         self.messages_initial_load_failed = false;
         self.snap_chat_bottom_conv = None;
         self.older_scroll_anchor = None;
@@ -2214,12 +2426,13 @@ impl CitiLapDeskState {
         existing_threads: &[Thread],
         hidden_ids: &HashSet<String>,
     ) {
-        if uin.trim().is_empty() {
+        let clean_uin = uin.trim();
+        if clean_uin.is_empty() || self.active_zalo_uin().as_deref() != Some(clean_uin) {
             return;
         }
         let messages = collect_live_zalo_push_messages_filtered(
             &mut self.zalo_dedup,
-            uin,
+            clean_uin,
             updates,
             existing_threads,
             hidden_ids,
@@ -2227,26 +2440,15 @@ impl CitiLapDeskState {
         if messages.is_empty() {
             return;
         }
+        self.queue_pending_zalo_pushes(clean_uin, messages);
         if self.cfg.api_token.trim().is_empty() {
-            self.queue_pending_zalo_pushes(uin, messages);
             return;
         }
         self.ensure_started(ctx);
         if !self.safety.connected || !self.safety.bootstrap_loaded {
-            self.queue_pending_zalo_pushes(uin, messages);
             return;
         }
-        let sent = self.handle.as_ref().is_some_and(|h| {
-            h.cmd_tx
-                .send(DeskCmd::PushZaloEvents {
-                    uin: uin.trim().to_string(),
-                    messages: messages.clone(),
-                })
-                .is_ok()
-        });
-        if !sent {
-            self.queue_pending_zalo_pushes(uin, messages);
-        }
+        self.flush_pending_zalo_pushes();
     }
 
     fn poll_events(&mut self, ctx: &egui::Context, now_secs: f64) {
@@ -2303,18 +2505,43 @@ impl CitiLapDeskState {
         for ev in pending {
             self.apply_desk_event_envelope(ctx, ev);
         }
-        if !self.pending_zalo_pushes.is_empty()
+        if self
+            .zalo_push_queue
+            .as_ref()
+            .is_some_and(|q| {
+                q.pending_count() > 0
+                    && q.in_flight_count() == 0
+                    && !q.is_paused_for_auth()
+                    && !q.is_retry_exhausted()
+            })
             && self.safety.connected
             && self.safety.bootstrap_loaded
             && !self.cfg.api_token.trim().is_empty()
         {
-            if let Some(due) = self.next_zalo_push_retry_at {
-                if now_secs >= due {
+            let should_try_flush = match self.next_zalo_push_retry_at {
+                Some(due) if now_secs >= due => {
                     self.next_zalo_push_retry_at = None;
-                    self.flush_pending_zalo_pushes();
-                } else {
+                    true
+                }
+                Some(due) => {
                     ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                        (due - now_secs).clamp(0.25, 30.0),
+                        (due - now_secs).clamp(0.1, 30.0),
+                    ));
+                    false
+                }
+                None => true,
+            };
+            if should_try_flush {
+                self.flush_pending_zalo_pushes();
+                if let Some(remaining) = self
+                    .zalo_push_queue
+                    .as_ref()
+                    .and_then(|q| q.next_retry_delay_secs(now_epoch_ms()))
+                {
+                    let wait = remaining.clamp(0.1, 60.0);
+                    self.next_zalo_push_retry_at = Some(now_secs + wait);
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                        wait.clamp(0.1, 30.0),
                     ));
                 }
             }
@@ -2581,9 +2808,7 @@ impl CitiLapDeskState {
                         let _ = h.cmd_tx.send(DeskCmd::Bootstrap);
                     }
                     self.dispatch_fetch_threads(false);
-                    self.zalo_push_retry_attempts = 0;
-                    self.next_zalo_push_retry_at = None;
-                    self.flush_pending_zalo_pushes();
+                    self.reset_zalo_push_retry_and_flush();
                 }
                 DeskEvent::ZaloOutboundRelayLeased(task) => {
                     self.pending_zalo_actions
@@ -2625,40 +2850,106 @@ impl CitiLapDeskState {
                         self.set_error(msg);
                     }
                 }
-                DeskEvent::ZaloEventsPushed { uin, .. } => {
-                    if self.native_zalo.logged_in
-                        && self.native_zalo.user_uin.trim() == uin.trim()
-                    {
-                        self.zalo_push_retry_attempts = 0;
+                DeskEvent::ZaloEventsPushed { uin, count } => {
+                    let clean_uin = uin.trim();
+                    if self.active_zalo_uin().as_deref() == Some(clean_uin) {
+                        if let Some(q) = self.zalo_push_queue.as_mut() {
+                            if q.matches_scope(&self.cfg.base_url, clean_uin) {
+                                q.ack_in_flight(count);
+                            }
+                        }
                         self.next_zalo_push_retry_at = None;
+                        self.flush_pending_zalo_pushes();
+                    } else if let Some(scope) =
+                        ZaloPushQueueScope::from_validated(&self.cfg.base_url, clean_uin)
+                    {
+                        if let Some(mut prior_q) = self.in_flight_prior_zalo_queues.remove(&scope) {
+                            prior_q.ack_in_flight(count);
+                        }
                     }
                 }
                 DeskEvent::ZaloEventsPushFailed {
                     uin,
                     messages,
                     retryable,
+                    status_code,
+                    error_code,
                 } => {
-                    if !self.native_zalo.logged_in
-                        || self.native_zalo.user_uin.trim() != uin.trim()
-                    {
+                    let clean_uin = uin.trim();
+                    let db_path = self.native_db_path_for_uin(clean_uin);
+                    let default_code = if retryable {
+                        "PUSH_RETRYABLE"
+                    } else {
+                        "PUSH_INVALID_PAYLOAD"
+                    };
+                    let eff_code = error_code
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(default_code);
+
+                    if self.active_zalo_uin().as_deref() != Some(clean_uin) {
+                        if let Some(scope) =
+                            ZaloPushQueueScope::from_validated(&self.cfg.base_url, clean_uin)
+                        {
+                            if let Some(mut prior_q) =
+                                self.in_flight_prior_zalo_queues.remove(&scope)
+                            {
+                                let _ = prior_q.handle_batch_failure(
+                                    now_epoch_ms(),
+                                    retryable,
+                                    status_code,
+                                    eff_code,
+                                    &messages,
+                                    db_path.as_deref(),
+                                );
+                            }
+                        }
                         return;
                     }
-                    if retryable && self.zalo_push_retry_attempts < 5 {
-                        let attempt = self.zalo_push_retry_attempts;
-                        self.zalo_push_retry_attempts =
-                            self.zalo_push_retry_attempts.saturating_add(1);
-                        self.queue_pending_zalo_pushes(&uin, messages);
-                        let delay = next_fallback_poll_secs(false, u32::from(attempt));
-                        self.next_zalo_push_retry_at = Some(ctx.input(|i| i.time) + delay);
-                    } else if !retryable {
-                        self.set_error(
-                            "Bridge từ chối gói tin đồng bộ Zalo không hợp lệ.".to_string(),
-                        );
-                    } else {
-                        self.set_error(
-                            "Chưa đẩy được tin nhắn Zalo trực tiếp lên Bridge sau nhiều lần thử."
-                                .to_string(),
-                        );
+
+                    let outcome = self.ensure_zalo_push_queue_for_uin(clean_uin).map(|q| {
+                        q.handle_batch_failure(
+                            now_epoch_ms(),
+                            retryable,
+                            status_code,
+                            eff_code,
+                            &messages,
+                            db_path.as_deref(),
+                        )
+                    });
+                    match outcome {
+                        Some(ZaloPushFailureOutcome::Bisecting { .. }) => {
+                            self.next_zalo_push_retry_at = None;
+                            self.flush_pending_zalo_pushes();
+                        }
+                        Some(ZaloPushFailureOutcome::QuarantinedInvalid { .. }) => {
+                            self.set_error(
+                                "Bridge từ chối gói tin đồng bộ Zalo không hợp lệ.".to_string(),
+                            );
+                            self.next_zalo_push_retry_at = None;
+                            self.flush_pending_zalo_pushes();
+                        }
+                        Some(ZaloPushFailureOutcome::ScheduledRetry { delay_secs, .. }) => {
+                            self.next_zalo_push_retry_at =
+                                Some(ctx.input(|i| i.time) + delay_secs);
+                        }
+                        Some(ZaloPushFailureOutcome::RetryBudgetExhausted) => {
+                            self.next_zalo_push_retry_at = None;
+                            self.set_error(
+                                "Chưa đẩy được tin nhắn Zalo trực tiếp lên Bridge sau nhiều lần thử."
+                                    .to_string(),
+                            );
+                        }
+                        Some(ZaloPushFailureOutcome::PausedForAuth) => {
+                            self.next_zalo_push_retry_at = None;
+                            self.set_error(
+                                "Tạm dừng đẩy tin Zalo do phiên Bridge cần xác thực lại."
+                                    .to_string(),
+                            );
+                        }
+                        None => {
+                            self.next_zalo_push_retry_at = None;
+                        }
                     }
                 }
                 DeskEvent::UncertainTaskResolved {
@@ -2877,9 +3168,7 @@ impl CitiLapDeskState {
                     {
                         self.dispatch_full_resync();
                     }
-                    self.zalo_push_retry_attempts = 0;
-                    self.next_zalo_push_retry_at = None;
-                    self.flush_pending_zalo_pushes();
+                    self.reset_zalo_push_retry_and_flush();
                 }
                 DeskEvent::SseSyncConnected {
                     latest_cursor,
@@ -2954,9 +3243,7 @@ impl CitiLapDeskState {
                             }
                         }
                     }
-                    self.zalo_push_retry_attempts = 0;
-                    self.next_zalo_push_retry_at = None;
-                    self.flush_pending_zalo_pushes();
+                    self.reset_zalo_push_retry_and_flush();
                 }
                 DeskEvent::SseSyncEvent(ev) => {
                     self.sse_connected = true;
@@ -2966,8 +3253,29 @@ impl CitiLapDeskState {
                     self.next_zalo_relay_poll_at = None;
                     if !self.sync_catchup_pending {
                         let conv_id = ev.conversation_id.clone();
+                        let prev_active_len = self.safety.active_messages.len();
+                        let active_matches_before = self
+                            .safety
+                            .active_conv
+                            .as_ref()
+                            .is_some_and(|c| c.id == conv_id);
                         let effect = self.safety.apply_sync_event(&ev, &mut self.bridge_threads);
                         if !effect.duplicate_cursor {
+                            if ev.event_type == "message.created"
+                                && active_matches_before
+                                && self.safety.active_messages.len() > prev_active_len
+                                && !self.chat_at_bottom.get(&conv_id).copied().unwrap_or(true)
+                            {
+                                let added = self
+                                    .safety
+                                    .active_messages
+                                    .len()
+                                    .saturating_sub(prev_active_len);
+                                *self
+                                    .unseen_while_scrolled_up
+                                    .entry(conv_id.clone())
+                                    .or_insert(0) += added;
+                            }
                             self.mirror_bridge_thread_cache(&conv_id);
                             self.rebuild_unified_threads();
                             if effect.refresh_bootstrap {
@@ -3165,9 +3473,7 @@ impl CitiLapDeskState {
                             self.dispatch_fetch_threads(false);
                             self.dispatch_refresh_active_messages();
                         }
-                        self.zalo_push_retry_attempts = 0;
-                        self.next_zalo_push_retry_at = None;
-                        self.flush_pending_zalo_pushes();
+                        self.reset_zalo_push_retry_and_flush();
                         if let Some(sel_id) = self.safety.selected_conv_id.clone() {
                             if let Some((uin, tid)) = parse_native_zalo_conv_id(&sel_id) {
                                 if self.native_zalo.logged_in
@@ -3336,6 +3642,7 @@ impl CitiLapDeskState {
                         .and_then(|c| c.context_version);
                     let is_initial = matches!(mode, DeskMessagesFetchMode::Initial);
                     let is_older = matches!(mode, DeskMessagesFetchMode::Older { .. });
+                    let prev_msg_len = self.safety.active_messages.len();
                     if let MessagesLoadedEffect::Applied {
                         detail,
                         mark_read,
@@ -3345,6 +3652,25 @@ impl CitiLapDeskState {
                         .apply_messages_loaded_with_mode(request_seq, &mode, *detail)
                     {
                         self.messages_initial_load_failed = false;
+                        if !is_initial
+                            && !is_older
+                            && self.safety.active_messages.len() > prev_msg_len
+                            && !self
+                                .chat_at_bottom
+                                .get(&detail.conversation.id)
+                                .copied()
+                                .unwrap_or(true)
+                        {
+                            let added = self
+                                .safety
+                                .active_messages
+                                .len()
+                                .saturating_sub(prev_msg_len);
+                            *self
+                                .unseen_while_scrolled_up
+                                .entry(detail.conversation.id.clone())
+                                .or_insert(0) += added;
+                        }
                         if !is_older {
                             if let (Some(cache), Some(scope), Some(active_c)) = (
                                 &self.local_cache,
@@ -3392,6 +3718,7 @@ impl CitiLapDeskState {
                             row.lead_outcome = detail.conversation.lead_outcome.clone();
                             row.is_unread = detail.conversation.is_unread;
                             row.unread_count = detail.conversation.unread_count;
+                            row.marked_unread_manually = detail.conversation.marked_unread_manually;
                             row.has_unresolved_send = detail.conversation.has_unresolved_send;
                             row.previous_send_uncertain =
                                 detail.conversation.previous_send_uncertain;
@@ -3406,6 +3733,8 @@ impl CitiLapDeskState {
                             cached.lead_outcome = detail.conversation.lead_outcome.clone();
                             cached.is_unread = detail.conversation.is_unread;
                             cached.unread_count = detail.conversation.unread_count;
+                            cached.marked_unread_manually =
+                                detail.conversation.marked_unread_manually;
                             cached.has_unresolved_send = detail.conversation.has_unresolved_send;
                             cached.previous_send_uncertain =
                                 detail.conversation.previous_send_uncertain;
@@ -3427,9 +3756,29 @@ impl CitiLapDeskState {
                             }
                             None => {}
                         }
-                        if let Some(read_req) = mark_read {
-                            if let Some(h) = &self.handle {
-                                let _ = h.cmd_tx.send(DeskCmd::MarkRead(read_req));
+                        if mark_read.is_some() {
+                            let window_focused = ctx.input(|i| i.focused);
+                            let at_bottom = self
+                                .chat_at_bottom
+                                .get(&detail.conversation.id)
+                                .copied()
+                                .unwrap_or(true);
+                            if let Some(visible_req) = build_visible_read_request(
+                                &detail.conversation,
+                                &self.safety.active_messages,
+                                window_focused,
+                                at_bottom,
+                            ) {
+                                let key = (
+                                    detail.conversation.id.clone(),
+                                    visible_req.last_seen_message_id.clone(),
+                                );
+                                if self.last_visible_mark_read_key.as_ref() != Some(&key) {
+                                    if let Some(h) = &self.handle {
+                                        self.last_visible_mark_read_key = Some(key);
+                                        let _ = h.cmd_tx.send(DeskCmd::MarkRead(visible_req));
+                                    }
+                                }
                             }
                         }
                         if detail.delta
@@ -3487,6 +3836,8 @@ impl CitiLapDeskState {
                             ) {
                                 row.is_unread = res.is_unread.unwrap_or(false);
                                 row.unread_count = res.unread_count.unwrap_or(0);
+                                row.marked_unread_manually =
+                                    res.marked_unread_manually.unwrap_or(false);
                                 if res.unread_version.is_some() {
                                     row.unread_version = res.unread_version.clone();
                                 }
@@ -3501,6 +3852,8 @@ impl CitiLapDeskState {
                             ) {
                                 cached.is_unread = res.is_unread.unwrap_or(false);
                                 cached.unread_count = res.unread_count.unwrap_or(0);
+                                cached.marked_unread_manually =
+                                    res.marked_unread_manually.unwrap_or(false);
                                 if res.unread_version.is_some() {
                                     cached.unread_version = res.unread_version.clone();
                                 }
@@ -3523,6 +3876,7 @@ impl CitiLapDeskState {
                     if res.ok && !res.conflict {
                         let unread = res.is_unread.unwrap_or(true);
                         let count = res.unread_count.unwrap_or(1);
+                        let marked_manual = res.marked_unread_manually.unwrap_or(true);
                         if let Some(conv) = self
                             .safety
                             .active_conv
@@ -3535,6 +3889,7 @@ impl CitiLapDeskState {
                             ) {
                                 conv.is_unread = unread;
                                 conv.unread_count = count;
+                                conv.marked_unread_manually = marked_manual;
                                 if res.unread_version.is_some() {
                                     conv.unread_version = res.unread_version.clone();
                                 }
@@ -3549,10 +3904,18 @@ impl CitiLapDeskState {
                             ) {
                                 row.is_unread = unread;
                                 row.unread_count = count;
+                                row.marked_unread_manually = marked_manual;
                                 if res.unread_version.is_some() {
                                     row.unread_version = res.unread_version.clone();
                                 }
                             }
+                        }
+                        if self
+                            .last_visible_mark_read_key
+                            .as_ref()
+                            .is_some_and(|(cid, _)| cid == &res.conv_id)
+                        {
+                            self.last_visible_mark_read_key = None;
                         }
                         self.mirror_bridge_thread_cache(&res.conv_id);
                         self.rebuild_unified_threads();
@@ -4333,6 +4696,9 @@ impl CitiLapDeskState {
     pub(super) fn total_unread(&self) -> Option<usize> {
         if self.mode != DeskWorkspaceMode::Omnichannel {
             return None;
+        }
+        if self.safety.bootstrap_loaded && self.safety.connected {
+            return Some(self.who_counts.unread);
         }
         let native_unread =
             count_unmatched_native_zalo_unread(&self.bridge_threads, &self.native_zalo, &self.connections);
@@ -6371,9 +6737,9 @@ impl CitiLapDeskState {
                 });
         }
 
-        ui.add_space(7.0);
+        ui.add_space(4.0);
 
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
         ui.horizontal_wrapped(|ui| {
             for (code, label, dot) in [
                 ("", "Tất cả", None),
@@ -6404,7 +6770,7 @@ impl CitiLapDeskState {
             }
         });
 
-        ui.add_space(7.0);
+        ui.add_space(4.0);
 
         let queue_items: [(&str, String, Color32); 4] = [
             ("", "Tất cả".to_string(), pal.primary),
@@ -6425,7 +6791,7 @@ impl CitiLapDeskState {
             ),
         ];
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
             for (code, label, accent) in &queue_items {
                 let active = self.who_filter == *code;
                 if filter_pill_button(ui, label, active, *accent, pal, None).clicked() {
@@ -6433,21 +6799,22 @@ impl CitiLapDeskState {
                     query_changed = true;
                 }
             }
-            let has_secondary = !self.account_filter.is_empty()
-                || !self.peer_filter.is_empty()
-                || !self.handoff_filter.is_empty()
-                || !self.outcome_filter.is_empty();
+            let secondary_count = usize::from(!self.account_filter.is_empty())
+                + usize::from(!self.peer_filter.is_empty())
+                + usize::from(!self.handoff_filter.is_empty())
+                + usize::from(!self.outcome_filter.is_empty());
+            let has_secondary = secondary_count > 0;
             if ui.available_width() < 520.0 {
                 let toggle_lbl = if self.show_more_filters {
-                    "Ẩn lọc"
+                    "Ẩn lọc".to_string()
                 } else if has_secondary {
-                    "Lọc thêm •"
+                    format!("Lọc ({secondary_count})")
                 } else {
-                    "Lọc thêm"
+                    "Lọc thêm".to_string()
                 };
                 if filter_pill_button(
                     ui,
-                    toggle_lbl,
+                    &toggle_lbl,
                     self.show_more_filters || has_secondary,
                     pal.primary,
                     pal,
@@ -7046,15 +7413,7 @@ impl CitiLapDeskState {
                     );
 
                     let line2_y = row_rect.top() + 38.0;
-                    let preview_raw = if t.last_message_text.trim().is_empty() {
-                        "(Chưa có nội dung)"
-                    } else {
-                        t.last_message_text.trim()
-                    };
-                    let origin = match t.last_sender_origin.as_str() {
-                        "CUSTOMER" | "" => "", "AI" => "AI · ", _ => "Sale · ",
-                    };
-                    let preview_one_line = format!("{origin}{}", preview_raw.replace(['\r', '\n'], " "));
+                    let preview_one_line = format_desk_thread_preview(t);
                     let preview_color = if t.is_unread {
                         pal.text_primary.gamma_multiply(0.85)
                     } else {
@@ -8077,6 +8436,89 @@ impl CitiLapDeskState {
                             });
                     });
                 });
+                if !is_native_zalo_conv_id(&conv.id) {
+                    let mut quick_toggle_tag: Option<(DeskTag, bool)> = None;
+                    let mut quick_mark_read = false;
+                    let mut quick_refresh = false;
+                    let can_tag = can_mutate_crm(&conv.id)
+                        && self.safety.connected
+                        && self
+                            .current_user
+                            .as_ref()
+                            .is_none_or(|u| u.has_permission("tag"));
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                        for tag in self.tags.iter().take(4) {
+                            let tc = parse_hex_color(&tag.color).unwrap_or(pal.primary_hover);
+                            paint_mini_badge(ui, &truncate_chars(&tag.label, 14), tc, pal);
+                        }
+                        if can_tag && !self.preset_tags.is_empty() {
+                            ui.menu_button(
+                                RichText::new("+ Tag").color(pal.primary_hover).size(10.8),
+                                |ui| {
+                                    ui.set_min_width(140.0);
+                                    for pt in &self.preset_tags {
+                                        let has_tag = self.tags.iter().any(|t| t.key == pt.key);
+                                        let lbl = if has_tag {
+                                            format!("✓ {}", pt.label)
+                                        } else {
+                                            pt.label.clone()
+                                        };
+                                        if ui.button(lbl).clicked() {
+                                            quick_toggle_tag = Some((pt.clone(), has_tag));
+                                            ui.close();
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                        if conv.is_unread
+                            && self.safety.connected
+                            && ui
+                                .small_button(
+                                    RichText::new("Đã đọc").color(pal.accent_online).size(10.8),
+                                )
+                                .on_hover_text("Đánh dấu hội thoại đã đọc")
+                                .clicked()
+                        {
+                            quick_mark_read = true;
+                        }
+                        if self.safety.connected
+                            && ui
+                                .small_button(
+                                    RichText::new("Làm mới").color(pal.text_muted).size(10.8),
+                                )
+                                .on_hover_text("Đồng bộ lại tin nhắn từ Bridge")
+                                .clicked()
+                        {
+                            quick_refresh = true;
+                        }
+                    });
+                    if let Some((pt, has_tag)) = quick_toggle_tag {
+                        if let Some(h) = &self.handle {
+                            let _ = h.cmd_tx.send(DeskCmd::ToggleTag {
+                                conv_id: conv.id.clone(),
+                                action: if has_tag { "remove" } else { "add" }.to_string(),
+                                tag_key: pt.key,
+                                tag_label: pt.label,
+                                tag_color: pt.color,
+                            });
+                        }
+                    }
+                    if quick_mark_read {
+                        if let (Some(h), Some(req)) =
+                            (&self.handle, build_read_request_for_conversation(&conv))
+                        {
+                            self.last_visible_mark_read_key =
+                                Some((conv.id.clone(), conv.last_message_id.clone()));
+                            let _ = h.cmd_tx.send(DeskCmd::MarkRead(req));
+                        }
+                    }
+                    if quick_refresh {
+                        self.dispatch_refresh_active_messages();
+                    }
+                }
             });
 
         if !conv.ai_draft_text.is_empty() {
@@ -8197,6 +8639,8 @@ impl CitiLapDeskState {
             self.quote_jump = None;
         }
         let force_snap = self.snap_chat_bottom_conv.as_deref() == Some(conv.id.as_str());
+        let was_at_bottom = self.chat_at_bottom.get(&conv.id).copied().unwrap_or(true);
+        let preserve_scroll = !force_snap && !was_at_bottom;
         let older_anchor_id = self
             .older_scroll_anchor
             .as_ref()
@@ -8206,7 +8650,8 @@ impl CitiLapDeskState {
             .quote_jump
             .as_ref()
             .is_some_and(|j| j.conv_id == conv.id)
-            || older_anchor_id.is_some();
+            || older_anchor_id.is_some()
+            || preserve_scroll;
         let active_jump_target = self
             .quote_jump
             .as_ref()
@@ -8227,7 +8672,7 @@ impl CitiLapDeskState {
         let mut call_again_req: Option<(String, String, bool)> = None;
 
         ui.add_space(6.0);
-        workspace::render_chat_stream_frame(
+        let (_, _, chat_scroll_out) = workspace::render_chat_stream_frame(
             ui,
             workspace::ChatStreamFrameOpts {
                 central_rect: ui.available_rect_before_wrap(),
@@ -8280,8 +8725,9 @@ impl CitiLapDeskState {
 
                 let avail_w = ui.available_width().max(120.0);
                 let max_bubble_w = (avail_w * 0.72).clamp(140.0_f32.min(avail_w), 520.0).min(avail_w);
+                let is_group_thread = conv.peer_kind == "GROUP";
                 let msg_slice = &self.safety.active_messages;
-                let album_runs = desk_photo_album_run_lengths(msg_slice);
+                let album_runs = desk_photo_album_run_lengths_for_peer(msg_slice, is_group_thread);
                 let mut last_day = None;
                 for msg_idx in 0..msg_slice.len() {
                     if album_runs.get(msg_idx).copied() == Some(0) {
@@ -8313,21 +8759,26 @@ impl CitiLapDeskState {
                         }
                         last_day = day;
                     }
-                    let call_card = if run_slice.len() == 1 {
+                    let call_card = if run_slice.len() == 1 && !m.is_recalled {
                         extract_desk_call_card_view(m)
                     } else {
                         None
                     };
                     let prev_is_call = msg_idx > 0
+                        && !msg_slice[msg_idx - 1].is_recalled
                         && extract_desk_call_card_view(&msg_slice[msg_idx - 1]).is_some();
-                    let next_is_call = msg_slice
-                        .get(run_end)
-                        .is_some_and(|nm| extract_desk_call_card_view(nm).is_some());
+                    let next_is_call = msg_slice.get(run_end).is_some_and(|nm| {
+                        !nm.is_recalled && extract_desk_call_card_view(nm).is_some()
+                    });
                     let clustered_with_prev = msg_idx > 0
                         && call_card.is_none()
                         && !prev_is_call
                         && day == prev_day
-                        && messages_cluster_together(&msg_slice[msg_idx - 1], m);
+                        && desk_messages_cluster_together(
+                            &msg_slice[msg_idx - 1],
+                            m,
+                            is_group_thread,
+                        );
                     let next_day = msg_slice
                         .get(run_end)
                         .and_then(|nm| desk_vn_day(nm.created_at_ms));
@@ -8335,9 +8786,11 @@ impl CitiLapDeskState {
                         call_card.is_none()
                             && !next_is_call
                             && next_day == day
-                            && messages_cluster_together(last_in_run, nm)
+                            && desk_messages_cluster_together(last_in_run, nm, is_group_thread)
                     });
-                    let album_urls: Vec<String> = if run_slice.len() >= 2 {
+                    let album_urls: Vec<String> = if m.is_recalled {
+                        Vec::new()
+                    } else if run_slice.len() >= 2 {
                         run_slice
                             .iter()
                             .flat_map(|item| item.resolved_image_urls().into_iter())
@@ -8352,10 +8805,14 @@ impl CitiLapDeskState {
                     };
                     let is_out = m.sender_origin != "CUSTOMER";
                     let is_bare_sticker = run_slice.len() == 1
+                        && !m.is_recalled
                         && call_card.is_none()
                         && is_sticker_message(m)
+                        && !m.resolved_image_urls().is_empty()
                         && m.delivery_error.trim().is_empty()
-                        && m.reply_to.is_none();
+                        && m.reply_to.is_none()
+                        && !m.is_pinned
+                        && m.reactions.is_empty();
                     let (is_highlighted, scroll_here, fade_alpha) = match &active_jump_target {
                         Some((tid, until, pending))
                             if run_slice.iter().any(|item| item.id == *tid) =>
@@ -8369,15 +8826,38 @@ impl CitiLapDeskState {
                     if is_highlighted {
                         ui.ctx().request_repaint();
                     }
-                    let display_sender = if !m.sender_name.trim().is_empty() {
-                        m.sender_name.trim()
+                    let display_sender_owned: String = if !is_out && is_group_thread {
+                        let raw_name = m.sender_name.trim();
+                        if !raw_name.is_empty() && !is_generic_sender_name(raw_name) {
+                            raw_name.to_string()
+                        } else if !m.sender_id.trim().is_empty() {
+                            let sid = m.sender_id.trim();
+                            let tail: String = sid
+                                .chars()
+                                .rev()
+                                .take(4)
+                                .collect::<String>()
+                                .chars()
+                                .rev()
+                                .collect();
+                            format!("Thành viên #{tail}")
+                        } else {
+                            "Thành viên nhóm".to_string()
+                        }
+                    } else if !m.sender_name.trim().is_empty() {
+                        m.sender_name.trim().to_string()
                     } else if !is_out {
-                        conv.customer_name.trim()
+                        conv.customer_name.trim().to_string()
                     } else {
-                        ""
+                        String::new()
                     };
-                    let sender_accent =
-                        theme::avatar_color_for(display_sender, conv.peer_kind == "GROUP");
+                    let display_sender = display_sender_owned.as_str();
+                    let accent_key = if is_group_thread && !m.sender_id.trim().is_empty() {
+                        m.sender_id.trim()
+                    } else {
+                        display_sender
+                    };
+                    let sender_accent = theme::avatar_color_for(accent_key, is_group_thread);
                     let bg = if is_bare_sticker {
                         Color32::TRANSPARENT
                     } else if call_card.is_some() {
@@ -8412,16 +8892,20 @@ impl CitiLapDeskState {
                         };
                         Stroke::new(1.2_f32, pal.soft_stroke(call_accent))
                     } else if is_out {
-                        Stroke::new(1.0_f32, pal.primary.gamma_multiply(0.28))
+                        if !pal.is_dark {
+                            Stroke::new(1.0_f32, Color32::from_rgb(199, 224, 255))
+                        } else {
+                            Stroke::NONE
+                        }
                     } else {
                         Stroke::new(1.0_f32, pal.bubble_in_border)
                     };
                     let inner_margin = if is_bare_sticker {
                         Margin::symmetric(2, 2)
                     } else {
-                        Margin::symmetric(11, 7)
+                        Margin::symmetric(12, 8)
                     };
-                    let inner_max_w = (max_bubble_w - 22.0).max(96.0);
+                    let inner_max_w = (max_bubble_w - 24.0).max(96.0);
                     let status = match last_in_run.delivery_status.as_str() {
                         "queued" => "Đang chờ",
                         "sending" => "Đang gửi",
@@ -8447,6 +8931,7 @@ impl CitiLapDeskState {
                             || !status.is_empty()
                             || !safe_delivery_err.is_empty());
                     let show_quote_btn = m.can_quote
+                        && !m.is_recalled
                         && conv.capabilities.quote
                         && !self.safety.is_sending(&conv.id)
                         && call_card.is_none();
@@ -8469,36 +8954,57 @@ impl CitiLapDeskState {
                             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                 ui.set_max_width(inner_max_w);
                                 ui.spacing_mut().item_spacing.y = 3.0;
-                                if !clustered_with_prev
-                                    && !display_sender.is_empty()
-                                    && !is_bare_sticker
-                                {
-                                    let sender_rt = if !is_out && conv.peer_kind == "GROUP" {
-                                        RichText::new(truncate_chars(display_sender, 26))
-                                            .color(sender_accent)
-                                            .strong()
-                                            .size(11.0)
-                                    } else if !is_out {
-                                        RichText::new(truncate_chars(display_sender, 26))
-                                            .color(meta)
-                                            .strong()
-                                            .size(11.0)
-                                    } else {
-                                        RichText::new(truncate_chars(display_sender, 26))
-                                            .color(meta)
-                                            .size(10.5)
-                                    };
-                                    ui.label(sender_rt);
+                                if !clustered_with_prev && !is_bare_sticker {
+                                    if !is_out
+                                        && conv.peer_kind == "GROUP"
+                                        && !display_sender.is_empty()
+                                    {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            ui.label(
+                                                RichText::new(truncate_chars(display_sender, 26))
+                                                    .color(sender_accent)
+                                                    .strong()
+                                                    .size(11.0),
+                                            );
+                                            if m.is_pinned {
+                                                ui.label(
+                                                    RichText::new("📌 Đã ghim")
+                                                        .color(pal.warning)
+                                                        .size(10.0),
+                                                );
+                                            }
+                                        });
+                                    } else if is_out && m.sender_origin == "AI" {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            ui.label(RichText::new("AI").color(meta).size(10.5));
+                                            if m.is_pinned {
+                                                ui.label(
+                                                    RichText::new("📌 Đã ghim")
+                                                        .color(pal.warning)
+                                                        .size(10.0),
+                                                );
+                                            }
+                                        });
+                                    } else if m.is_pinned {
+                                        ui.label(
+                                            RichText::new("📌 Đã ghim")
+                                                .color(pal.warning)
+                                                .size(10.0),
+                                        );
+                                    }
+                                } else if m.is_pinned && !is_bare_sticker {
+                                    ui.label(
+                                        RichText::new("📌 Đã ghim")
+                                            .color(pal.warning)
+                                            .size(10.0),
+                                    );
                                 }
                                 if let Some(reference) = &m.reply_to {
-                                    let target_idx = resolve_desk_quote_target_index(
-                                        active_messages,
-                                        reference,
-                                    );
-                                    let original = target_idx
-                                        .and_then(|idx| active_messages.get(idx))
-                                        .map(|p| p.content_text.as_str())
-                                        .unwrap_or("Tin trước đó");
+                                    let preview =
+                                        resolve_desk_quote_preview(active_messages, reference);
+                                    let can_jump = preview.target_msg_id.is_some();
                                     let quote_resp = egui::Frame::NONE
                                         .fill(pal.soft_tint(pal.primary))
                                         .stroke(Stroke::new(
@@ -8508,37 +9014,91 @@ impl CitiLapDeskState {
                                         .corner_radius(CornerRadius::same(6))
                                         .inner_margin(Margin::symmetric(7, 4))
                                         .show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(format!(
-                                                        "Trả lời · {}",
-                                                        truncate_chars(original, 72)
-                                                    ))
-                                                    .italics()
-                                                    .small()
-                                                    .color(if target_idx.is_some() {
-                                                        pal.primary_hover
-                                                    } else {
-                                                        meta
-                                                    }),
+                                            if preview.sender_name.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "Trả lời · {}",
+                                                            truncate_chars(&preview.snippet, 84)
+                                                        ))
+                                                        .italics()
+                                                        .small()
+                                                        .color(if can_jump {
+                                                            pal.primary_hover
+                                                        } else {
+                                                            meta
+                                                        }),
+                                                    )
+                                                    .sense(Sense::click()),
                                                 )
-                                                .sense(Sense::click()),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text("Bấm để nhảy tới tin gốc")
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("Bấm để nhảy tới tin gốc")
+                                            } else {
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                                    let r1 = ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "Trả lời · {}",
+                                                                    truncate_chars(
+                                                                        &preview.sender_name,
+                                                                        30
+                                                                    )
+                                                                ))
+                                                                .strong()
+                                                                .size(10.5)
+                                                                .color(if can_jump {
+                                                                    pal.primary_hover
+                                                                } else {
+                                                                    meta
+                                                                }),
+                                                            )
+                                                            .sense(Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .on_hover_text("Bấm để nhảy tới tin gốc");
+                                                    let r2 = ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                RichText::new(truncate_chars(
+                                                                    &preview.snippet,
+                                                                    84,
+                                                                ))
+                                                                .italics()
+                                                                .small()
+                                                                .color(meta),
+                                                            )
+                                                            .sense(Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .on_hover_text("Bấm để nhảy tới tin gốc");
+                                                    r1.union(r2)
+                                                })
+                                                .inner
+                                            }
                                         })
                                         .inner;
                                     if quote_resp.clicked() {
-                                        if let Some(idx) = target_idx {
-                                            if let Some(target_msg) = active_messages.get(idx) {
-                                                *quote_jump_req = Some(target_msg.id.clone());
-                                            }
+                                        if let Some(target_id) = preview.target_msg_id {
+                                            *quote_jump_req = Some(target_id);
                                         } else {
                                             *quote_missing_notice = true;
                                         }
                                     }
                                 }
-                                if let Some(ref card) = call_card {
+                                if m.is_recalled {
+                                    ui.label(
+                                        RichText::new("Tin nhắn đã được thu hồi")
+                                            .italics()
+                                            .color(meta)
+                                            .size(12.0),
+                                    );
+                                } else if let Some(ref card) = call_card {
                                     let call_w = inner_max_w.min(256.0);
                                     let action_mode = match zalo_call_check.as_ref() {
                                         Some(Ok(_)) => messages::CallCardActionMode::Enabled,
@@ -8697,27 +9257,52 @@ impl CitiLapDeskState {
                                     }
                                 } else {
                                     let resolved_urls = m.resolved_media_urls();
-                                    let text = if resolved_urls.is_empty() {
+                                    let kind_upper = m.content_kind.trim().to_ascii_uppercase();
+                                    let is_voice_msg = matches!(
+                                        kind_upper.as_str(),
+                                        "AUDIO" | "VOICE" | "VOICE_NOTE"
+                                    ) || m.attachments.iter().any(|a| {
+                                        let ak = a.kind.trim().to_ascii_uppercase();
+                                        matches!(ak.as_str(), "AUDIO" | "VOICE" | "VOICE_NOTE")
+                                            || a.mime_type
+                                                .trim()
+                                                .to_ascii_lowercase()
+                                                .starts_with("audio/")
+                                    });
+                                    let text = if resolved_urls.is_empty() && !is_voice_msg {
                                         &m.content_text
                                     } else {
                                         &m.caption_text
                                     };
                                     if !text.trim().is_empty() {
                                         let display_text = normalize_emoji_display_spacing(text);
-                                        messages::render_chat_markdown_block_opts(
+                                        render_desk_message_text_with_mentions(
                                             ui,
                                             &display_text,
+                                            &m.mentions,
                                             fg,
                                             pal,
-                                            true,
                                             conv.channel_type == "ZALO",
                                         );
                                     }
-                                    if m.content_kind == "VIDEO" {
-                                        let thumb_url = resolved_urls
-                                            .iter()
-                                            .find(|u| is_video_thumbnail_url(u))
-                                            .map(String::as_str);
+                                    if kind_upper == "VIDEO" {
+                                        let thumb_url = m
+                                            .media_metadata
+                                            .as_ref()
+                                            .map(|mm| mm.thumbnail_url.trim())
+                                            .filter(|u| !u.is_empty())
+                                            .or_else(|| {
+                                                m.attachments
+                                                    .iter()
+                                                    .map(|a| a.thumb_url.trim())
+                                                    .find(|u| !u.is_empty())
+                                            })
+                                            .or_else(|| {
+                                                resolved_urls
+                                                    .iter()
+                                                    .find(|u| is_video_thumbnail_url(u))
+                                                    .map(String::as_str)
+                                            });
                                         let video_link = resolved_urls
                                             .iter()
                                             .find(|u| {
@@ -8755,9 +9340,55 @@ impl CitiLapDeskState {
                                                 DeskPictureAction::None => {}
                                             }
                                         }
+                                        let duration_hint = m
+                                            .media_metadata
+                                            .as_ref()
+                                            .and_then(|mm| mm.duration_seconds)
+                                            .map(format_desk_duration_short);
                                         if let Some(v_url) = video_link {
-                                            ui.hyperlink_to("Mở video", v_url);
+                                            let lbl = match duration_hint {
+                                                Some(d) => format!("▶ Mở video ({d})"),
+                                                None => "▶ Mở video".to_string(),
+                                            };
+                                            ui.hyperlink_to(lbl, v_url);
+                                        } else if thumb_url.is_none() {
+                                            let lbl = match duration_hint {
+                                                Some(d) => format!("🎬 Video ({d})"),
+                                                None => "🎬 Video".to_string(),
+                                            };
+                                            ui.label(RichText::new(lbl).color(meta).size(11.5));
                                         }
+                                    } else if is_voice_msg {
+                                        let voice_url = m
+                                            .attachments
+                                            .iter()
+                                            .map(|a| a.preferred_fetch_url())
+                                            .find(|u| !u.is_empty())
+                                            .or_else(|| {
+                                                resolved_urls.first().map(String::as_str)
+                                            });
+                                        let dur_secs = m
+                                            .media_metadata
+                                            .as_ref()
+                                            .and_then(|mm| mm.duration_seconds);
+                                        let size_bytes = m
+                                            .media_metadata
+                                            .as_ref()
+                                            .and_then(|mm| mm.size_bytes)
+                                            .or_else(|| {
+                                                m.attachments
+                                                    .first()
+                                                    .map(|a| a.size_bytes)
+                                                    .filter(|&s| s > 0)
+                                            });
+                                        render_desk_voice_card(
+                                            ui,
+                                            dur_secs,
+                                            size_bytes,
+                                            voice_url,
+                                            inner_max_w.min(260.0),
+                                            pal,
+                                        );
                                     } else if !m.attachments.is_empty() {
                                         for att in &m.attachments {
                                             let url = att.preferred_fetch_url();
@@ -8832,7 +9463,7 @@ impl CitiLapDeskState {
                                                 ui.hyperlink_to(label, url);
                                             }
                                         }
-                                    } else {
+                                    } else if !resolved_urls.is_empty() {
                                         for url in &resolved_urls {
                                             if m.content_kind == "FILE" {
                                                 let (fname, ext) = resolve_desk_file_name(m, url);
@@ -8893,18 +9524,75 @@ impl CitiLapDeskState {
                                                 ui.hyperlink_to(label, url);
                                             }
                                         }
+                                    } else if text.trim().is_empty() {
+                                        let fallback_lbl = match kind_upper.as_str() {
+                                            "STICKER" => Some("[Sticker]"),
+                                            "IMAGE" | "PHOTO" | "IMAGE_LIST" => Some("[Hình ảnh]"),
+                                            "FILE" => Some("[Tệp đính kèm]"),
+                                            _ => None,
+                                        };
+                                        if let Some(lbl) = fallback_lbl {
+                                            ui.label(RichText::new(lbl).italics().color(meta).size(11.5));
+                                        }
                                     }
                                 }
-                                if !is_bare_sticker
-                                    && (show_ts || !status.is_empty() || show_quote_btn)
-                                {
+                                if !m.is_recalled && !m.reactions.is_empty() {
                                     ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+                                        for r in m.reactions.iter().take(8) {
+                                            let icon = r.icon.trim();
+                                            if icon.is_empty() {
+                                                continue;
+                                            }
+                                            let cnt = r.count.max(r.sender_ids.len());
+                                            let chip_txt = if cnt > 1 {
+                                                format!("{icon} {cnt}")
+                                            } else {
+                                                icon.to_string()
+                                            };
+                                            let chip_resp = egui::Frame::NONE
+                                                .fill(pal.bg_elevated.gamma_multiply(0.92))
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    pal.border.gamma_multiply(0.75),
+                                                ))
+                                                .corner_radius(CornerRadius::same(10))
+                                                .inner_margin(Margin::symmetric(6, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(chip_txt)
+                                                            .color(pal.text_primary)
+                                                            .size(11.0),
+                                                    )
+                                                })
+                                                .inner;
+                                            if !r.sender_name.trim().is_empty() {
+                                                chip_resp.on_hover_text(r.sender_name.trim());
+                                            }
+                                        }
+                                    });
+                                }
+                                if !is_bare_sticker
+                                    && (show_ts
+                                        || m.is_edited
+                                        || !status.is_empty()
+                                        || show_quote_btn)
+                                {
+                                    ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
                                         if show_ts {
                                             ui.label(
                                                 RichText::new(&last_in_run.created_at_vn)
                                                     .color(meta)
                                                     .size(10.5),
+                                            );
+                                        }
+                                        if m.is_edited && !m.is_recalled {
+                                            ui.label(
+                                                RichText::new("(đã chỉnh sửa)")
+                                                    .italics()
+                                                    .color(meta)
+                                                    .size(10.0),
                                             );
                                         }
                                         if !status.is_empty() {
@@ -8943,35 +9631,64 @@ impl CitiLapDeskState {
                         .as_deref()
                         .is_some_and(|aid| run_slice.iter().any(|item| item.id == aid));
                     let bubble_response = if is_out {
-                        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                            ui.add_space(4.0);
-                            egui::Frame::NONE
-                                .fill(bg)
-                                .stroke(stroke)
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(inner_margin)
-                                .show(ui, |ui| {
-                                    render_bubble_contents(
-                                        ui,
-                                        &mut self.images,
-                                        &self.expanded_albums,
-                                        &self.safety.active_messages,
-                                        self.handle.as_ref(),
-                                        &self.media_gen,
-                                        &mut quote_jump_req,
-                                        &mut quote_missing_notice,
-                                        &mut expand_album_toggle,
-                                        &mut open_album_req,
-                                        &mut copy_image_req,
-                                        &mut save_image_req,
-                                        &mut open_doc_req,
-                                        &mut call_again_req,
-                                        &mut quote,
-                                    );
-                                })
-                                .response
-                        })
-                        .inner
+                        let width_cache_id = ui.make_persistent_id((
+                            "desk_out_bubble_w",
+                            &conv.id,
+                            &m.id,
+                            run_len,
+                            last_in_run.delivery_status.as_str(),
+                            last_in_run.delivery_error.len(),
+                            m.content_text.len(),
+                        ));
+                        let cached_w = ui.ctx().data(|d| d.get_temp::<f32>(width_cache_id));
+                        let estimated_w = cached_w
+                            .unwrap_or(max_bubble_w)
+                            .clamp(48.0_f32.min(max_bubble_w), max_bubble_w);
+                        let left_pad = (avail_w - estimated_w - 10.0).max(0.0);
+                        let resp = ui
+                            .horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                if left_pad > 0.0 {
+                                    ui.add_space(left_pad);
+                                }
+                                egui::Frame::NONE
+                                    .fill(bg)
+                                    .stroke(stroke)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(inner_margin)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing =
+                                            ui.ctx().global_style().spacing.item_spacing;
+                                        render_bubble_contents(
+                                            ui,
+                                            &mut self.images,
+                                            &self.expanded_albums,
+                                            &self.safety.active_messages,
+                                            self.handle.as_ref(),
+                                            &self.media_gen,
+                                            &mut quote_jump_req,
+                                            &mut quote_missing_notice,
+                                            &mut expand_album_toggle,
+                                            &mut open_album_req,
+                                            &mut copy_image_req,
+                                            &mut save_image_req,
+                                            &mut open_doc_req,
+                                            &mut call_again_req,
+                                            &mut quote,
+                                        );
+                                    })
+                                    .response
+                            })
+                            .inner;
+                        let actual_w = resp
+                            .rect
+                            .width()
+                            .clamp(48.0_f32.min(max_bubble_w), max_bubble_w);
+                        if cached_w.is_none_or(|prev| (prev - actual_w).abs() > 1.0) {
+                            ui.ctx().data_mut(|d| d.insert_temp(width_cache_id, actual_w));
+                            ui.ctx().request_repaint();
+                        }
+                        resp
                     } else {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -9034,6 +9751,60 @@ impl CitiLapDeskState {
                 ui.add_space(6.0);
             },
         );
+
+        let max_scroll_y =
+            (chat_scroll_out.content_size.y - chat_scroll_out.inner_rect.height()).max(0.0);
+        let now_at_bottom = force_snap
+            || max_scroll_y <= 8.0
+            || chat_scroll_out.state.offset().y >= max_scroll_y - 48.0;
+        self.chat_at_bottom.insert(conv.id.clone(), now_at_bottom);
+        if now_at_bottom {
+            self.unseen_while_scrolled_up.remove(&conv.id);
+            let window_focused = ui.ctx().input(|i| i.focused);
+            if self.safety.connected && self.safety.bootstrap_loaded {
+                if let Some(req) = build_visible_read_request(
+                    &conv,
+                    &self.safety.active_messages,
+                    window_focused,
+                    now_at_bottom,
+                ) {
+                    let key = (conv.id.clone(), req.last_seen_message_id.clone());
+                    if self.last_visible_mark_read_key.as_ref() != Some(&key) {
+                        if let Some(h) = &self.handle {
+                            self.last_visible_mark_read_key = Some(key);
+                            let _ = h.cmd_tx.send(DeskCmd::MarkRead(req));
+                        }
+                    }
+                }
+            }
+        }
+
+        let unseen_cnt = self
+            .unseen_while_scrolled_up
+            .get(&conv.id)
+            .copied()
+            .unwrap_or(0);
+        if unseen_cnt > 0 && !now_at_bottom {
+            ui.vertical_centered(|ui| {
+                let lbl = format!("↓ {unseen_cnt} tin nhắn mới");
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(lbl).color(pal.primary_fg).strong().size(11.0),
+                        )
+                        .fill(pal.primary)
+                        .corner_radius(CornerRadius::same(12)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.snap_chat_bottom_conv = Some(conv.id.clone());
+                    self.chat_at_bottom.insert(conv.id.clone(), true);
+                    self.unseen_while_scrolled_up.remove(&conv.id);
+                    ui.ctx().request_repaint();
+                }
+            });
+        }
 
         if force_snap && !self.safety.active_messages.is_empty() {
             self.snap_chat_bottom_conv = None;
@@ -12811,7 +13582,8 @@ fn resolve_desk_message_avatar_url<'a>(
 }
 
 fn is_desk_single_photo_for_group(m: &crate::citilap_bridge::DeskMessage) -> bool {
-    matches!(m.content_kind.as_str(), "IMAGE" | "PHOTO")
+    !m.is_recalled
+        && matches!(m.content_kind.as_str(), "IMAGE" | "PHOTO")
         && !is_sticker_message(m)
         && m.resolved_image_urls().len() == 1
         && m.delivery_error.trim().is_empty()
@@ -12819,16 +13591,41 @@ fn is_desk_single_photo_for_group(m: &crate::citilap_bridge::DeskMessage) -> boo
 }
 
 fn desk_photo_album_run_lengths(msgs: &[crate::citilap_bridge::DeskMessage]) -> Vec<usize> {
+    desk_photo_album_run_lengths_for_peer(msgs, false)
+}
+
+pub fn desk_photo_album_run_lengths_for_peer(
+    msgs: &[crate::citilap_bridge::DeskMessage],
+    is_group: bool,
+) -> Vec<usize> {
     let proxies: Vec<ChatMessage> = msgs
         .iter()
-        .map(|m| ChatMessage {
-            id: m.id.clone(),
-            sender: m.sender_name.clone(),
-            is_outgoing: m.sender_origin != "CUSTOMER",
-            ts: m.created_at_ms,
-            reply_to_id: m.reply_to.is_some().then(|| "quote".to_string()),
-            media_group: None,
-            ..Default::default()
+        .enumerate()
+        .map(|(idx, m)| {
+            let proxy_sender = if is_group && m.sender_origin == "CUSTOMER" {
+                let sid = m.sender_id.trim();
+                let sname = m.sender_name.trim();
+                if sid.is_empty() && is_generic_sender_name(sname) {
+                    format!("__unknown_group_sender_{idx}")
+                } else if !sid.is_empty() {
+                    format!("id:{sid}")
+                } else {
+                    format!("name:{sname}")
+                }
+            } else if !m.sender_id.trim().is_empty() {
+                format!("id:{}:{}", m.sender_id.trim(), m.sender_name.trim())
+            } else {
+                m.sender_name.clone()
+            };
+            ChatMessage {
+                id: m.id.clone(),
+                sender: proxy_sender,
+                is_outgoing: m.sender_origin != "CUSTOMER",
+                ts: m.created_at_ms,
+                reply_to_id: m.reply_to.is_some().then(|| "quote".to_string()),
+                media_group: None,
+                ..Default::default()
+            }
         })
         .collect();
     let proxy_refs: Vec<&ChatMessage> = proxies.iter().collect();
@@ -12863,11 +13660,15 @@ fn desk_photo_album_run_lengths(msgs: &[crate::citilap_bridge::DeskMessage]) -> 
                 let prev = &msgs[sub_end - 1];
                 let curr = &msgs[sub_end];
                 let same_day = desk_vn_day(prev.created_at_ms) == desk_vn_day(curr.created_at_ms);
-                let same_sender = prev.sender_origin == curr.sender_origin
-                    && prev.sender_name == curr.sender_name;
+                let same_sender = same_desk_message_sender_identity(prev, curr, is_group);
                 let curr_has_quote = curr.reply_to.is_some();
                 let curr_has_caption = !curr.caption_text.trim().is_empty();
-                if !same_day || !same_sender || curr_has_quote || (run_has_caption && curr_has_caption)
+                if !same_day
+                    || !same_sender
+                    || prev.is_recalled
+                    || curr.is_recalled
+                    || curr_has_quote
+                    || (run_has_caption && curr_has_caption)
                 {
                     break;
                 }
@@ -13137,17 +13938,28 @@ fn is_sticker_message(m: &crate::citilap_bridge::DeskMessage) -> bool {
     if m.content_kind.eq_ignore_ascii_case("STICKER") {
         return true;
     }
+    if m.attachments
+        .iter()
+        .any(|a| a.kind.trim().eq_ignore_ascii_case("STICKER"))
+    {
+        return true;
+    }
     m.media_urls.len() == 1
         && m.caption_text.trim().is_empty()
         && m.media_urls[0].contains("/t39.1997-6/")
 }
 
-fn messages_cluster_together(
+pub fn desk_messages_cluster_together(
     prev: &crate::citilap_bridge::DeskMessage,
     curr: &crate::citilap_bridge::DeskMessage,
+    is_group: bool,
 ) -> bool {
-    if prev.sender_origin != curr.sender_origin
-        || prev.sender_name != curr.sender_name
+    if !same_desk_message_sender_identity(prev, curr, is_group)
+        || prev.is_recalled
+        || curr.is_recalled
+        || prev.is_pinned
+        || curr.is_pinned
+        || curr.reply_to.is_some()
         || !prev.delivery_error.trim().is_empty()
         || !curr.delivery_error.trim().is_empty()
     {
@@ -13159,6 +13971,179 @@ fn messages_cluster_together(
     prev.created_at_ms > 0
         && curr.created_at_ms > 0
         && (curr.created_at_ms - prev.created_at_ms).abs() <= 90_000
+}
+
+fn format_desk_duration_short(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+fn render_desk_voice_card(
+    ui: &mut egui::Ui,
+    duration_seconds: Option<u64>,
+    size_bytes: Option<u64>,
+    url: Option<&str>,
+    max_w: f32,
+    pal: &ThemePalette,
+) {
+    let card_w = max_w.clamp(150.0, 260.0);
+    egui::Frame::NONE
+        .fill(pal.bg_elevated.gamma_multiply(0.92))
+        .stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.8)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_max_width(card_w);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("🎙").size(14.0));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let mut meta_parts = Vec::new();
+                    if let Some(secs) = duration_seconds.filter(|&s| s > 0) {
+                        meta_parts.push(format_desk_duration_short(secs));
+                    }
+                    if let Some(sz) = size_bytes.filter(|&s| s > 0) {
+                        let s = format_attachment_size(sz);
+                        if !s.is_empty() {
+                            meta_parts.push(s);
+                        }
+                    }
+                    let title = if meta_parts.is_empty() {
+                        "Tin nhắn thoại".to_string()
+                    } else {
+                        format!("Tin nhắn thoại · {}", meta_parts.join(" · "))
+                    };
+                    ui.label(
+                        RichText::new(title)
+                            .strong()
+                            .color(pal.text_primary)
+                            .size(11.5),
+                    );
+                    if let Some(u) = url.filter(|u| is_safe_https_external_url(u)) {
+                        ui.hyperlink_to("▶ Nghe âm thanh", u);
+                    }
+                });
+            });
+        });
+}
+
+fn extract_mention_spans(
+    text: &str,
+    mentions: &[crate::citilap_bridge::DeskMessageMention],
+) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let bytes = text.as_bytes();
+    for m in mentions {
+        let name = m.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let needle = if name.starts_with('@') {
+            name.to_string()
+        } else {
+            format!("@{name}")
+        };
+        let mut search_from = 0;
+        while let Some(pos) = text[search_from..].find(&needle) {
+            let start = search_from + pos;
+            let end = start + needle.len();
+            let prev_ok = start == 0
+                || text[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_alphanumeric() && c != '_' && c != '.');
+            if prev_ok {
+                spans.push((start, end));
+            }
+            search_from = end;
+        }
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let prev_ok = i == 0
+                || text[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_alphanumeric() && c != '_' && c != '.');
+            if prev_ok && i + 1 < bytes.len() {
+                let mut end = i + 1;
+                for ch in text[i + 1..].chars() {
+                    if ch.is_alphanumeric() || matches!(ch, '_' | '-') {
+                        end += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if end > i + 1 {
+                    spans.push((i, end));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if spans.is_empty() {
+        return spans;
+    }
+    spans.sort_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in spans {
+        if let Some(last) = merged.last_mut() {
+            if s < last.1 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+fn render_desk_message_text_with_mentions(
+    ui: &mut egui::Ui,
+    text: &str,
+    mentions: &[crate::citilap_bridge::DeskMessageMention],
+    fg: Color32,
+    pal: &ThemePalette,
+    is_zalo: bool,
+) {
+    let spans = extract_mention_spans(text, mentions);
+    if spans.is_empty() {
+        messages::render_chat_markdown_block_opts(ui, text, fg, pal, true, is_zalo);
+        return;
+    }
+    let mut job = egui::text::LayoutJob::default();
+    let normal_fmt = egui::TextFormat {
+        font_id: FontId::proportional(13.0),
+        color: fg,
+        ..Default::default()
+    };
+    let mention_fmt = egui::TextFormat {
+        font_id: FontId::proportional(13.0),
+        color: pal.primary_hover,
+        background: pal.soft_tint(pal.primary),
+        ..Default::default()
+    };
+    let mut cursor = 0;
+    for (s, e) in spans {
+        if s > cursor {
+            job.append(&text[cursor..s], 0.0, normal_fmt.clone());
+        }
+        job.append(&text[s..e], 0.0, mention_fmt.clone());
+        cursor = e;
+    }
+    if cursor < text.len() {
+        job.append(&text[cursor..], 0.0, normal_fmt);
+    }
+    ui.add(egui::Label::new(job).wrap());
 }
 
 fn is_emoji_cluster_lead(c: char) -> bool {

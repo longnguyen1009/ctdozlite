@@ -14,10 +14,15 @@ fn full_caps() -> DeskCapabilities {
     DeskCapabilities {
         send_text: true,
         send_media: true,
+        send_image: true,
+        send_file: true,
         approve_draft: true,
         private_reply: true,
         spec_card: true,
         quote: true,
+        read_receipt: true,
+        reaction: true,
+        call: true,
     }
 }
 
@@ -274,7 +279,7 @@ fn human_active_blocks_ai_approval_but_allows_human_send_private_and_spec_card()
         .prepare_send_message("c_human", "Long")
         .expect("human send allowed under HUMAN_ACTIVE");
     assert!(!req.approve_draft);
-    assert_eq!(req.expected_handoff_version, None);
+    assert_eq!(req.expected_handoff_version, Some(3));
     assert_eq!(req.expected_context_version, None);
     assert!(is_valid_client_request_id(&req.client_request_id));
 }

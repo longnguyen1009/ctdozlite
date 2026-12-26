@@ -45,9 +45,18 @@ fn active_fp_thread(id: &str) -> DeskThread {
             private_reply: false,
             spec_card: true,
             quote: true,
+            ..Default::default()
         },
         ..Default::default()
     }
+}
+
+fn latest_initial_fetch(rx: &std::sync::mpsc::Receiver<DeskCmd>, expected: &str) -> u64 {
+    rx.try_iter().filter_map(|cmd| match cmd {
+        DeskCmd::FetchMessages { conv_id, request_seq, mode: DeskMessagesFetchMode::Initial, .. }
+            if conv_id == expected => Some(request_seq),
+        _ => None,
+    }).last().expect("initial fetch for selected conversation")
 }
 
 fn collect_text(output: &egui::FullOutput) -> Vec<String> {
@@ -396,10 +405,7 @@ fn slow_older_page_never_rolls_back_conv_or_fresher_message_and_sets_scroll_anch
     );
     let cmd_rx = harness.attach_mock_cmd_channel();
     harness.select_thread("c_race");
-    let init_seq = match cmd_rx.try_recv().expect("initial fetch") {
-        DeskCmd::FetchMessages { request_seq, .. } => request_seq,
-        _ => panic!("expected initial FetchMessages"),
-    };
+    let init_seq = latest_initial_fetch(&cmd_rx, "c_race");
     let mut init_conv = active_fp_thread("c_race");
     init_conv.handoff_state = "AI_DRAFT".into();
     init_conv.handoff_version = Some(1);
@@ -667,10 +673,7 @@ fn slow_older_page_never_rolls_back_conv_or_fresher_message_and_sets_scroll_anch
     );
     let anchor_rx = anchor_harness.attach_mock_cmd_channel();
     anchor_harness.select_thread("c_anchor");
-    let a_seq = match anchor_rx.try_recv().expect("initial fetch") {
-        DeskCmd::FetchMessages { request_seq, .. } => request_seq,
-        _ => panic!("expected initial FetchMessages"),
-    };
+    let a_seq = latest_initial_fetch(&anchor_rx, "c_anchor");
     anchor_harness.apply_event_for_test(
         &ctx,
         DeskEvent::MessagesLoaded {
@@ -706,6 +709,33 @@ fn slow_older_page_never_rolls_back_conv_or_fresher_message_and_sets_scroll_anch
         },
     );
     assert!(anchor_harness.has_older_scroll_anchor("c_anchor", "m2"));
+}
+
+#[test]
+fn bridge_list_owns_order_and_excludes_local_only_zalo_threads() {
+    let native = NativeZaloSnapshot {
+        logged_in: true,
+        user_uin: "888001".into(),
+        threads: vec![Thread {
+            id: "2001".into(),
+            name: "Local only".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let rows = vec![
+        DeskThread { id: "first".into(), ..Default::default() },
+        DeskThread { id: "pinned".into(), is_pinned: true, ..Default::default() },
+    ];
+    let render = |page: &[DeskThread]| {
+        build_unified_threads_with_server_filter(
+            page, &native, &[], &[], false, &ThreadQuery::default(), true,
+        )
+    };
+    assert!(render(&[]).is_empty());
+    let result = render(&rows);
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].id, "first");
 }
 
 #[test]
@@ -774,10 +804,7 @@ fn note_drafts_isolated_deselect_rejects_late_response_and_initial_error_renders
     );
     let cmd_rx = harness.attach_mock_cmd_channel();
     harness.select_thread("c1");
-    let seq_1 = match cmd_rx.try_recv().expect("fetch c1") {
-        DeskCmd::FetchMessages { request_seq, .. } => request_seq,
-        _ => panic!("expected FetchMessages"),
-    };
+    let seq_1 = latest_initial_fetch(&cmd_rx, "c1");
     harness.set_note_input("Ghi chú riêng C1");
     harness.select_thread("c2");
     assert_eq!(harness.note_input(), "");
@@ -803,10 +830,7 @@ fn note_drafts_isolated_deselect_rejects_late_response_and_initial_error_renders
     assert!(harness.active_conv().is_none());
 
     harness.select_thread("c1");
-    let seq_err = match cmd_rx.try_recv().expect("fetch c1 retry") {
-        DeskCmd::FetchMessages { request_seq, .. } => request_seq,
-        _ => panic!("expected FetchMessages"),
-    };
+    let seq_err = latest_initial_fetch(&cmd_rx, "c1");
     harness.apply_event_for_test(
         &ctx,
         DeskEvent::MessagesFetchFailed {
@@ -1313,6 +1337,8 @@ fn resolve_cancel_requires_explicit_duplicate_warning_even_when_send_text_disabl
         OutboundActionKind::SendMessage,
         &req.client_request_id,
         DeskPostOutcome {
+            action: "send".into(),
+            client_request_id: Some(req.client_request_id.clone()),
             outcome: DeskDeliveryOutcome::Uncertain,
             delivery_status: "uncertain".into(),
             detail: "timeout".into(),
@@ -1503,6 +1529,8 @@ fn transient_zalo_live_push_failure_preserves_identity_and_never_replays_sends()
                 uin: "888001".into(),
                 messages: pushed_msgs.clone(),
                 retryable: true,
+                status_code: Some(503),
+                error_code: Some("HTTP_5XX".into()),
             },
         );
     }
@@ -1513,6 +1541,8 @@ fn transient_zalo_live_push_failure_preserves_identity_and_never_replays_sends()
             uin: "888001".into(),
             messages: sample_msgs.clone(),
             retryable: true,
+            status_code: Some(503),
+            error_code: Some("HTTP_5XX".into()),
         },
     );
     assert!(harness.status_banner().1);
@@ -1527,6 +1557,8 @@ fn transient_zalo_live_push_failure_preserves_identity_and_never_replays_sends()
             uin: "888001".into(),
             messages: sample_msgs,
             retryable: false,
+            status_code: Some(422),
+            error_code: Some("HTTP_422".into()),
         },
     );
     assert!(harness.status_banner().1);
@@ -1672,6 +1704,8 @@ fn high2_config_gen_rejects_stale_bridge_events_and_same_origin_preserves_uncert
         OutboundActionKind::SendMessage,
         &req.client_request_id,
         DeskPostOutcome {
+            action: "send".into(),
+            client_request_id: Some(req.client_request_id.clone()),
             outcome: DeskDeliveryOutcome::Uncertain,
             delivery_status: "uncertain".into(),
             detail: "timeout".into(),
@@ -1748,6 +1782,8 @@ fn high2_config_gen_rejects_stale_bridge_events_and_same_origin_preserves_uncert
             action_kind: OutboundActionKind::SendMessage,
             client_request_id: "req_old".into(),
             outcome: DeskPostOutcome {
+                action: "send".into(),
+                client_request_id: Some("req_old".into()),
                 outcome: DeskDeliveryOutcome::Failed,
                 delivery_status: "failed".into(),
                 detail: "stale".into(),
@@ -1773,6 +1809,8 @@ fn high2_config_gen_rejects_stale_bridge_events_and_same_origin_preserves_uncert
             is_unread: None,
             unread_count: None,
             unread_version: None,
+            marked_unread_manually: None,
+            sync_cursor: None,
             provider_read_synced: None,
             detail: "stale".into(),
         }),
@@ -1792,6 +1830,8 @@ fn high2_config_gen_rejects_stale_bridge_events_and_same_origin_preserves_uncert
             uin: "888001".into(),
             messages: Vec::new(),
             retryable: true,
+            status_code: Some(503),
+            error_code: Some("HTTP_5XX".into()),
         },
     ] {
         harness.apply_event_with_config_gen_for_test(&ctx, gen_a, stale_ev);
@@ -2111,6 +2151,8 @@ fn medium6_zalo_push_resets_retry_on_success_and_ignores_stale_uin_failure() {
             uin: "999999".into(),
             messages: msgs.clone(),
             retryable: true,
+            status_code: Some(503),
+            error_code: Some("HTTP_5XX".into()),
         },
     );
     assert_eq!(
@@ -2126,6 +2168,8 @@ fn medium6_zalo_push_resets_retry_on_success_and_ignores_stale_uin_failure() {
                 uin: "888001".into(),
                 messages: msgs.clone(),
                 retryable: true,
+                status_code: Some(503),
+                error_code: Some("HTTP_5XX".into()),
             },
         );
     }
@@ -2143,6 +2187,8 @@ fn medium6_zalo_push_resets_retry_on_success_and_ignores_stale_uin_failure() {
                 uin: "888001".into(),
                 messages: msgs.clone(),
                 retryable: true,
+                status_code: Some(503),
+                error_code: Some("HTTP_5XX".into()),
             },
         );
     }

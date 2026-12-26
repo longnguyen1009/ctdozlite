@@ -861,9 +861,13 @@ async fn execute_tool_call_managed(
                 }
                 _ => result.ok().flatten().unwrap_or_default(),
             };
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let mut threads = threads;
+            threads.retain(|t| bound.as_deref().is_none_or(|tid| t.id == tid));
+            let total = threads.len();
             let items: Vec<Value> = threads
                 .into_iter()
-                .filter(|t| bound.as_deref().is_none_or(|tid| t.id == tid))
+                .skip(offset)
                 .take(limit)
                 .map(|t| {
                     json!({
@@ -876,7 +880,7 @@ async fn execute_tool_call_managed(
                     })
                 })
                 .collect();
-            (200, json!({ "threads": items }))
+            (200, json!({ "threads": items, "offset": offset, "total": total }))
         }
         "zalo_get_messages" => {
             if let Some(reject) = check_thread_bound(bound, "zalo_get_messages", args.get("thread_id").and_then(Value::as_str)) {
@@ -1429,6 +1433,10 @@ pub async fn handle_rest_request_with_managed(
                 .await
         }
         ("GET", "/api/v1/threads") => {
+            let offset = query_params
+                .get("offset")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
             let limit = query_params
                 .get("limit")
                 .and_then(|s| s.parse::<u64>().ok())
@@ -1436,7 +1444,7 @@ pub async fn handle_rest_request_with_managed(
             execute_tool_call_managed(
                 session,
                 "zalo_list_threads",
-                &json!({ "limit": limit }),
+                &json!({ "limit": limit, "offset": offset }),
                 db_path,
                 &None,
                 managed,

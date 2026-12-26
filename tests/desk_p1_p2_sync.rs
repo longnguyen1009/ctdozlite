@@ -14,6 +14,54 @@ use zalo_rust::citilap_bridge::{
 };
 use zalo_rust::message_model::{MessageKind, WireMessageRef};
 
+#[test]
+fn sync_replay_keeps_account_and_history_window_isolated() {
+    use zalo_rust::citilap_bridge::DeskSyncEvent;
+    let mut state = DeskSafetyState::default();
+    let mut rows = vec![DeskThread {
+        id: "conv".into(),
+        account_id: "alpha".into(),
+        is_unread: true,
+        unread_version: Some("v3".into()),
+        last_message_ts_ms: 2000,
+        ..Default::default()
+    }];
+    state.active_conv = Some(rows[0].clone());
+    state.selected_conv_id = Some("conv".into());
+    let mut ev = DeskSyncEvent {
+        cursor: 1,
+        event_type: "message.updated".into(),
+        account_id: "alpha".into(),
+        conversation_id: "conv".into(),
+        created_at_ms: 9999,
+        data: json!({"message_id":"old","media_urls":["https://cdn.example.org/photo.jpg"]}),
+        ..Default::default()
+    };
+    assert!(state.apply_sync_event(&ev, &mut rows).refresh_active_messages);
+    assert!(state.active_messages.is_empty());
+    ev.cursor += 1;
+    ev.event_type = "message.created".into();
+    ev.data = json!({"message_id":"old","content_text":"history","created_at_ms":1000});
+    assert!(state.apply_sync_event(&ev, &mut rows).refresh_threads);
+    assert_eq!(rows[0].last_message_ts_ms, 2000);
+    assert!(state.apply_sync_event(&ev, &mut rows).duplicate_cursor);
+    assert_eq!(state.active_messages.len(), 1);
+    ev.cursor += 1;
+    ev.event_type = "read_watermark.updated".into();
+    ev.data = json!({"is_unread":false,"unread_version":"v2"});
+    state.apply_sync_event(&ev, &mut rows);
+    assert!(rows[0].is_unread);
+    ev.cursor += 1;
+    ev.account_id = "beta".into();
+    ev.data = json!({"is_unread":false,"unread_version":"v4"});
+    state.apply_sync_event(&ev, &mut rows);
+    assert!(rows[0].is_unread && state.active_conv.as_ref().unwrap().is_unread);
+    ev.cursor += 1;
+    ev.account_id = "alpha".into();
+    state.apply_sync_event(&ev, &mut rows);
+    assert!(!rows[0].is_unread && !state.active_conv.as_ref().unwrap().is_unread);
+}
+
 fn make_zalo_thread(id: &str, is_group: bool, messages: Vec<ChatMessage>) -> Thread {
     Thread {
         presentation: Default::default(),

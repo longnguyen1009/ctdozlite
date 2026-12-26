@@ -139,6 +139,12 @@ async fn dynamic_rest_and_mcp_track_account_switches_and_logout_isolation() {
     let msgs_1 = body["messages"].as_array().unwrap();
     assert_eq!(msgs_1.len(), 1);
     assert_eq!(msgs_1[0]["text"], "hello from acc_1");
+    let (code, page) =
+        handle_rest_request(&session, "GET", "/api/v1/threads?offset=1&limit=12", "", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["offset"], 1);
+    assert_eq!(page["threads"], json!([]));
 
     {
         let mut s = session.lock().await;
