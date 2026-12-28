@@ -1,0 +1,56 @@
+name: Desk native offline acceptance
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/desk-native-offline.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'build.rs'
+      - 'crates/**'
+      - 'src/**'
+      - 'scripts/check_invariants.py'
+      - 'tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    env:
+      PYTHONUTF8: '1'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check repository invariants
+        run: python scripts/check_invariants.py
+      - name: Test invariant rules
+        run: python tests/check_invariants_rules.py
+      - name: Fetch locked public dependencies
+        run: cargo fetch --locked
+      - name: Run nine synthetic native suites offline
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'desk-native-tests.log'
+          cargo test --locked --offline --no-fail-fast `
+            --test api_mcp_regressions --test citilap_multisale_sync_cache `
+            --test desk_zalo_chat_ui --test draft_reply_regressions `
+            --test managed_headless --test mcp_unread_and_file_tools `
+            --test phase11_permissions_and_cache_safety --test photo_album_regressions `
+            --test sync_photo_album_regressions -- --test-threads=1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rows = @(Select-String -Path $log -Pattern '^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;')
+          $passed = 0
+          foreach ($row in $rows) { $passed += [int]$row.Matches[0].Groups[1].Value }
+          if ($rows.Count -ne 9 -or $passed -lt 79) {
+            throw "Expected 9 suites and at least 79 passing tests, got $($rows.Count) suites and $passed passes."
+          }
