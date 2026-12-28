@@ -17242,8 +17242,50 @@ mod os_text_clipboard {
         }
     }
 
+    struct ChildKillOnDrop(Option<std::process::Child>);
+
+    impl ChildKillOnDrop {
+        fn new(child: std::process::Child) -> Self {
+            Self(Some(child))
+        }
+
+        fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+            self.0.as_mut().and_then(|child| child.stdin.take())
+        }
+
+        fn finish_after_write(mut self, write_ok: bool) {
+            if let Some(mut child) = self.0.take() {
+                if !write_ok {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for ChildKillOnDrop {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn build_write_task(
+        child: ChildKillOnDrop,
+        mut stdin: std::process::ChildStdin,
+        payload: Vec<u8>,
+    ) -> impl FnOnce() {
+        move || {
+            let write_ok = stdin.write_all(&payload).is_ok();
+            drop(stdin);
+            child.finish_after_write(write_ok);
+        }
+    }
+
     fn run_write(program: &str, args: &[&str], text: &str) -> bool {
-        let Ok(mut child) = Command::new(program)
+        let Ok(child) = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -17252,30 +17294,18 @@ mod os_text_clipboard {
         else {
             return false;
         };
+        let mut child = ChildKillOnDrop::new(child);
         let payload = cap_utf8_prefix(text, MAX_CLIPBOARD_WRITE_BYTES)
             .as_bytes()
             .to_vec();
-        let Some(mut stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+        let Some(stdin) = child.take_stdin() else {
             return false;
         };
-        let spawned = std::thread::Builder::new()
+        let task = build_write_task(child, stdin, payload);
+        std::thread::Builder::new()
             .name("desk-clip-write".into())
-            .spawn(move || {
-                let write_err = stdin.write_all(&payload).is_err();
-                drop(stdin);
-                if write_err {
-                    let _ = child.kill();
-                }
-                let _ = child.wait();
-            });
-        if spawned.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return false;
-        }
-        true
+            .spawn(task)
+            .is_ok()
     }
 
     #[cfg(target_os = "macos")]
@@ -17315,5 +17345,70 @@ mod os_text_clipboard {
         }
         run_write("xclip", &["-selection", "clipboard", "-i"], text)
             || run_write("xsel", &["--clipboard", "--input"], text)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[cfg(unix)]
+        fn assert_reaped(pid: u32) {
+            // SAFETY: only query our own helper PID, with no status pointer or blocking wait.
+            let result = unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+            let error = std::io::Error::last_os_error();
+            assert_eq!(result, -1, "helper was still running or had not been reaped");
+            assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+        }
+
+        #[test]
+        fn child_guard_kills_and_reaps_when_unstarted_write_task_drops() {
+            let mut raw = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn disposable cat helper");
+            let mut stdout = raw.stdout.take().expect("piped stdout");
+            #[cfg(unix)]
+            let pid = raw.id();
+            let mut guard = ChildKillOnDrop::new(raw);
+            let stdin = guard.take_stdin().expect("piped stdin");
+            let task = build_write_task(guard, stdin, b"never-written".to_vec());
+            drop(task);
+            #[cfg(unix)]
+            assert_reaped(pid);
+            let mut out = Vec::new();
+            stdout.read_to_end(&mut out).expect("read stdout to EOF");
+            assert!(out.is_empty(), "unstarted write task must kill child without writing");
+        }
+
+        #[test]
+        fn write_task_writes_payload_closes_stdin_and_waits_cleanly() {
+            let mut raw = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn disposable cat helper");
+            let mut stdout = raw.stdout.take().expect("piped stdout");
+            #[cfg(unix)]
+            let pid = raw.id();
+            let mut guard = ChildKillOnDrop::new(raw);
+            let stdin = guard.take_stdin().expect("piped stdin");
+            let task = build_write_task(guard, stdin, b"xin chao".to_vec());
+            task();
+            #[cfg(unix)]
+            assert_reaped(pid);
+            let mut out = Vec::new();
+            stdout.read_to_end(&mut out).expect("read echoed bytes");
+            assert_eq!(out, b"xin chao");
+        }
+
+        #[test]
+        fn cap_utf8_prefix_preserves_utf8_boundary() {
+            assert_eq!(cap_utf8_prefix("xin chào", 6), "xin ch");
+            assert_eq!(cap_utf8_prefix("xin chào", 7), "xin ch");
+            assert_eq!(cap_utf8_prefix("xin chào", 8), "xin chà");
+        }
     }
 }
