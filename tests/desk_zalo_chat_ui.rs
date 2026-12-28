@@ -1543,3 +1543,88 @@ fn desk_native_group_metadata_and_album_require_matching_account() {
     let out = render_frames(&ctx, bounds, &mut desk, vec![]);
     assert!(!collect_labels(&out).iter().any(|t| t.contains("25 thành viên") || t == "4 ảnh"));
 }
+
+#[test]
+fn desk_bridge_group_header_member_count_crm_alias_and_account_separator() {
+    let ctx = egui::Context::default();
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+
+    let render_bridge_group = |payload: serde_json::Value| -> Vec<String> {
+        let thread: DeskThread = serde_json::from_value(payload).expect("valid Bridge DeskThread");
+        let mut desk = DeskNativeZaloTestHarness::new(vec![thread.clone()], vec![]);
+        desk.set_active_conv_and_messages(thread, vec![]);
+        collect_labels(&render_frames(&ctx, bounds, &mut desk, vec![]))
+    };
+
+    // 1. Official member_count=25 + distinct padded crm_alias + padded account_name -> trimmed badge & separator, no native group needed.
+    let labels_full = render_bridge_group(serde_json::json!({
+        "id": "conv_br_25",
+        "customer_name": "  Nhóm Nguồn A  ",
+        "crm_alias": "  Khách VIP Laptop  ",
+        "external_thread_id": "zalo:conn_1:88001",
+        "channel_type": "ZALO",
+        "channel_short": "Zalo",
+        "peer_kind": "GROUP",
+        "member_count": 25,
+        "account_id": "acc_1",
+        "account_name": "  Zalo Sale A  ",
+        "handoff_state": "HUMAN_ACTIVE"
+    }));
+    assert!(labels_full.iter().any(|l| l == "CRM: Khách VIP Laptop"), "{labels_full:?}");
+    assert!(labels_full.iter().any(|l| l == "25 thành viên · Zalo Sale A"), "{labels_full:?}");
+
+    // 2. Official member_count=25 + whitespace account_name -> NO trailing middot; whitespace crm_alias -> NO CRM badge.
+    let labels_no_acc = render_bridge_group(serde_json::json!({
+        "id": "conv_br_no_acc",
+        "customer_name": "Nhóm Nguồn B",
+        "crm_alias": "   ",
+        "external_thread_id": "zalo:conn_1:88002",
+        "channel_type": "ZALO",
+        "channel_short": "Zalo",
+        "peer_kind": "GROUP",
+        "member_count": 25,
+        "account_id": "acc_1",
+        "account_name": "   ",
+        "handoff_state": "HUMAN_ACTIVE"
+    }));
+    assert!(labels_no_acc.iter().any(|l| l == "25 thành viên"), "{labels_no_acc:?}");
+    assert!(!labels_no_acc.iter().any(|l| l.contains("25 thành viên ·")), "{labels_no_acc:?}");
+    assert!(!labels_no_acc.iter().any(|l| l.starts_with("CRM:")), "{labels_no_acc:?}");
+
+    // 3. Missing (null) and zero member_count -> unknown fallback; duplicate crm_alias (after trim) -> NO CRM badge.
+    for raw_count in [serde_json::Value::Null, serde_json::json!(0)] {
+        let labels_unknown = render_bridge_group(serde_json::json!({
+            "id": "conv_br_unk",
+            "customer_name": "  Nhóm Trùng Tên  ",
+            "crm_alias": "Nhóm Trùng Tên",
+            "external_thread_id": "zalo:conn_1:88003",
+            "channel_type": "ZALO",
+            "channel_short": "Zalo",
+            "peer_kind": "GROUP",
+            "member_count": raw_count,
+            "account_id": "acc_1",
+            "account_name": "Zalo Sale B",
+            "handoff_state": "HUMAN_ACTIVE"
+        }));
+        assert!(labels_unknown.iter().any(|l| l == "Chưa đồng bộ số thành viên · Zalo Sale B"), "{labels_unknown:?}");
+        assert!(!labels_unknown.iter().any(|l| l.contains("0 thành viên")), "{labels_unknown:?}");
+        assert!(!labels_unknown.iter().any(|l| l.starts_with("CRM:")), "{labels_unknown:?}");
+    }
+
+    // 4. Unknown member_count + whitespace account_name -> clean fallback without trailing middot.
+    let labels_unk_no_acc = render_bridge_group(serde_json::json!({
+        "id": "conv_br_unk_no_acc",
+        "customer_name": "Nhóm Chưa Đồng Bộ",
+        "crm_alias": "",
+        "external_thread_id": "zalo:conn_1:88004",
+        "channel_type": "ZALO",
+        "channel_short": "Zalo",
+        "peer_kind": "GROUP",
+        "member_count": null,
+        "account_id": "acc_1",
+        "account_name": "  ",
+        "handoff_state": "HUMAN_ACTIVE"
+    }));
+    assert!(labels_unk_no_acc.iter().any(|l| l == "Chưa đồng bộ số thành viên"), "{labels_unk_no_acc:?}");
+    assert!(!labels_unk_no_acc.iter().any(|l| l.contains("Chưa đồng bộ số thành viên ·")), "{labels_unk_no_acc:?}");
+}

@@ -9567,29 +9567,35 @@ impl CitiLapDeskState {
                                     .color(pal.text_primary)
                                     .size(14.5),
                             );
-                            if !conv.crm_alias.is_empty() && conv.crm_alias != conv.customer_name {
+                            let alias = conv.crm_alias.trim();
+                            if !alias.is_empty() && alias != conv.customer_name.trim() {
                                 paint_mini_badge(
                                     ui,
-                                    &format!("CRM: {}", truncate_chars(&conv.crm_alias, 18)),
+                                    &format!("CRM: {}", truncate_chars(alias, 18)),
                                     pal.text_muted,
                                     pal,
                                 );
                             }
                             paint_mini_badge(ui, &conv.channel_short, ch_color, pal);
                         });
+                        let account_name = conv.account_name.trim();
                         ui.label(
                             RichText::new(if let Some(n) = member_count {
-                                format!("{n} thành viên · {}", conv.account_name)
+                                if account_name.is_empty() {
+                                    format!("{n} thành viên")
+                                } else {
+                                    format!("{n} thành viên · {account_name}")
+                                }
                             } else if compact_group {
-                                if conv.account_name.is_empty() {
+                                if account_name.is_empty() {
                                     "Chưa đồng bộ số thành viên".to_string()
                                 } else {
-                                    format!("Chưa đồng bộ số thành viên · {}", conv.account_name)
+                                    format!("Chưa đồng bộ số thành viên · {account_name}")
                                 }
-                            } else if conv.account_name.is_empty() {
+                            } else if account_name.is_empty() {
                                 "Tài khoản gửi: Chưa rõ".to_string()
                             } else {
-                                format!("Tài khoản gửi: {}", conv.account_name)
+                                format!("Tài khoản gửi: {account_name}")
                             })
                             .color(pal.text_muted)
                             .size(11.0),
