@@ -9529,7 +9529,8 @@ impl CitiLapDeskState {
             matched_group(&conv, &self.native_zalo, &self.connections)
         } else { None };
         if let Some(group) = native_group { apply_group_title(&mut conv, group); }
-        let member_count = native_group.and_then(|g| g.presentation.member_count).filter(|n| *n > 0);
+        let member_count = conv.member_count.filter(|n| compact_group && *n > 0)
+            .or_else(|| native_group.and_then(|g| g.presentation.member_count).filter(|n| *n > 0));
         let native_albums = native_group.map(|g| native_album_positions(g, &self.safety.active_messages))
             .unwrap_or_default();
         egui::Frame::NONE
@@ -9566,11 +9567,25 @@ impl CitiLapDeskState {
                                     .color(pal.text_primary)
                                     .size(14.5),
                             );
+                            if !conv.crm_alias.is_empty() && conv.crm_alias != conv.customer_name {
+                                paint_mini_badge(
+                                    ui,
+                                    &format!("CRM: {}", truncate_chars(&conv.crm_alias, 18)),
+                                    pal.text_muted,
+                                    pal,
+                                );
+                            }
                             paint_mini_badge(ui, &conv.channel_short, ch_color, pal);
                         });
                         ui.label(
                             RichText::new(if let Some(n) = member_count {
                                 format!("{n} thành viên · {}", conv.account_name)
+                            } else if compact_group {
+                                if conv.account_name.is_empty() {
+                                    "Chưa đồng bộ số thành viên".to_string()
+                                } else {
+                                    format!("Chưa đồng bộ số thành viên · {}", conv.account_name)
+                                }
                             } else if conv.account_name.is_empty() {
                                 "Tài khoản gửi: Chưa rõ".to_string()
                             } else {
@@ -10611,17 +10626,7 @@ impl CitiLapDeskState {
                                 } else if !album_urls.is_empty() {
                                     let expanded = expanded_albums.contains(&m.id);
                                     let total = album_urls.len();
-                                    let feature_four = compact_group
-                                        && total == 4
-                                        && album_urls.iter().all(|url| match images.get(url) {
-                                            Some(DeskImage::Ready(ready)) => {
-                                                let [tw, th] = ready.texture.resolution();
-                                                tw > th
-                                            }
-                                            _ => true,
-                                        });
-                                    let grid_w = if feature_four { inner_max_w.min(avail_w * 0.46).max(96.0) }
-                                        else { album_grid_width(total, inner_max_w) };
+                                    let grid_w = album_grid_width(total, inner_max_w);
                                     let (shown, hidden) = visible_tiles(total, expanded);
                                     let collapsible = collapse_limit(total).is_some();
                                     ui.horizontal(|ui| {
@@ -10677,24 +10682,9 @@ impl CitiLapDeskState {
                                     let old_spacing = ui.spacing().item_spacing;
                                     ui.spacing_mut().item_spacing = Vec2::splat(ALBUM_GAP);
                                     let mut next_idx = 0usize;
-                                    let rows = if feature_four { vec![2, 1, 1] } else { album_row_plan(shown, album_columns(total)) };
+                                    let rows = album_row_plan(shown, album_columns(total));
                                     for cols in rows {
-                                        let h = if feature_four {
-                                            let aspect = album_urls.get(next_idx).and_then(|url| images.get(url))
-                                                .and_then(|image| match image {
-                                                    DeskImage::Ready(ready) => {
-                                                        let [w, h] = ready.texture.resolution();
-                                                        Some(h as f32 / w.max(1) as f32)
-                                                    }
-                                                    _ => None,
-                                                }).unwrap_or(0.5625);
-                                            let clamped_aspect = aspect.clamp(0.35, 0.75);
-                                            if cols == 2 {
-                                                ((grid_w - ALBUM_GAP) * 0.5 * clamped_aspect).round()
-                                            } else {
-                                                (grid_w * clamped_aspect).round()
-                                            }
-                                        } else { row_height(cols, grid_w) };
+                                        let h = row_height(cols, grid_w);
                                         let widths = row_tile_widths(cols, grid_w);
                                         ui.horizontal(|ui| {
                                             for w in widths {
@@ -15578,8 +15568,9 @@ fn native_album_positions(
         let Some(mapped) = mapped else { continue; };
         let Some(lo) = mapped.iter().map(|(i, _)| *i).min() else { continue; };
         if mapped.iter().any(|(i, _)| *i >= lo + len) { continue; }
-        let members: HashSet<_> = rows[lo..lo + len].iter().map(|m| m.sender_id.trim()).filter(|s| !s.is_empty()).collect();
-        if members.len() > 1 { continue; }
+        if !rows[lo..lo + len].iter().all(|m| same_desk_message_sender_identity(&rows[lo], m, true)) {
+            continue;
+        }
         result.insert(lo, messages::album_display_order(&mapped).into_iter().map(|(i, _)| i).collect());
     }
     result
@@ -15629,22 +15620,17 @@ pub fn desk_photo_album_run_lengths_for_peer(
             i += 1;
             continue;
         }
-        let legacy_group = is_group && first.sender_origin == "CUSTOMER"
-            && first.sender_id.trim().is_empty() && !first.sender_name.trim().is_empty()
-            && first.created_at_ms > 0;
-        let mut external_ids = std::collections::HashSet::new();
         let mut captions = 0;
         let mut ids = std::collections::HashSet::new();
+        let mut external_ids = std::collections::HashSet::new();
         let mut slots = HashSet::new();
         let complete = msgs[i..i + len].iter().all(|m| {
             captions += usize::from(!desk_photo_caption(m).is_empty());
+            let ext_id = m.external_msg_id.trim();
             captions <= 1 && !m.id.is_empty() && ids.insert(m.id.as_str())
+                && (ext_id.is_empty() || external_ids.insert(ext_id))
                 && is_desk_single_photo_for_group(m) && m.reply_to.is_none()
-                && (same_desk_message_sender_identity(first, m, is_group)
-                    || (legacy_group && m.sender_origin == first.sender_origin
-                        && m.sender_id.trim().is_empty() && m.sender_name.trim() == first.sender_name.trim()
-                        && !m.external_msg_id.trim().is_empty() && external_ids.insert(m.external_msg_id.trim())
-                        && m.created_at_ms.abs_diff(first.created_at_ms) <= 60_000))
+                && same_desk_message_sender_identity(first, m, is_group)
                 && desk_vn_day(first.created_at_ms) == desk_vn_day(m.created_at_ms)
                 && m.media_metadata.as_ref().and_then(|mm| mm.album_layout.as_ref())
                     .is_some_and(|g| g.id == group.id && g.total == group.total && g.index < group.total && slots.insert(g.index))

@@ -1301,6 +1301,8 @@ pub struct DeskThread {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub customer_name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub crm_alias: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub external_thread_id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub channel_type: String,
@@ -1310,6 +1312,8 @@ pub struct DeskThread {
     pub is_pancake: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub peer_kind: String,
+    #[serde(default)]
+    pub member_count: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub account_id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -9816,10 +9820,12 @@ fn build_native_zalo_desk_thread(
     Some(DeskThread {
         id: make_native_zalo_conv_id(clean_uin, tid),
         customer_name,
+        crm_alias: String::new(),
         external_thread_id: format!("zalo_native:{clean_uin}:{tid}"),
         channel_type: "ZALO".to_string(),
         channel_short: "Zalo".to_string(),
         is_pancake: false,
+        member_count: thread.presentation.member_count.filter(|n| thread.is_group && *n > 0),
         peer_kind: if thread.is_group {
             "GROUP".to_string()
         } else {
