@@ -60,6 +60,7 @@ fn ready_thread_state(conv_id: &str, stop_all: bool, handoff_state: &str) -> Des
             private_reply: false,
             spec_card: true,
             quote: true,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -899,6 +900,8 @@ fn avatars_propagate_persist_across_thread_switch_render_circular_and_video_thum
     assert_eq!(harness.current_avatar_generation(), av_gen_before);
     assert_eq!(harness.avatar_cache_len(), 2);
 
+    // Keep the seeded thumbnail and its caption in view even at 480 x 820.
+    harness.set_active_conv_and_messages(t_501.clone(), vec![native_msgs[0].clone()]);
     for width in [480.0_f32, 1280.0_f32] {
         let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 820.0));
         let mut output = egui::FullOutput::default();
@@ -916,10 +919,10 @@ fn avatars_propagate_persist_across_thread_switch_render_circular_and_video_thum
         let video_text_pos = labels
             .iter()
             .position(|l| l == "Video test máy")
-            .expect("video message caption");
+            .unwrap_or_else(|| panic!("video message caption at {width}: {labels:?}"));
         let open_video_pos = labels
             .iter()
-            .position(|l| l == "Mở video")
+            .position(|l| l == "▶ Mở video")
             .expect("missing 'Mở video'");
         assert!(
             video_text_pos < open_video_pos,
@@ -974,7 +977,7 @@ fn avatars_propagate_persist_across_thread_switch_render_circular_and_video_thum
         .expect("missing '▶ Video'");
     let open_pos = load_labels
         .iter()
-        .position(|l| l == "Mở video")
+        .position(|l| l == "▶ Mở video")
         .expect("missing 'Mở video'");
     assert!(play_pos < open_pos);
     assert!(!load_labels[play_pos..=open_pos].iter().any(|l| l == "Ảnh"));

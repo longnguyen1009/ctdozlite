@@ -214,11 +214,27 @@ fn p0_group_never_clusters_different_or_unknown_members_for_bubbles_or_albums() 
         vec![1, 1]
     );
 
-    // Same verified group member sending 2 photos DOES merge into an album
+    // A verified sender alone cannot establish album membership.
     let mut p1b = p1.clone();
     p1b.id = "p1b".to_string();
     p1b.created_at_ms = 1_700_000_004_000;
     p1b.media_urls = vec!["https://cdn.zdn.vn/1b.jpg".to_string()];
+    let runs = |a: &DeskMessage, b: &DeskMessage| {
+        DeskNativeZaloTestHarness::album_run_lengths_for_peer_for_test(&[a.clone(), b.clone()], true)
+    };
+    assert_eq!(runs(&p1, &p1b), [1,1]);
+    let layout = |id: &str, index: u32, total: u32| serde_json::from_value(serde_json::json!({
+        "album_layout":{"id":id,"index":index,"total":total}
+    })).unwrap();
+    p1.media_metadata = Some(layout("test", 0, 2));
+    for other in [layout("other",1,2),layout("test",0,2),layout("test",1,3)] {
+        p1b.media_metadata = Some(other);
+        assert_eq!(runs(&p1,&p1b), [1,1]);
+    }
+    p1b.media_metadata = Some(layout("test",1,2));
+    let mut changed = p1b.clone();
+    changed.sender_id = "other".into();
+    assert_eq!(runs(&p1,&changed), [1,1]);
     assert_eq!(
         DeskNativeZaloTestHarness::album_run_lengths_for_peer_for_test(&[p1, p1b], true),
         vec![2, 0]
@@ -386,6 +402,7 @@ fn p1_gui_renders_all_media_kinds_mentions_reactions_and_quotes_cleanly() {
     m_text.mentions = vec![DeskMessageMention {
         user_id: "sale_1".to_string(),
         name: "SaleLinh".to_string(),
+        ..Default::default()
     }];
     m_text.reactions = vec![DeskMessageReaction {
         icon: "❤️".to_string(),
@@ -789,4 +806,148 @@ fn review7_unfocused_initial_messages_loaded_suppresses_mark_read_until_focused_
         Some("m2"),
         "MarkRead must ack only the last rendered message, not unloaded conv.last_message_id"
     );
+}
+
+#[test]
+fn p01_preview_only_quote_never_jumps_never_refreshes_and_yields_to_resolved_or_recall() {
+    use serde_json::json;
+    use zalo_rust::citilap_bridge::{
+        is_realtime_message_incomplete, resolve_desk_quote_preview,
+        resolve_desk_quote_target_index, upsert_desk_message_monotonic,
+    };
+
+    let parent = make_msg("m_parent", "u1", "Thắng", 1_700_000_000_000, "Máy còn sẵn");
+    let preview_only_val = json!({
+        "id": "m_parent",
+        "sender_name": "",
+        "content_text": "Đoạn xem trước chỉ xem",
+        "content_kind": "TEXT",
+        "preview_only": true
+    });
+
+    assert_eq!(
+        resolve_desk_quote_target_index(&[parent.clone()], &preview_only_val),
+        None,
+        "preview_only must never resolve a jump target even if id collides"
+    );
+    let preview = resolve_desk_quote_preview(&[parent.clone()], &preview_only_val);
+    assert!(preview.preview_only);
+    assert_eq!(preview.target_idx, None);
+    assert_eq!(preview.target_msg_id, None);
+    assert_eq!(preview.snippet, "Đoạn xem trước chỉ xem");
+
+    let mut msg = make_msg("m_child", "u2", "Vương", 1_700_000_010_000, "Ok chốt");
+    msg.reply_to = Some(preview_only_val.clone());
+    assert!(
+        !is_realtime_message_incomplete(&msg, true, &[parent.clone()]),
+        "preview_only with text must not trigger repeated authoritative refreshes"
+    );
+
+    let mut list = vec![msg.clone()];
+    let mut resolved_update = make_msg("m_child", "u2", "Vương", 1_700_000_010_000, "Ok chốt");
+    resolved_update.reply_to = Some(json!({
+        "id": "m_parent",
+        "sender_name": "Thắng",
+        "content_text": "Máy còn sẵn",
+        "content_kind": "TEXT"
+    }));
+    upsert_desk_message_monotonic(&mut list, resolved_update);
+    assert_eq!(
+        list[0]
+            .reply_to
+            .as_ref()
+            .and_then(|v| v.get("preview_only"))
+            .and_then(|v| v.as_bool()),
+        None,
+        "resolved reply_to must upgrade preview_only"
+    );
+
+    // Incoming preview_only must NOT downgrade resolved reply_to
+    let mut downgrade_attempt = make_msg("m_child", "u2", "Vương", 1_700_000_010_000, "Ok chốt");
+    downgrade_attempt.reply_to = Some(preview_only_val);
+    upsert_desk_message_monotonic(&mut list, downgrade_attempt);
+    assert_eq!(
+        list[0]
+            .reply_to
+            .as_ref()
+            .and_then(|v| v.get("id"))
+            .and_then(|v| v.as_str()),
+        Some("m_parent")
+    );
+
+    // Recalling the message must clear reply_to
+    let mut recall_update = make_msg("m_child", "u2", "Vương", 1_700_000_010_000, "");
+    recall_update.is_recalled = true;
+    upsert_desk_message_monotonic(&mut list, recall_update);
+    assert!(list[0].is_recalled);
+    assert!(list[0].reply_to.is_none(), "recalled message must clear reply_to");
+}
+
+#[test]
+fn parity82_group_sender_and_quote_use_loaded_identity() {
+    use zalo_rust::citilap_bridge::same_desk_message_sender_identity;
+    let mut a = make_msg("g1", "member", "Mai Anh", 1, "Đã cập nhật");
+    let preview = resolve_desk_quote_preview(&[a.clone()], &json!({
+        "id":"g1", "sender_name":"Tên cũ", "content_text":"Đã cập nhật"
+    }));
+    assert_eq!(preview.sender_name, "Mai Anh");
+    for origin in ["CUSTOMER", "HUMAN_CHATWOOT"] {
+        a.sender_origin = origin.into();
+        for id in ["", "0", "unknown"] {
+            a.sender_id = id.into();
+            assert!(!same_desk_message_sender_identity(&a, &a, true));
+        }
+    }
+}
+
+#[test]
+fn parity82_group_mention_and_avatar_permissions() {
+    use eframe::egui;
+    let url = "https://s120-ava-talk.zadn.vn/member/123.jpg";
+    for (allowed, scope, expected) in [(true, "acc_1", true), (false, "acc_1", false), (true, "acc_2", false)] {
+        let conv = make_group_thread("grp");
+        let mut h = DeskNativeZaloTestHarness::new(vec![conv.clone()], vec![]);
+        h.set_current_user_for_test(Some(serde_json::from_value(json!({
+            "user_id":"sale", "role":"SALE", "account_scope_mode":"EXPLICIT",
+            "allowed_account_ids":[scope], "permissions":{"view":true, "read_attachments":allowed}
+        })).unwrap()));
+        let m: DeskMessage = serde_json::from_value(json!({
+            "id":"g1", "sender_origin":"CUSTOMER", "sender_name":"A", "sender_id":"123",
+            "sender_avatar_url":url, "content_kind":"TEXT", "content_text":"😀 @Mai Anh ơi",
+            "mentions":[{"uid":"321","pos":3,"len":8}]
+        })).unwrap();
+        h.set_active_conv_and_messages(conv, vec![m]);
+        let rx = h.attach_mock_cmd_channel();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 800.))),
+            ..Default::default()
+        }, |ui| h.render_full_desk_with_zalo_for_test(ui, false, ""));
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(t) => t.galley.job.sections.iter().any(|s| {
+                s.format.background != egui::Color32::TRANSPARENT && &t.galley.text()[s.byte_range.start.0..s.byte_range.end.0] == "@Mai Anh"
+            }),
+            _ => false,
+        }), "full UTF-16 mention");
+        assert_eq!(rx.try_iter().any(|cmd| matches!(cmd, DeskCmd::FetchAvatar { url: u, .. } if u == url)), expected);
+    }
+}
+
+#[test]
+fn parity82_member_avatar_bound_to_exact_wire_id() {
+    use zalo_rust::chat::{ChatMessage, SidebarMember, Thread};
+    use zalo_rust::citilap_bridge::{build_zalo_push_message, clamp_zalo_push_message};
+    let url = "https://s120-ava-talk.zadn.vn/member/123.jpg";
+    let mut thread = Thread { id:"50001".into(), is_group:true, ..Default::default() };
+    thread.presentation.members.push(SidebarMember {
+        id:"123".into(), name:"Mai Anh".into(), avatar:Some(url.into()), ..Default::default()
+    });
+    for (sender, expected) in [(Some("123"), Some(url)), (None, None), (Some("456"), None)] {
+        let mut m = ChatMessage { id:"777".into(), sender:"Mai Anh".into(), text:"hello".into(), ..Default::default() };
+        m.wire_ref.sender = sender.map(|id| json!(id));
+        let push = build_zalo_push_message("9010021", &thread, &m).unwrap();
+        let wire = serde_json::to_value(clamp_zalo_push_message(&push)).unwrap();
+        assert_eq!(wire["senderAvatar"].as_str(), expected);
+    }
 }

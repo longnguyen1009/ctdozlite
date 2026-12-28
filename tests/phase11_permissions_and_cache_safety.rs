@@ -9,6 +9,7 @@ use zalo_rust::citilap_bridge::{
     BridgeConfig, DeskBootstrap, DeskCacheScope, DeskCurrentUser, DeskEvent, DeskLocalCacheStore,
     DeskMessage, DeskThread, DeskThreadsResponse, DeskWhoCounts, LoadedDeskSettings,
 };
+use zalo_rust::citilap_bridge::DeskCmd;
 use zalo_rust::gui::DeskNativeZaloTestHarness;
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -386,4 +387,130 @@ fn b6_manual_send_carries_expected_handoff_version_and_b7_policy_change_cancels_
     );
     assert_eq!(harness.bridge_threads_len_for_test(), 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn p33_bootstrap_replays_from_scoped_checkpoint_before_accepting_live_events() {
+    let ctx = eframe::egui::Context::default();
+    let origin = "http://127.0.0.1:8080";
+    let dir = unique_temp_dir("p33_checkpoint");
+    let store = DeskLocalCacheStore::new(dir.clone());
+    let user = make_user("sale", "SALE", &["long"], "v1");
+    let scope = DeskCacheScope::from_validated(origin, &user).expect("scope");
+    store.save_sync_snapshot_scoped(&scope, 7, &[]).expect("seed");
+    let mut h = DeskNativeZaloTestHarness::with_settings_for_test(LoadedDeskSettings {
+        cfg: BridgeConfig { base_url: origin.into(), api_token: "offline_sale".into() },
+        ..Default::default()
+    });
+    h.set_local_cache_for_test(store);
+    let rx = h.attach_mock_cmd_channel();
+    h.apply_event_for_test(&ctx, DeskEvent::BootstrapLoaded(DeskBootstrap {
+        ok: true, current_user: Some(user), latest_cursor: 21, ..Default::default()
+    }));
+    assert_eq!(h.sync_cursor_for_test(), Some(7));
+    assert!(rx.try_iter().any(|c| matches!(c, DeskCmd::FetchSync { query } if query.after_cursor == 7)));
+    h.apply_event_for_test(&ctx, DeskEvent::SseSyncConnected {
+        latest_cursor: 22, next_cursor: Some(22), replay_count: 0,
+        has_more: false, resync_required: false, resync_reason: None,
+    });
+    assert!(h.sync_catchup_pending_for_test());
+    assert_eq!(h.sync_cursor_for_test(), Some(7));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn p32_cache_refresh_retries_until_verified_and_stops_after_revocation() {
+    let ctx = eframe::egui::Context::default();
+    let mut h = DeskNativeZaloTestHarness::with_settings_for_test(LoadedDeskSettings {
+        cfg: BridgeConfig {
+            base_url: "http://127.0.0.1:8080".into(),
+            api_token: "offline_sale".into(),
+        },
+        ..Default::default()
+    });
+    let rx = h.attach_mock_cmd_channel();
+    let count = || rx.try_iter().filter(|c| matches!(c, DeskCmd::Bootstrap)).count();
+    let boot = DeskBootstrap {
+        ok: true,
+        current_user: Some(make_user("sale", "SALE", &["long"], "v1")),
+        ..Default::default()
+    };
+    h.apply_event_for_test(&ctx, DeskEvent::BootstrapLoaded(boot.clone()));
+    h.set_draft_text("conv", "draft");
+    count();
+    h.check_cache_age_for_test(&ctx, 599);
+    assert_eq!(count(), 0);
+    h.check_cache_age_for_test(&ctx, 600);
+    assert_eq!(count(), 1);
+    h.apply_event_for_test(&ctx, DeskEvent::BootstrapLoaded(DeskBootstrap {
+        ok: false,
+        ..Default::default()
+    }));
+    h.check_cache_age_for_test(&ctx, 629);
+    assert_eq!(count(), 0);
+    h.check_cache_age_for_test(&ctx, 630);
+    assert_eq!(count(), 1);
+    h.check_cache_age_for_test(&ctx, 660);
+    assert_eq!(count(), 1);
+    h.apply_event_for_test(&ctx, DeskEvent::BootstrapLoaded(boot.clone()));
+    h.check_cache_age_for_test(&ctx, 599);
+    assert_eq!(count(), 0);
+    assert_eq!(h.draft_text("conv"), "draft");
+    h.check_cache_age_for_test(&ctx, 600);
+    assert_eq!(count(), 1);
+    h.apply_event_for_test(&ctx, DeskEvent::AuthDenied {
+        status: 401,
+        detail: String::new(),
+        revoked: true,
+    });
+    h.check_cache_age_for_test(&ctx, 900);
+    h.poll_events_at_for_test(&ctx, 901.0);
+    h.poll_events_at_for_test(&ctx, 1000.0);
+    assert_eq!(count(), 0);
+    assert!(h.current_user_id_for_test().is_none());
+    assert_eq!(h.draft_text("conv"), "");
+    h.apply_event_for_test(&ctx, DeskEvent::BootstrapLoaded(boot));
+    assert!(h.current_user_id_for_test().is_some());
+    h.check_cache_age_for_test(&ctx, -1);
+    assert!(h.current_user_id_for_test().is_none());
+}
+
+#[test]
+fn p32_sale_cache_expires_offline_or_immediately_on_grant_change() {
+    for offline in [true, false] {
+        let ctx = eframe::egui::Context::default();
+        let origin = "http://127.0.0.1:8080";
+        let dir = unique_temp_dir("p32_cache");
+        let store = DeskLocalCacheStore::new(dir.clone());
+        let user = make_user("sale_a", "SALE", &["long"], "long_v1");
+        let scope = DeskCacheScope::from_validated(origin, &user).expect("scope");
+        let mut h = DeskNativeZaloTestHarness::with_settings_for_test(LoadedDeskSettings {
+            cfg: BridgeConfig { base_url: origin.into(), api_token: "test_sale".into() },
+            ..Default::default()
+        });
+        h.set_local_cache_for_test(store.clone());
+        let generation = h.config_gen_for_test();
+        let boot = DeskBootstrap { ok: true, current_user: Some(user), ..Default::default() };
+        h.apply_event_with_config_gen_for_test(&ctx, generation, DeskEvent::BootstrapLoaded(boot.clone()));
+        store.save_sync_snapshot_scoped(&scope, 5, &[]).expect("snapshot");
+        h.set_draft_text("conv", "private");
+        h.check_cache_age_for_test(&ctx, 899);
+        assert_eq!(h.draft_text("conv"), "private");
+        assert!(store.load_sync_snapshot_scoped(&scope).is_some());
+        if offline {
+            h.check_cache_age_for_test(&ctx, 900);
+        } else {
+            h.apply_event_with_config_gen_for_test(&ctx, generation, DeskEvent::SseSyncConnected {
+                latest_cursor: 6, next_cursor: None, replay_count: 0, has_more: false,
+                resync_required: true, resync_reason: Some("PERMISSIONS_CHANGED".into()),
+            });
+        }
+        h.apply_event_with_config_gen_for_test(&ctx, generation, DeskEvent::BootstrapLoaded(boot));
+        assert!(h.active_cache_scope_for_test().is_none());
+        assert!(h.current_user_id_for_test().is_none());
+        assert_eq!(h.draft_text("conv"), "");
+        assert!(store.load_sync_snapshot_scoped(&scope).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

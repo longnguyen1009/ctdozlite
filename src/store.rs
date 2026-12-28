@@ -4199,6 +4199,7 @@ impl MessageStore {
                     crate::ui::clock()
                 };
                 let mut backup_wire = None;
+                let mut stored_mentions = Vec::new();
                 let mut sticker_id = None;
                 let mut sticker_cate_id = None;
                 let mut sticker_type = None;
@@ -4298,6 +4299,7 @@ impl MessageStore {
                     }
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&sm.raw_json) {
                         backup_wire = val.get("backup_wire").cloned();
+                        stored_mentions = crate::citilap_bridge::push_mentions(val.get("mentions"));
                         sticker_id = val
                             .get("stickerId")
                             .or_else(|| val.get("id"))
@@ -4612,6 +4614,8 @@ impl MessageStore {
                 if let Some(wire) = backup_wire {
                     cm.wire_ref = crate::message_model::WireMessageRef::from_raw(&wire);
                     cm.backup_local_id = Some(cm.id.clone());
+                } else if !stored_mentions.is_empty() {
+                    cm.wire_ref.fields.insert("mentions".into(), serde_json::Value::Array(stored_mentions));
                 }
                 if cm.wire_ref.sender.is_none() {
                     if let Some(sid) = numeric_sender_id {
@@ -4966,6 +4970,12 @@ impl From<&ChatMessage> for StoredMessage {
         };
         if !m.client_message_id.trim().is_empty() && m.client_message_id != "0" {
             meta.insert("cli_msg_id".into(), serde_json::json!(m.client_message_id.trim()));
+        }
+        let mentions = crate::citilap_bridge::push_mentions(m.wire_ref.fields.get("mentions").or_else(|| {
+            m.history_source.as_ref().and_then(|s| s.pointer("/meta/mentionsList"))
+        }));
+        if !mentions.is_empty() {
+            meta.insert("mentions".into(), serde_json::Value::Array(mentions));
         }
         if let Some(ref rid) = m.reply_to_id {
             meta.insert("reply_to_id".into(), serde_json::json!(rid));

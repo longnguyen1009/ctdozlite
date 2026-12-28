@@ -275,12 +275,15 @@ fn human_active_blocks_ai_approval_but_allows_human_send_private_and_spec_card()
     assert!(state.check_private_reply("c_human").is_ok());
     assert!(state.check_send_spec_card("c_human", "TP-T14").is_ok());
 
+    // A colleague replied while this draft was open. Preserve the version the Sale saw.
+    state.active_conv.as_mut().expect("active").context_version = Some(8);
+    state.active_conv.as_mut().expect("active").handoff_version = Some(4);
     let req = state
         .prepare_send_message("c_human", "Long")
         .expect("human send allowed under HUMAN_ACTIVE");
     assert!(!req.approve_draft);
     assert_eq!(req.expected_handoff_version, Some(3));
-    assert_eq!(req.expected_context_version, None);
+    assert_eq!(req.expected_context_version, Some(7));
     assert!(is_valid_client_request_id(&req.client_request_id));
 }
 

@@ -775,6 +775,29 @@ fn p10_filtered_sync_empty_page_drain_sse_next_cursor_and_resync_preserves_uncer
 }
 
 #[test]
+fn p33_read_ack_does_not_skip_unrelated_events_and_retry_is_bounded() {
+    use zalo_rust::citilap_bridge::{sse_retry_delay, DeskEvent, DeskReadOutcome};
+    use zalo_rust::gui::DeskNativeZaloTestHarness;
+    for (attempt, cap) in [2, 4, 8, 15, 30, 30].into_iter().enumerate() {
+        let low = sse_retry_delay(attempt as u32, 0).as_millis();
+        let high = sse_retry_delay(attempt as u32, 255).as_millis();
+        assert_eq!((low, high), (cap * 750, cap * 1000));
+    }
+    let mut h = DeskNativeZaloTestHarness::new(vec![], vec![]);
+    h.set_sync_cursor_for_test(12);
+    let ctx = eframe::egui::Context::default();
+    let ack = DeskReadOutcome {
+        conv_id: "a".into(), ok: true, conflict: false, is_unread: Some(false),
+        unread_count: Some(0), marked_unread_manually: Some(false),
+        unread_version: None, sync_cursor: Some(99), provider_read_synced: None,
+        detail: String::new(),
+    };
+    h.apply_event_for_test(&ctx, DeskEvent::ReadFinished(ack.clone()));
+    h.apply_event_for_test(&ctx, DeskEvent::UnreadFinished(ack));
+    assert_eq!(h.sync_cursor_for_test(), Some(12));
+}
+
+#[test]
 fn p10_real_gui_event_path_sse_multipage_replay_cut_and_catchup() {
     use zalo_rust::citilap_bridge::{
         DeskCmd, DeskEvent, DeskEventEnvelope, DeskSyncEvent, DeskSyncResponse,
@@ -890,12 +913,34 @@ fn p10_real_gui_event_path_sse_multipage_replay_cut_and_catchup() {
     }));
     harness.poll_events_at_for_test(&ctx, 4.0);
     assert_eq!(harness.sync_cursor_for_test(), Some(16));
+    assert!(harness.sync_catchup_pending_for_test());
+    assert!(drain_cmds().iter().any(|c| matches!(
+        c, DeskCmd::FetchSync { query } if query.after_cursor == 16
+    )));
+    send_ev(DeskEvent::SyncDeltaLoaded(DeskSyncResponse {
+        ok: true,
+        after_cursor: 16,
+        next_cursor: 17,
+        latest_cursor: 17,
+        events: vec![DeskSyncEvent {
+            cursor: 17,
+            event_type: "message.created".into(),
+            conversation_id: "conv_p10".into(),
+            account_id: "acc_zalo_10001".into(),
+            entity_id: "m_17".into(),
+            data: json!({"message_id": "m_17", "content_text": "live 17"}),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+    harness.poll_events_at_for_test(&ctx, 4.5);
+    assert_eq!(harness.sync_cursor_for_test(), Some(17));
     assert!(!harness.sync_catchup_pending_for_test());
     assert!(drain_cmds()
         .iter()
-        .any(|c| matches!(c, DeskCmd::SeedSyncCursor { cursor: 16 })));
+        .any(|c| matches!(c, DeskCmd::SeedSyncCursor { cursor: 17 })));
 
-    // 2. Cut right after init (before any replay frame arrives) -> reconnect cursor stays 16
+    // 2. Cut right after init (before any replay frame arrives) -> reconnect cursor stays 17
     send_ev(DeskEvent::SseSyncConnected {
         latest_cursor: 25,
         next_cursor: Some(20),
@@ -906,10 +951,10 @@ fn p10_real_gui_event_path_sse_multipage_replay_cut_and_catchup() {
     });
     send_ev(DeskEvent::SseDisconnected);
     harness.poll_events_at_for_test(&ctx, 5.0);
-    assert_eq!(harness.sync_cursor_for_test(), Some(16));
+    assert_eq!(harness.sync_cursor_for_test(), Some(17));
     assert!(drain_cmds()
         .iter()
-        .any(|c| matches!(c, DeskCmd::SeedSyncCursor { cursor: 16 })));
+        .any(|c| matches!(c, DeskCmd::SeedSyncCursor { cursor: 17 })));
 
     // 3. Cut mid-replay after applying 17 & 18 -> reconnect cursor advances ONLY to 18
     send_ev(DeskEvent::SseSyncConnected {
@@ -956,4 +1001,52 @@ fn p10_real_gui_event_path_sse_multipage_replay_cut_and_catchup() {
         })
         .collect();
     assert_eq!(perm_fetch, vec![21]);
+}
+
+#[test]
+fn desk_p1_cursor_pages_preserve_135_unique_threads_and_replayed_read_state() {
+    use zalo_rust::citilap_bridge::DeskSyncEvent;
+    let mut state = DeskSafetyState::new();
+    let mut rows = Vec::new();
+    let mut seq = state.begin_fetch_threads(true);
+    for (page, range) in [0..60, 59..119, 118..135].into_iter().enumerate() {
+        if page > 0 {
+            let (next, cursor) = state.begin_load_more_threads().expect("next page");
+            assert_eq!(cursor, format!("page{page}"));
+            seq = next;
+        }
+        let response = DeskThreadsResponse {
+            ok: true, total: 135, has_more: page < 2,
+            next_cursor: (page < 2).then(|| format!("page{}", page + 1)),
+            threads: range.map(|i| DeskThread {
+                id: format!("c{i}"), account_id: format!("a{}", i % 2),
+                peer_kind: "GROUP".into(), avatar_url: format!("group{i}"),
+                last_sender_name: format!("sender{i}"), last_message_text: format!("text{i}"),
+                is_unread: true, unread_count: 1, unread_version: Some("v1".into()),
+                ..Default::default()
+            }).collect(),
+            ..Default::default()
+        };
+        assert!(state.apply_threads_loaded(seq, page > 0, &response));
+        merge_desk_threads(&mut rows, response.threads, page > 0);
+    }
+    assert_eq!(rows.len(), 135);
+    assert!(state.begin_load_more_threads().is_none());
+    let read = DeskSyncEvent {
+        cursor: 1, event_type: "read_watermark.updated".into(),
+        account_id: "a0".into(), conversation_id: "c118".into(),
+        data: json!({"is_unread":false,"unread_count":0,"unread_version":"v2"}),
+        ..Default::default()
+    };
+    state.apply_sync_event(&read, &mut rows);
+    assert!(state.apply_sync_event(&read, &mut rows).duplicate_cursor);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.id, format!("c{i}"));
+        assert_eq!(row.account_id, format!("a{}", i % 2));
+        assert_eq!(row.avatar_url, format!("group{i}"));
+        assert_eq!(row.last_sender_name, format!("sender{i}"));
+        assert_eq!(row.last_message_text, format!("text{i}"));
+        assert_eq!(row.is_unread, i != 118);
+        assert_eq!(row.unread_count, usize::from(i != 118));
+    }
 }

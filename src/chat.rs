@@ -3838,8 +3838,8 @@ impl MediaGroupLayout {
         let id = pick_str(&params, &["group_layout_id", "groupLayoutId"])
             .or_else(|| as_u64("group_layout_id", "groupLayoutId").map(|n| n.to_string()))
             .filter(|s| !s.is_empty() && s != "0")?;
-        let index = as_u64("id_in_group", "idInGroup").unwrap_or(0) as u32;
-        let total = as_u64("total_item_in_group", "totalItemInGroup").unwrap_or(0) as u32;
+        let index = u32::try_from(as_u64("id_in_group", "idInGroup")?).ok()?;
+        let total = u32::try_from(as_u64("total_item_in_group", "totalItemInGroup")?).ok()?;
         Some(Self { id, index, total })
     }
 

@@ -26,7 +26,7 @@ pub(crate) mod attachments;
 mod citilap_desk;
 pub use citilap_desk::{
     render_desk_for_test, render_desk_health_for_test, render_desk_with_base_url_for_test,
-    DeskNativeZaloTestHarness,
+    DeskNativeZaloTestHarness, DeskRuntimeModeTestHarness,
 };
 mod color_emoji;
 mod extension_ui;
@@ -827,7 +827,7 @@ mod win32_frameless {
         };
         if len > 0 {
             let title = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
-            if title == state.target_title {
+            if title.ends_with(state.target_title) {
                 state.matched = hwnd;
                 return 0;
             }
@@ -876,7 +876,12 @@ mod win32_frameless {
             return dc_hwnd;
         }
 
-        let by_title = find_thread_window_by_title("ctdozlite");
+        let by_title = find_thread_window_by_title("CitiLap Desk Host");
+        let by_title = if by_title == 0 {
+            find_thread_window_by_title("CitiLap Desk Sale")
+        } else {
+            by_title
+        };
         if by_title != 0 {
             return by_title;
         }
@@ -3287,6 +3292,7 @@ pub(super) struct MentionProfileSheet {
 }
 
 pub struct ZaloGuiApp {
+    runtime_mode: crate::citilap_bridge::DeskRuntimeMode,
     citilap_desk: citilap_desk::CitiLapDeskState,
     last_native_zalo_sync_sig: Option<u64>,
     dark_mode: bool,
@@ -3801,9 +3807,25 @@ fn thread_texts(threads: &[Thread]) -> impl Iterator<Item = &str> {
 impl ZaloGuiApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
+        session: Session,
+        dev_mode: bool,
+        initial_threads: Vec<Thread>,
+    ) -> Self {
+        Self::new_with_mode(
+            cc,
+            session,
+            dev_mode,
+            initial_threads,
+            crate::citilap_bridge::DeskRuntimeMode::Host,
+        )
+    }
+
+    pub fn new_with_mode(
+        cc: &eframe::CreationContext<'_>,
         mut session: Session,
         dev_mode: bool,
         initial_threads: Vec<Thread>,
+        runtime_mode: crate::citilap_bridge::DeskRuntimeMode,
     ) -> Self {
         let mut loaded_settings = AppSettings::load();
         setup_custom_fonts_with_choice(&cc.egui_ctx, &loaded_settings.font_family);
@@ -3858,35 +3880,43 @@ impl ZaloGuiApp {
 
         let (tx, rx) = channel();
 
-        // A session the server already refused is not "logged in": jump straight to the
-        // login prompt instead of re-testing it (#21).
-        let is_logged_in = session.login.is_some() && !session.is_expired_marked();
-        let (user_name, user_uin, user_avatar) = session
-            .login
-            .as_ref()
-            .map(|l| {
-                (
-                    l.display_name.clone(),
-                    l.uin.clone(),
-                    if l.avatar.is_empty() {
-                        None
-                    } else {
-                        Some(l.avatar.clone())
-                    },
-                )
-            })
-            .unwrap_or_default();
+        let is_client = runtime_mode.is_client();
+        let is_logged_in = !is_client && session.login.is_some() && !session.is_expired_marked();
+        let (user_name, user_uin, user_avatar) = if is_client {
+            (String::new(), String::new(), None)
+        } else {
+            session
+                .login
+                .as_ref()
+                .map(|l| {
+                    (
+                        l.display_name.clone(),
+                        l.uin.clone(),
+                        if l.avatar.is_empty() {
+                            None
+                        } else {
+                            Some(l.avatar.clone())
+                        },
+                    )
+                })
+                .unwrap_or_default()
+        };
 
-        // Media written from the first frame on must land in this account's cache.
-        crate::account_manager::set_active_uin(&user_uin);
-        let active_account_epoch = crate::account_manager::account_epoch();
+        let active_account_epoch = if is_client {
+            0
+        } else {
+            crate::account_manager::set_active_uin(&user_uin);
+            crate::account_manager::account_epoch()
+        };
         loaded_settings.split_priority_inbox = crate::chat::resolve_split_priority_inbox_for_uin(
             is_logged_in.then_some(user_uin.as_str()),
             &loaded_settings.split_priority_inbox_by_uin,
         );
         let now_ts = crate::login::unix_now() as i64;
-        loaded_settings.switch_account_preferences(None, &user_uin, now_ts);
-        set_backup_media_scope(&user_uin);
+        if !is_client {
+            loaded_settings.switch_account_preferences(None, &user_uin, now_ts);
+            set_backup_media_scope(&user_uin);
+        }
 
         let mut send2me_id = String::new();
         let mut threads = initial_threads;
@@ -3932,9 +3962,21 @@ impl ZaloGuiApp {
         }
         let selected_thread_index =
             startup_selected_thread_index(&threads, &loaded_settings.hidden_threads).unwrap_or(0);
-        let startup_sched_db = crate::store::db_path_for_account(&user_uin);
-        let cfg_res = crate::app_lock::AppLockConfig::load_default();
-        let has_creds = crate::account_manager::has_any_saved_credentials();
+        let startup_sched_db = if is_client {
+            String::new()
+        } else {
+            crate::store::db_path_for_account(&user_uin)
+        };
+        let cfg_res = if is_client {
+            Ok(None)
+        } else {
+            crate::app_lock::AppLockConfig::load_default()
+        };
+        let has_creds = if is_client {
+            false
+        } else {
+            crate::account_manager::has_any_saved_credentials()
+        };
         let (start_locked, corrupted) =
             crate::app_lock::should_lock_on_startup(&cfg_res, has_creds);
         let app_lock_config = cfg_res.ok().flatten().unwrap_or_default();
@@ -3945,7 +3987,8 @@ impl ZaloGuiApp {
         });
 
         let app = Self {
-            citilap_desk: citilap_desk::CitiLapDeskState::new(),
+            runtime_mode,
+            citilap_desk: citilap_desk::CitiLapDeskState::new_with_mode(runtime_mode),
             last_native_zalo_sync_sig: None,
             dark_mode,
             theme_dirty: false,
@@ -4291,18 +4334,24 @@ impl ZaloGuiApp {
             ctx: cc.egui_ctx.clone(),
         };
         #[cfg(windows)]
-        worker::start_settings_writer(&gui_tx);
+        if !is_client {
+            worker::start_settings_writer(&gui_tx);
+        }
         worker::set_receive_beta_updates(app.settings.receive_beta_updates);
-        spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
+        if !is_client {
+            spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
+        }
         ensure_cjk_font(&cc.egui_ctx, thread_texts(&app.threads));
 
-        if let Some(wtx) = WORKER_TX.get() {
-            if is_logged_in {
-                let _ = wtx.send(WorkerCmd::RefreshThreads);
-            } else {
-                let _ = wtx.send(WorkerCmd::RequestQr);
+        if !is_client {
+            if let Some(wtx) = WORKER_TX.get() {
+                if is_logged_in {
+                    let _ = wtx.send(WorkerCmd::RefreshThreads);
+                } else {
+                    let _ = wtx.send(WorkerCmd::RequestQr);
+                }
+                let _ = wtx.send(WorkerCmd::CheckForUpdates { silent: true });
             }
-            let _ = wtx.send(WorkerCmd::CheckForUpdates { silent: true });
         }
         app
     }
@@ -6488,9 +6537,9 @@ impl ZaloGuiApp {
         self.maybe_send_seen_receipt(self.selected_thread_index);
         let total_unread: usize = self.unread_counts.values().sum();
         let title = if total_unread > 0 {
-            format!("({total_unread}) ctdozlite")
+            format!("({total_unread}) {}", self.runtime_mode.window_title())
         } else {
-            "ctdozlite".to_string()
+            self.runtime_mode.window_title().to_string()
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
@@ -7601,9 +7650,9 @@ impl ZaloGuiApp {
                         if notify || (parked && unread_changed) {
                             let total_unread: usize = self.unread_counts.values().sum();
                             let title = if total_unread > 0 {
-                                format!("({total_unread}) ctdozlite")
+                                format!("({total_unread}) {}", self.runtime_mode.window_title())
                             } else {
-                                "ctdozlite".to_string()
+                                self.runtime_mode.window_title().to_string()
                             };
                             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                         }
@@ -8712,9 +8761,9 @@ impl ZaloGuiApp {
                     }
                     let total_unread: usize = self.unread_counts.values().sum();
                     let title = if total_unread > 0 {
-                        format!("({total_unread}) ctdozlite")
+                        format!("({total_unread}) {}", self.runtime_mode.window_title())
                     } else {
-                        "ctdozlite".to_string()
+                        self.runtime_mode.window_title().to_string()
                     };
                     ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                     ctx.request_repaint();
@@ -10911,24 +10960,38 @@ impl ZaloGuiApp {
 
         let pal = self.palette();
 
-        self.sync_citilap_desk_native_zalo();
+        if self.runtime_mode.is_host() {
+            self.sync_citilap_desk_native_zalo();
+        } else {
+            self.citilap_desk.mode = citilap_desk::DeskWorkspaceMode::Omnichannel;
+        }
         self.handle_frameless_resize(ctx);
         self.render_custom_title_bar(ui, &pal);
         if !self.app_locked {
-            for relayed in self.citilap_desk.tick_background_relay(ctx) {
-                if let Some(tx) = WORKER_TX.get() {
-                    let _ = tx.send(WorkerCmd::ExecuteBridgeRelayedSend(relayed));
-                } else {
-                    self.citilap_desk.on_zalo_relay_send_finished(
-                        relayed,
-                        "FAILED".to_string(),
-                        String::new(),
-                        "ZALO_WORKER_UNAVAILABLE".to_string(),
-                    );
+            if self.runtime_mode.is_host() {
+                for relayed in self.citilap_desk.tick_background_relay(ctx) {
+                    if let Some(tx) = WORKER_TX.get() {
+                        let _ = tx.send(WorkerCmd::ExecuteBridgeRelayedSend(relayed));
+                    } else {
+                        self.citilap_desk.on_zalo_relay_send_finished(
+                            relayed,
+                            "FAILED".to_string(),
+                            String::new(),
+                            "ZALO_WORKER_UNAVAILABLE".to_string(),
+                        );
+                    }
                 }
             }
-            self.citilap_desk
-                .render_mode_strip(ui, &pal, self.is_logged_in, &self.user_name);
+            self.citilap_desk.render_mode_strip(
+                ui,
+                &pal,
+                self.runtime_mode.is_host() && self.is_logged_in,
+                if self.runtime_mode.is_host() {
+                    &self.user_name
+                } else {
+                    ""
+                },
+            );
         }
         if !self.app_locked && self.dev_mode && self.dev_panel_open {
             egui::Panel::bottom("dev_inspector")
@@ -10978,102 +11041,110 @@ impl ZaloGuiApp {
             if self.incoming_popup.is_some() && self.settings.enable_notifications {
                 self.render_toast_overlay(ctx, &pal);
             }
-        } else if self.citilap_desk.mode == citilap_desk::DeskWorkspaceMode::Omnichannel {
-            self.citilap_desk
-                .set_native_zalo_call_runtime(self.account_switch_in_flight, self.active_call.is_some());
+        } else if self.runtime_mode.is_client()
+            || self.citilap_desk.mode == citilap_desk::DeskWorkspaceMode::Omnichannel
+        {
+            if self.runtime_mode.is_host() {
+                self.citilap_desk.set_native_zalo_call_runtime(
+                    self.account_switch_in_flight,
+                    self.active_call.is_some(),
+                );
+            }
             self.citilap_desk.render_workspace(ui, &pal);
             let pending_zalo_actions =
                 std::mem::take(&mut self.citilap_desk.pending_zalo_actions);
-            for action in pending_zalo_actions {
-                match action {
-                    citilap_desk::DeskNativeZaloAction::ExecuteRelayedSend(relayed) => {
-                        if let Some(tx) = WORKER_TX.get() {
-                            let _ = tx.send(WorkerCmd::ExecuteBridgeRelayedSend(relayed));
-                        } else {
-                            self.citilap_desk.on_zalo_relay_send_finished(
-                                relayed,
-                                "FAILED".to_string(),
-                                String::new(),
-                                "ZALO_WORKER_UNAVAILABLE".to_string(),
-                            );
-                        }
-                    }
-                    citilap_desk::DeskNativeZaloAction::OpenPhoneLookup {
-                        initial_phone,
-                        auto_submit,
-                    } => {
-                        self.phone_modal_open = true;
-                        let trimmed = initial_phone.trim().to_string();
-                        if !trimmed.is_empty() {
-                            self.phone_modal_input = trimmed.clone();
-                        }
-                        if auto_submit && !self.phone_modal_input.trim().is_empty() {
-                            let phone_q = self.phone_modal_input.trim().to_string();
-                            self.phone_lookup_loading = true;
-                            self.phone_lookup_error = None;
-                            self.phone_lookup_result = None;
+            if self.runtime_mode.is_host() {
+                for action in pending_zalo_actions {
+                    match action {
+                        citilap_desk::DeskNativeZaloAction::ExecuteRelayedSend(relayed) => {
                             if let Some(tx) = WORKER_TX.get() {
-                                let _ = tx.send(WorkerCmd::LookupPhone { phone: phone_q });
+                                let _ = tx.send(WorkerCmd::ExecuteBridgeRelayedSend(relayed));
+                            } else {
+                                self.citilap_desk.on_zalo_relay_send_finished(
+                                    relayed,
+                                    "FAILED".to_string(),
+                                    String::new(),
+                                    "ZALO_WORKER_UNAVAILABLE".to_string(),
+                                );
                             }
                         }
-                    }
-                    citilap_desk::DeskNativeZaloAction::OpenPhoneSync => {
-                        self.sync_popover_open = !self.sync_popover_open;
-                        if self.sync_popover_open {
-                            self.profile_menu_open = false;
+                        citilap_desk::DeskNativeZaloAction::OpenPhoneLookup {
+                            initial_phone,
+                            auto_submit,
+                        } => {
+                            self.phone_modal_open = true;
+                            let trimmed = initial_phone.trim().to_string();
+                            if !trimmed.is_empty() {
+                                self.phone_modal_input = trimmed.clone();
+                            }
+                            if auto_submit && !self.phone_modal_input.trim().is_empty() {
+                                let phone_q = self.phone_modal_input.trim().to_string();
+                                self.phone_lookup_loading = true;
+                                self.phone_lookup_error = None;
+                                self.phone_lookup_result = None;
+                                if let Some(tx) = WORKER_TX.get() {
+                                    let _ = tx.send(WorkerCmd::LookupPhone { phone: phone_q });
+                                }
+                            }
                         }
-                        ctx.request_repaint();
-                    }
-                    citilap_desk::DeskNativeZaloAction::StartCall {
-                        partner_id,
-                        partner_name,
-                        is_video,
-                    } => {
-                        match self.citilap_desk.resolve_selected_zalo_call_target(
-                            self.is_logged_in,
-                            &self.user_uin,
-                            self.account_switch_in_flight,
-                            self.active_call.is_some(),
-                            &self.settings.hidden_threads,
-                        ) {
-                            Ok(target) if target.partner_id == partner_id => {
-                                let label = if is_video {
-                                    "Đang gọi video…".to_string()
-                                } else {
-                                    "Đang gọi thoại…".to_string()
-                                };
-                                self.start_outgoing_call(
-                                    target.partner_id,
-                                    if target.partner_name.is_empty() {
-                                        partner_name
+                        citilap_desk::DeskNativeZaloAction::OpenPhoneSync => {
+                            self.sync_popover_open = !self.sync_popover_open;
+                            if self.sync_popover_open {
+                                self.profile_menu_open = false;
+                            }
+                            ctx.request_repaint();
+                        }
+                        citilap_desk::DeskNativeZaloAction::StartCall {
+                            partner_id,
+                            partner_name,
+                            is_video,
+                        } => {
+                            match self.citilap_desk.resolve_selected_zalo_call_target(
+                                self.is_logged_in,
+                                &self.user_uin,
+                                self.account_switch_in_flight,
+                                self.active_call.is_some(),
+                                &self.settings.hidden_threads,
+                            ) {
+                                Ok(target) if target.partner_id == partner_id => {
+                                    let label = if is_video {
+                                        "Đang gọi video…".to_string()
                                     } else {
-                                        target.partner_name
-                                    },
-                                    is_video,
-                                    false,
-                                    label,
-                                );
-                            }
-                            Ok(_) => {
-                                self.citilap_desk.set_error(
-                                    crate::citilap_bridge::DeskZaloCallBlockReason::UinOrConnectionMismatch
-                                        .vietnamese_message()
-                                        .to_string(),
-                                );
-                            }
-                            Err(reason) => {
-                                self.citilap_desk
-                                    .set_error(reason.vietnamese_message().to_string());
+                                        "Đang gọi thoại…".to_string()
+                                    };
+                                    self.start_outgoing_call(
+                                        target.partner_id,
+                                        if target.partner_name.is_empty() {
+                                            partner_name
+                                        } else {
+                                            target.partner_name
+                                        },
+                                        is_video,
+                                        false,
+                                        label,
+                                    );
+                                }
+                                Ok(_) => {
+                                    self.citilap_desk.set_error(
+                                        crate::citilap_bridge::DeskZaloCallBlockReason::UinOrConnectionMismatch
+                                            .vietnamese_message()
+                                            .to_string(),
+                                    );
+                                }
+                                Err(reason) => {
+                                    self.citilap_desk
+                                        .set_error(reason.vietnamese_message().to_string());
+                                }
                             }
                         }
                     }
                 }
+                self.render_phone_lookup_modal(ctx, &pal);
+                self.render_sync_popover(ctx, &pal);
+                self.render_call_overlay(ctx, &pal);
+                self.render_app_lock_setup_modal(ctx, &pal);
+                self.render_logout_confirm(ctx, &pal);
             }
-            self.render_phone_lookup_modal(ctx, &pal);
-            self.render_sync_popover(ctx, &pal);
-            self.render_call_overlay(ctx, &pal);
-            self.render_app_lock_setup_modal(ctx, &pal);
-            self.render_logout_confirm(ctx, &pal);
             #[cfg(windows)]
             self.render_toast_overlay(ctx, &pal);
             if std::mem::take(&mut self.citilap_desk.new_unread)
@@ -11784,8 +11855,9 @@ impl ZaloGuiApp {
                     }
 
                     ui.add_space(6.0);
+                    let app_title = self.runtime_mode.window_title();
                     ui.label(
-                        RichText::new("ctdozlite")
+                        RichText::new(app_title)
                             .color(pal.text_primary)
                             .size(13.5)
                             .strong(),
@@ -11801,12 +11873,14 @@ impl ZaloGuiApp {
                         );
                     }
 
-                    if title_bar_shows_user_name(
-                        compact_title_bar,
-                        self.is_logged_in,
-                        self.app_locked,
-                        &self.user_name,
-                    ) {
+                    if self.runtime_mode.is_host()
+                        && title_bar_shows_user_name(
+                            compact_title_bar,
+                            self.is_logged_in,
+                            self.app_locked,
+                            &self.user_name,
+                        )
+                    {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(format!("·  {}", truncate_chars(&self.user_name, 18)))
@@ -12021,11 +12095,13 @@ impl ZaloGuiApp {
 
                         buttons_left_x = th_rect.left();
 
-                        if title_bar_shows_lock_button(
-                            self.app_locked,
-                            self.is_logged_in || self.has_saved_credentials_cached,
-                            self.app_lock_config.enabled,
-                        ) {
+                        if self.runtime_mode.is_host()
+                            && title_bar_shows_lock_button(
+                                self.app_locked,
+                                self.is_logged_in || self.has_saved_credentials_cached,
+                                self.app_lock_config.enabled,
+                            )
+                        {
                             let (lock_rect, lock_resp) =
                                 ui.allocate_exact_size(Vec2::new(36.0, 32.0), Sense::click());
                             if lock_resp.hovered() {
@@ -12124,11 +12200,13 @@ impl ZaloGuiApp {
                             }
                         }
 
-                        if title_bar_shows_saved_history_btn(
-                            self.app_locked,
-                            self.is_logged_in,
-                            !self.threads.is_empty(),
-                        ) {
+                        if self.runtime_mode.is_host()
+                            && title_bar_shows_saved_history_btn(
+                                self.app_locked,
+                                self.is_logged_in,
+                                !self.threads.is_empty(),
+                            )
+                        {
                             ui.add_space(8.0);
                             let hist_btn = egui::Button::new(
                                 RichText::new("Xem lịch sử đã lưu")

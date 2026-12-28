@@ -60,6 +60,18 @@ pub fn zalo_push_backoff_secs(attempt: u8) -> f64 {
     }
 }
 
+/// Bounded exponential backoff with deterministic bounded jitter (`<= 60s`).
+pub fn zalo_push_backoff_secs_with_jitter(attempt: u8, jitter_seed: u64) -> f64 {
+    let base = zalo_push_backoff_secs(attempt);
+    let mixed = jitter_seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let frac = ((mixed >> 33) as f64) / (u32::MAX as f64);
+    let spread = (base * 0.15).min(6.0);
+    let offset = (frac * 2.0 - 1.0) * spread;
+    (base + offset).clamp(1.0, (MAX_ZALO_PUSH_BACKOFF_MS as f64) / 1000.0)
+}
+
 /// Strict `(origin, account_uin)` scope key for durable incoming Zalo push queues.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ZaloPushQueueScope {
@@ -298,6 +310,16 @@ pub enum ZaloPushFailureOutcome {
     RetryBudgetExhausted,
     /// Auth error (401/403): items remain durably preserved and paused until auth is refreshed.
     PausedForAuth,
+}
+
+/// Outcome of applying a per-item or legacy HTTP 2xx acknowledgement.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ZaloPushAckReport {
+    pub acked: usize,
+    pub quarantined: usize,
+    pub requeued: usize,
+    pub next_retry_delay_secs: Option<f64>,
+    pub retry_budget_exhausted: bool,
 }
 
 /// Outcome of enqueueing messages into the durable queue.
@@ -728,6 +750,106 @@ impl DurableZaloPushQueue {
         acked
     }
 
+    /// Acknowledge in-flight items using per-item `acked_msg_ids` and `rejected_items` when provided.
+    /// Falls back to legacy chunk-level ack when `acked_msg_ids` is `None` and `rejected_items` is empty.
+    pub fn ack_in_flight_partial(
+        &mut self,
+        acked_count_hint: usize,
+        acked_msg_ids: Option<&[String]>,
+        rejected_items: &[(String, String)],
+        now_ms: i64,
+    ) -> ZaloPushAckReport {
+        if acked_msg_ids.is_none() && rejected_items.is_empty() {
+            let acked = self.ack_in_flight(acked_count_hint);
+            return ZaloPushAckReport {
+                acked,
+                quarantined: 0,
+                requeued: 0,
+                next_retry_delay_secs: None,
+                retry_budget_exhausted: false,
+            };
+        }
+
+        let ack_set: HashSet<&str> = acked_msg_ids
+            .unwrap_or(&[])
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut rej_map: HashMap<&str, &str> = HashMap::new();
+        for (mid, reason) in rejected_items {
+            let clean_mid = mid.trim();
+            if !clean_mid.is_empty() {
+                rej_map.insert(clean_mid, reason.trim());
+            }
+        }
+
+        let mut report = ZaloPushAckReport::default();
+        let mut remaining = Vec::with_capacity(self.items.len());
+        let mut requeued_indices: Vec<usize> = Vec::new();
+        let drained = std::mem::take(&mut self.items);
+        for mut item in drained {
+            if item.state != QueueItemState::InFlight {
+                remaining.push(item);
+                continue;
+            }
+            if ack_set.contains(item.msg_id.as_str()) {
+                let key = (item.thread_id, item.msg_id);
+                self.mem_payloads.remove(&key);
+                self.record_acked_key(key);
+                report.acked += 1;
+            } else if let Some(reason) = rej_map.get(item.msg_id.as_str()) {
+                let key = (item.thread_id.clone(), item.msg_id.clone());
+                self.mem_payloads.remove(&key);
+                self.record_quarantine(item.thread_id, item.msg_id, reason, now_ms);
+                report.quarantined += 1;
+            } else {
+                item.state = QueueItemState::Pending;
+                item.attempt_count = item.attempt_count.saturating_add(1);
+                item.last_error_code = Some("PARTIAL_ACK_UNCONFIRMED".to_string());
+                requeued_indices.push(remaining.len());
+                remaining.push(item);
+                report.requeued += 1;
+            }
+        }
+        self.items = remaining;
+        if self.in_flight_count() == 0 {
+            self.in_flight_correlation_id = None;
+        }
+        if report.requeued > 0 {
+            if self.consecutive_retry_attempts < MAX_ZALO_PUSH_RETRY_ATTEMPTS {
+                let attempt = self.consecutive_retry_attempts;
+                self.consecutive_retry_attempts = self.consecutive_retry_attempts.saturating_add(1);
+                let jitter_seed = (now_ms as u64)
+                    ^ ((self.items.len() as u64) << 16)
+                    ^ u64::from(attempt);
+                let delay_secs = zalo_push_backoff_secs_with_jitter(attempt, jitter_seed);
+                let next_due = now_ms.saturating_add((delay_secs * 1000.0) as i64);
+                for idx in requeued_indices {
+                    if let Some(it) = self.items.get_mut(idx) {
+                        it.next_retry_at_ms = Some(next_due);
+                    }
+                }
+                report.next_retry_delay_secs = Some(delay_secs);
+            } else {
+                for idx in requeued_indices {
+                    if let Some(it) = self.items.get_mut(idx) {
+                        it.next_retry_at_ms = None;
+                    }
+                }
+                self.retry_exhausted = true;
+                report.retry_budget_exhausted = true;
+            }
+        } else if report.acked > 0 || report.quarantined > 0 {
+            self.consecutive_retry_attempts = 0;
+            self.retry_exhausted = false;
+            self.paused_for_auth = false;
+            self.active_batch_limit = DEFAULT_ZALO_PUSH_BATCH_SIZE;
+        }
+        let _ = self.persist_to_disk();
+        report
+    }
+
     /// Handle a failed batch delivery with sanitized diagnostics, bounded backoff, or invalid-event isolation.
     pub fn handle_batch_failure(
         &mut self,
@@ -818,7 +940,10 @@ impl DurableZaloPushQueue {
         if self.consecutive_retry_attempts < MAX_ZALO_PUSH_RETRY_ATTEMPTS {
             let attempt = self.consecutive_retry_attempts;
             self.consecutive_retry_attempts = self.consecutive_retry_attempts.saturating_add(1);
-            let delay_secs = zalo_push_backoff_secs(attempt);
+            let jitter_seed = (now_ms as u64)
+                ^ ((self.items.len() as u64) << 16)
+                ^ u64::from(attempt);
+            let delay_secs = zalo_push_backoff_secs_with_jitter(attempt, jitter_seed);
             let next_due = now_ms.saturating_add((delay_secs * 1000.0) as i64);
             self.return_in_flight_to_pending(Some(&sanitized_code), Some(next_due));
             self.ensure_fallback_messages_pending(fallback_messages, now_ms, native_db_path);
@@ -1145,6 +1270,11 @@ pub fn hydrate_zalo_push_message_from_native_db(
 
     let cli_msg_id = extract_cli_msg_id_from_raw_json(&raw_json);
     let reply_to_id = extract_reply_to_id_from_raw_json(&raw_json);
+    let (reply_to_sender, reply_to_text) = if reply_to_id.is_some() {
+        extract_reply_preview_from_raw_json(&raw_json)
+    } else {
+        (None, None)
+    };
     let image_url = extract_image_url_from_raw_json(&raw_json);
 
     let sender_id = if !sender_id_raw.trim().is_empty() {
@@ -1157,9 +1287,18 @@ pub fn hydrate_zalo_push_message_from_native_db(
         None
     };
 
+    let stored = serde_json::from_str::<serde_json::Value>(&raw_json).ok();
+    let layout = stored.as_ref().and_then(|raw| raw.get("media_group"))
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
     let msg = DeskZaloPushMessage {
+        media_metadata: crate::citilap_bridge::DeskMediaMetadata::from_album(layout.as_ref()),
+        mentions: stored.as_ref().map(|raw| crate::citilap_bridge::push_mentions(
+                raw.get("mentions").or_else(|| raw.pointer("/meta/mentionsList"))
+            )).unwrap_or_default(),
         thread_id: tid,
         thread_name: (!thread_name_raw.trim().is_empty()).then_some(thread_name_raw),
+        sender_avatar: None,
+        group_avatar: None,
         thread_type: if is_group { 1 } else { 0 },
         msg_id: mid,
         cli_msg_id,
@@ -1174,9 +1313,48 @@ pub fn hydrate_zalo_push_message_from_native_db(
         },
         image_url,
         reply_to_id,
+        reply_to_sender,
+        reply_to_text,
         text,
     };
     Some(clamp_zalo_push_message(&msg))
+}
+
+fn extract_reply_preview_from_raw_json(raw_json: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return (None, None);
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return (None, None);
+    };
+    let mut sender = ["replyToSender", "reply_to_sender"]
+        .iter()
+        .find_map(|k| val.get(*k).and_then(|v| v.as_str()).map(str::trim))
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut text = ["replyToText", "reply_to_text"]
+        .iter()
+        .find_map(|k| val.get(*k).and_then(|v| v.as_str()).map(str::trim))
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(q) = val.get("quote").and_then(|v| v.as_object()) {
+        if sender.is_none() {
+            sender = ["fromD", "fromDisplayName", "sender_name", "senderName", "dName"]
+                .iter()
+                .find_map(|k| q.get(*k).and_then(|v| v.as_str()).map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+        }
+        if text.is_none() {
+            text = ["msg", "text", "content_text"]
+                .iter()
+                .find_map(|k| q.get(*k).and_then(|v| v.as_str()).map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+        }
+    }
+    (sender, text)
 }
 
 fn extract_reply_to_id_from_raw_json(raw_json: &str) -> Option<String> {

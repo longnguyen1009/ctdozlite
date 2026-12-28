@@ -136,3 +136,28 @@ fn empty_or_missing_customer_360_on_refresh_clears_stale_active_data() {
     assert!(matches!(eff_delta, MessagesLoadedEffect::Applied { .. }));
     assert!(state.active_customer_360.is_none());
 }
+
+#[test]
+fn history_requires_current_source_or_authorized_link_and_keeps_more_than_five() {
+    use zalo_rust::citilap_bridge::DeskCustomer360;
+    let mut customer: DeskCustomer360 = serde_json::from_value(serde_json::json!({
+        "conversation_id":"a",
+        "linked_conversations":[{"conversation_id":"b","account_id":"two","channel_type":"FB"}],
+        "linked_orders":[
+            {"conversation_id":"a","account_id":"one","channel_type":"ZALO","kind":"ORDER_CODE"},
+            {"conversation_id":"a","account_id":"two","channel_type":"ZALO"},
+            {"conversation_id":"a","account_id":"one","channel_type":"FB"},
+            {"conversation_id":"b","account_id":"two","channel_type":"FB","kind":"WON_ORDER"},
+            {"conversation_id":"b","account_id":"one","channel_type":"FB"},
+            {"conversation_id":"c","account_id":"two","channel_type":"FB"}
+        ]
+    })).unwrap();
+    let mut conv = DeskThread { id: "a".into(), account_id: "one".into(), channel_type: "ZALO".into(), ..Default::default() };
+    customer.linked_orders.extend(vec![customer.linked_orders[0].clone(); 6]);
+    assert_eq!(customer.order_history(&conv, false).len(), 7);
+    let peers = customer.order_history(&conv, true);
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].kind, "WON_ORDER");
+    conv.id = "b".into();
+    assert!(customer.order_history(&conv, true).is_empty());
+}

@@ -105,6 +105,21 @@ fn main() -> Result<()> {
         });
     }
     let managed_uin = std::env::var("CTDOZLITE_MANAGED_UIN").ok();
+    let binary_name = std::env::args().next();
+    let env_desk_mode = std::env::var("CITILAP_DESK_MODE").ok();
+    if args
+        .iter()
+        .any(|a| a == "--client" || a == "--host" || a == "--mode" || a.starts_with("--mode="))
+    {
+        zalo_rust::citilap_bridge::resolve_desk_runtime_mode(
+            &args,
+            env_desk_mode.as_deref(),
+            managed_uin.is_some(),
+            None,
+            binary_name.as_deref(),
+        )
+        .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    }
     let api_only_flag = args.iter().any(|a| a == "--api-only");
     let pre_api_port = data_dir::api_port(&args);
     let managed_headless_api = api_only_flag && managed_uin.is_some();
@@ -131,6 +146,15 @@ fn main() -> Result<()> {
         println!("{}", data_path.display());
         return Ok(());
     }
+    let persisted_desk_mode = zalo_rust::citilap_bridge::load_persisted_desk_mode();
+    let runtime_mode = zalo_rust::citilap_bridge::resolve_desk_runtime_mode(
+        &args,
+        env_desk_mode.as_deref(),
+        managed_uin.is_some(),
+        persisted_desk_mode,
+        binary_name.as_deref(),
+    )
+    .map_err(|msg| anyhow::anyhow!("{msg}"))?;
     let crash_log_path = data_path.join("crash.log");
     let crash_log_for_panic = crash_log_path.clone();
     std::panic::set_hook(Box::new(move |info| {
@@ -281,9 +305,18 @@ fn main() -> Result<()> {
         }
     } else if launches_gui || force_logout {
         let here = std::path::Path::new(".");
-        match single_instance::acquire(here) {
-            // A probe-only launch drops the guard at once, releasing the lock.
+        let lock_result = if runtime_mode.is_host() {
+            single_instance::acquire_strict(here)
+        } else {
+            single_instance::acquire(here)
+        };
+        match lock_result {
             Ok(single_instance::Acquired::Primary(guard)) => {
+                if runtime_mode.is_host() && !guard.has_exclusive_lock() {
+                    anyhow::bail!(
+                        "Không thể xác minh khóa phiên chạy độc quyền cho thư mục hồ sơ Host."
+                    );
+                }
                 if launches_gui {
                     instance_guard = Some(guard);
                 }
@@ -293,16 +326,78 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             Ok(single_instance::Acquired::AlreadyRunning) => {
-                // This process exits right away, so the in-memory log would lose it.
                 match single_instance::notify_running(here) {
-                    Ok(()) => println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có."),
+                    Ok(()) => println!("ℹ️ Ứng dụng đang chạy trên thư mục hồ sơ này, đã mở lại cửa sổ hiện có."),
                     Err(err) => eprintln!("ctdozlite: không gọi được cửa sổ đang chạy: {err}"),
                 }
                 return Ok(());
             }
-            // Fail open: a broken lock file must not keep the app from starting.
+            Err(err) if runtime_mode.is_host() => {
+                anyhow::bail!("Không thể khóa thư mục hồ sơ Host để chống chạy chồng: {err}");
+            }
             Err(err) => logger::log_error("main::single_instance", &err.to_string()),
         }
+    }
+
+    if runtime_mode.is_client() {
+        println!("🚀 Đang khởi chạy CitiLap Desk (chế độ Client — không khởi tạo phiên Zalo cục bộ)…");
+        os_theme::prewarm(gui::saved_theme_mode().as_deref() == Some("system"));
+        #[cfg(target_os = "windows")]
+        if dev_mode {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn AttachConsole(dw_process_id: u32) -> i32;
+            }
+            unsafe {
+                let _ = AttachConsole(0xFFFF_FFFF);
+            }
+        }
+        let mut viewport = eframe::egui::ViewportBuilder::default()
+            .with_app_id("citilap-desk")
+            .with_decorations(false)
+            .with_inner_size([1020.0, 700.0])
+            .with_min_inner_size([480.0, 360.0])
+            .with_title(runtime_mode.window_title());
+        if let Some(icon) = gui::load_app_icon() {
+            viewport = viewport.with_icon(std::sync::Arc::new(icon));
+        }
+        let native_options = eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        };
+        let app_session = Session::new(dev_mode, false, false)?;
+        let show_target = instance_guard.as_mut();
+        #[cfg(target_os = "linux")]
+        zalo_rust::x11_io_error::install();
+        let res = eframe::run_native(
+            "CitiLap Desk",
+            native_options,
+            Box::new(move |cc| {
+                if let Some(guard) = show_target {
+                    let ctx = cc.egui_ctx.clone();
+                    guard.spawn_show_listener(move || single_instance::show_window(&ctx));
+                }
+                Ok(Box::new(gui::ZaloGuiApp::new_with_mode(
+                    cc,
+                    app_session,
+                    dev_mode,
+                    Vec::new(),
+                    zalo_rust::citilap_bridge::DeskRuntimeMode::Client,
+                )))
+            }),
+        )
+        .map_err(|e| {
+            let raw = e.to_string();
+            let formatted = zalo_rust::startup_diagnostics::format_gui_startup_error(&raw);
+            eprintln!("{formatted}");
+            #[cfg(target_os = "windows")]
+            show_win32_error_box("CitiLap Desk — Lỗi khởi chạy GUI", &formatted);
+            anyhow::anyhow!("{formatted}")
+        });
+        if res.is_ok() {
+            std::process::exit(0);
+        }
+        return res;
     }
 
     if force_logout {
@@ -475,7 +570,7 @@ fn main() -> Result<()> {
             .with_decorations(false)
             .with_inner_size([1020.0, 700.0])
             .with_min_inner_size([480.0, 360.0])
-            .with_title("ctdozlite");
+            .with_title(runtime_mode.window_title());
         if let Some(icon) = gui::load_app_icon() {
             viewport = viewport.with_icon(std::sync::Arc::new(icon));
         }
@@ -503,11 +598,12 @@ fn main() -> Result<()> {
                     let ctx = cc.egui_ctx.clone();
                     guard.spawn_show_listener(move || single_instance::show_window(&ctx));
                 }
-                Ok(Box::new(gui::ZaloGuiApp::new(
+                Ok(Box::new(gui::ZaloGuiApp::new_with_mode(
                     cc,
                     app_session,
                     dev_mode,
                     Vec::new(),
+                    runtime_mode,
                 )))
             }),
         )

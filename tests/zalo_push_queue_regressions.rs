@@ -21,8 +21,12 @@ use zalo_rust::zalo_push_queue::{
 
 fn sample_push_msg(thread_id: &str, msg_id: &str, cli_msg_id: Option<&str>, text: &str) -> DeskZaloPushMessage {
     DeskZaloPushMessage {
+        media_metadata: None,
+        mentions: Vec::new(),
         thread_id: thread_id.to_string(),
         thread_name: Some("Khach Test".to_string()),
+        sender_avatar: None,
+        group_avatar: None,
         thread_type: 0,
         msg_id: msg_id.to_string(),
         cli_msg_id: cli_msg_id.map(ToOwned::to_owned),
@@ -33,6 +37,8 @@ fn sample_push_msg(thread_id: &str, msg_id: &str, cli_msg_id: Option<&str>, text
         msg_type: "webchat".to_string(),
         image_url: None,
         reply_to_id: None,
+        reply_to_sender: None,
+        reply_to_text: None,
         text: text.to_string(),
     }
 }
@@ -64,6 +70,7 @@ fn p0_cli_msg_id_extracted_from_wire_ref_and_raw_json_serialized_as_wire_cli_msg
         kind: MessageKind::Text,
         reply_to_id: Some("1797357830001".into()),
         wire_ref: WireMessageRef {
+            fields: [("mentions".into(), json!([{"uid": 42, "pos": "0", "len": 3, "token": "private"}]))].into(),
             client_id: Some(json!("1797357835578")),
             sender: Some(json!("555001")),
             original_type: Some(json!("webchat")),
@@ -75,6 +82,11 @@ fn p0_cli_msg_id_extracted_from_wire_ref_and_raw_json_serialized_as_wire_cli_msg
     let pushed = build_zalo_push_message("888001", &thread, &msg).expect("build push msg");
     assert_eq!(pushed.cli_msg_id.as_deref(), Some("1797357835578"));
     let wire = serde_json::to_value(&pushed).expect("serialize push msg");
+    assert_eq!(wire["mentions"], json!([{"uid": "42", "pos": 0, "len": 3}]));
+    let stored = zalo_rust::store::StoredMessage::from(&msg);
+    let saved: serde_json::Value = serde_json::from_str(&stored.raw_json).expect("stored metadata");
+    assert_eq!(saved["mentions"], wire["mentions"]);
+    assert!(!stored.raw_json.contains("private"));
     assert_eq!(wire["cliMsgId"], "1797357835578");
     assert_eq!(wire["replyToId"], "1797357830001");
     assert_eq!(wire["senderId"], "555001");
@@ -108,7 +120,7 @@ fn p0_durable_queue_encrypted_native_db_ref_and_restart_recovery_with_idempotent
                 "webchat",
                 1_735_689_600_000i64,
                 0i64,
-                r#"{"cli_msg_id":"1797357835578","replyToId":"1797357830001"}"#,
+                r#"{"cli_msg_id":"1797357835578","replyToId":"1797357830001","mentions":"[{\"uid\":42,\"pos\":0,\"len\":3}]"}"#,
             ],
         )
         .expect("insert native message");
@@ -169,6 +181,7 @@ fn p0_durable_queue_encrypted_native_db_ref_and_restart_recovery_with_idempotent
         .expect("take recovered batch");
     assert_eq!(batch2.messages.len(), 1);
     assert_eq!(batch2.messages[0].msg_id, "srv_1001");
+    assert_eq!(batch2.messages[0].mentions, vec![json!({"uid": "42", "pos": 0, "len": 3})]);
     assert_eq!(batch2.messages[0].cli_msg_id.as_deref(), Some("1797357835578"));
     assert_eq!(batch2.messages[0].reply_to_id.as_deref(), Some("1797357830001"));
     assert_eq!(batch2.messages[0].text, "SECRET_CUSTOMER_PHONE_0912345678");
@@ -202,6 +215,21 @@ fn p0_account_and_origin_isolation_blocks_wrong_account_and_wrong_origin_on_disk
     qa.enqueue_messages(vec![sample_push_msg("t1", "m1", None, "Account A msg")], None);
     let file_a = qa.file_path().unwrap().to_path_buf();
     assert_eq!(qa.total_unacked_count(), 1);
+
+    // A sealed fallback payload without groupAvatar uses the pre-avatar wire shape.
+    let raw = std::fs::read_to_string(&file_a).unwrap();
+    let opened = zalo_rust::session_vault::open_session_json(&raw).unwrap();
+    assert!(!opened.was_legacy_plaintext);
+    let saved: serde_json::Value = serde_json::from_str(&opened.plaintext).unwrap();
+    let payload = &saved["items"][0]["fallback_payload"];
+    assert!(payload.is_object() && payload.get("groupAvatar").is_none());
+    drop(qa);
+    let mut replay = DurableZaloPushQueue::open_scoped(Some(&queue_dir), scope_a.clone());
+    let batch = replay.take_next_batch(now_epoch_ms(), 1, None).unwrap();
+    assert_eq!(batch.messages.len(), 1);
+    assert_eq!(batch.messages[0].msg_id, "m1");
+    assert_eq!(batch.messages[0].group_avatar, None);
+    drop(replay);
 
     // Different account or different origin sees 0 items.
     let qb = DurableZaloPushQueue::open_scoped(Some(&queue_dir), scope_b.clone());
@@ -386,16 +414,25 @@ fn p0_bounded_retries_backoff_auth_pause_sanitized_diagnostics_and_no_lost_batch
         let b = queue.take_next_batch(t_ms, 50, None).expect("take retry batch");
         let out = queue.handle_batch_failure(t_ms, true, Some(503), "HTTP_5XX", &b.messages, None);
         let expected_delay = zalo_push_backoff_secs(attempt);
-        assert_eq!(
-            out,
+        let delay_secs = match out {
             ZaloPushFailureOutcome::ScheduledRetry {
-                delay_secs: expected_delay,
-                attempt: attempt + 1,
+                delay_secs,
+                attempt: got_attempt,
+            } => {
+                assert_eq!(got_attempt, attempt + 1);
+                let min_d = (expected_delay - (expected_delay * 0.15).min(6.0)).max(1.0);
+                let max_d = (expected_delay + (expected_delay * 0.15).min(6.0)).min(60.0);
+                assert!(
+                    (min_d..=max_d).contains(&delay_secs),
+                    "jittered delay {delay_secs} out of bounds [{min_d}, {max_d}]"
+                );
+                delay_secs
             }
-        );
+            other => panic!("expected ScheduledRetry, got {other:?}"),
+        };
         // Before backoff expires, batch is not ready.
         assert!(queue.take_next_batch(t_ms + 1_000, 50, None).is_none());
-        t_ms += (expected_delay * 1000.0) as i64 + 1;
+        t_ms += (delay_secs * 1000.0).ceil() as i64 + 1;
     }
     let last_try = queue.take_next_batch(t_ms, 50, None).expect("final try");
     let exhausted =
@@ -689,6 +726,8 @@ fn p0_review5_stale_logged_out_enqueue_rejected_and_late_ack_after_account_switc
         DeskEvent::ZaloEventsPushed {
             uin: "888001".into(),
             count: 1,
+            acked_msg_ids: None,
+            rejected_items: Vec::new(),
         },
     );
     assert!(cmd_rx.try_recv().is_err(), "late ACK for A must not flush while B is active");
@@ -743,6 +782,8 @@ fn p0_review5_stale_logged_out_enqueue_rejected_and_late_ack_after_account_switc
         DeskEvent::ZaloEventsPushed {
             uin: "888001".into(),
             count: 1,
+            acked_msg_ids: None,
+            rejected_items: Vec::new(),
         },
     );
     // Original origin's durable file on disk must STILL have its unacked message intact!
@@ -931,6 +972,8 @@ fn p0_review6_ensure_zalo_push_queue_for_uin_stashes_displaced_in_flight_queue()
         DeskEvent::ZaloEventsPushed {
             uin: "888001".into(),
             count: 1,
+            acked_msg_ids: None,
+            rejected_items: Vec::new(),
         },
     );
     let scope_a = ZaloPushQueueScope::from_validated("http://127.0.0.1:8080", "888001").unwrap();
@@ -940,4 +983,382 @@ fn p0_review6_ensure_zalo_push_queue_for_uin_stashes_displaced_in_flight_queue()
         0,
         "stashed in-flight queue must persist late ACK to Account A's durable file"
     );
+}
+
+#[test]
+fn p01_per_item_ack_jitter_and_four_notification_states() {
+    use zalo_rust::citilap_bridge::parse_zalo_push_ack_response;
+    use zalo_rust::zalo_push_queue::zalo_push_backoff_secs_with_jitter;
+
+    // 1. Bounded deterministic jitter <= 60s
+    for attempt in 0..=6u8 {
+        let d1 = zalo_push_backoff_secs_with_jitter(attempt, 42);
+        let d2 = zalo_push_backoff_secs_with_jitter(attempt, 42);
+        let d3 = zalo_push_backoff_secs_with_jitter(attempt, 99_999);
+        assert_eq!(d1, d2, "jitter must be deterministic for same seed");
+        assert!((1.0..=60.0).contains(&d1), "jittered backoff must stay within [1, 60]s");
+        assert!((1.0..=60.0).contains(&d3), "jittered backoff must stay within [1, 60]s");
+    }
+
+    // 2. parse_zalo_push_ack_response handles per-item ACK, ok=false, and legacy {"ok": true}
+    let parsed_partial = parse_zalo_push_ack_response(
+        r#"{"ok":true,"acked_msg_ids":["m1"],"rejected_items":[{"msg_id":"m2","reason":"OWNER_MISMATCH"}]}"#,
+    );
+    assert!(parsed_partial.ok);
+    assert_eq!(parsed_partial.acked_msg_ids, Some(vec!["m1".to_string()]));
+    assert_eq!(
+        parsed_partial.rejected_items,
+        vec![("m2".to_string(), "OWNER_MISMATCH".to_string())]
+    );
+    assert!(!parse_zalo_push_ack_response(r#"{"ok":false}"#).ok);
+    let legacy = parse_zalo_push_ack_response(r#"{"ok":true}"#);
+    assert!(legacy.ok);
+    assert_eq!(legacy.acked_msg_ids, None);
+
+    // 3. Partial ACK removes confirmed, quarantines rejected, and requeues unconfirmed
+    let scope = ZaloPushQueueScope::from_validated("http://127.0.0.1:8080", "888099").unwrap();
+    let mut q = DurableZaloPushQueue::open_scoped(None, scope);
+    q.enqueue_messages(
+        vec![
+            sample_push_msg("t1", "m1", None, "Valid 1"),
+            sample_push_msg("t1", "m2", None, "Bad owner"),
+            sample_push_msg("t1", "m3", None, "Unconfirmed"),
+        ],
+        None,
+    );
+    let batch = q.take_next_batch(now_epoch_ms(), 10, None).expect("batch");
+    assert_eq!(batch.messages.len(), 3);
+    let report = q.ack_in_flight_partial(
+        3,
+        Some(&["m1".to_string()]),
+        &[("m2".to_string(), "OWNER_MISMATCH".to_string())],
+        now_epoch_ms(),
+    );
+    assert_eq!(report.acked, 1);
+    assert_eq!(report.quarantined, 1);
+    assert_eq!(report.requeued, 1);
+    assert_eq!(q.pending_count(), 1, "unconfirmed m3 must stay pending");
+    assert_eq!(q.quarantined_count(), 1, "rejected m2 must be quarantined");
+
+    // 4. Four distinct Vietnamese notification states in CitiLapDeskPanel
+    let tmp = TempDir::new().expect("tempdir");
+    let ctx = egui::Context::default();
+    let mut harness = DeskNativeZaloTestHarness::new(Vec::new(), Vec::new());
+    harness.set_api_token("tok_states");
+    harness.set_zalo_push_queue_root_for_test(tmp.path().join("states_q"));
+    let _cmd_rx = harness.attach_mock_cmd_channel();
+    harness.set_connected_and_bootstrap(true, true);
+    harness.sync_native(NativeZaloSnapshot {
+        logged_in: true,
+        user_uin: "888099".into(),
+        ..Default::default()
+    });
+    let msg = sample_push_msg("t1", "m_s1", None, "State test");
+
+    // (a) Chờ đồng bộ (ScheduledRetry -> notice, not error)
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloEventsPushFailed {
+            uin: "888099".into(),
+            messages: vec![msg.clone()],
+            retryable: true,
+            status_code: Some(503),
+            error_code: Some("HTTP_5XX".into()),
+        },
+    );
+    let (banner_retry, is_err_retry) = harness.status_banner_for_test();
+    assert!(!is_err_retry, "ScheduledRetry should be a non-error notice");
+    assert!(banner_retry.contains("Đang chờ đồng bộ"), "got: {banner_retry}");
+
+    // (b) Cần đăng nhập (PausedForAuth -> error)
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloEventsPushFailed {
+            uin: "888099".into(),
+            messages: vec![msg.clone()],
+            retryable: true,
+            status_code: Some(401),
+            error_code: Some("HTTP_401".into()),
+        },
+    );
+    let (banner_auth, is_err_auth) = harness.status_banner_for_test();
+    assert!(is_err_auth);
+    assert!(banner_auth.contains("Cần đăng nhập"), "got: {banner_auth}");
+
+    // (c) Dữ liệu sai (QuarantinedInvalid -> error)
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloEventsPushFailed {
+            uin: "888099".into(),
+            messages: vec![msg],
+            retryable: false,
+            status_code: Some(422),
+            error_code: Some("HTTP_422".into()),
+        },
+    );
+    let (banner_bad, is_err_bad) = harness.status_banner_for_test();
+    assert!(is_err_bad);
+    assert!(banner_bad.contains("Dữ liệu đồng bộ Zalo không hợp lệ"), "got: {banner_bad}");
+
+    // (d) Lỗi đã phục hồi (ZaloEventsPushed clears error & sets recovery notice)
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloEventsPushed {
+            uin: "888099".into(),
+            count: 1,
+            acked_msg_ids: None,
+            rejected_items: Vec::new(),
+        },
+    );
+    let (banner_ok, is_err_ok) = harness.status_banner_for_test();
+    assert!(!is_err_ok, "Recovery must clear error flag");
+    assert!(banner_ok.contains("Đã phục hồi đồng bộ"), "got: {banner_ok}");
+}
+
+#[test]
+fn p01_review_h1_h2_m3_fail_closed_ack_partial_backoff_and_banner_isolation() {
+    use zalo_rust::citilap_bridge::parse_zalo_push_ack_response;
+
+    // H1: parse_zalo_push_ack_response fails closed on empty body, {}, HTML 200, or ok=false
+    for bad_body in ["", "   ", "{}", "<html><body>200 OK</body></html>", r#"{"ok":false}"#, r#"{"ok":"true"}"#] {
+        let parsed = parse_zalo_push_ack_response(bad_body);
+        assert!(
+            !parsed.ok,
+            "H1 fail-closed: expected ok=false for body={bad_body:?}, got {parsed:?}"
+        );
+    }
+    assert!(parse_zalo_push_ack_response(r#"{"ok":true}"#).ok);
+
+    // H1: HTTP_BODY_READ_ERROR keeps in-flight item durably preserved (never deletes InFlight)
+    let scope_h1 = ZaloPushQueueScope::from_validated("http://127.0.0.1:8080", "888101").unwrap();
+    let mut q_h1 = DurableZaloPushQueue::open_scoped(None, scope_h1);
+    q_h1.enqueue_messages(vec![sample_push_msg("t1", "m_h1", None, "Keep me")], None);
+    let b_h1 = q_h1.take_next_batch(now_epoch_ms(), 10, None).expect("batch");
+    assert_eq!(q_h1.in_flight_count(), 1);
+    let out_h1 = q_h1.handle_batch_failure(
+        now_epoch_ms(),
+        true,
+        Some(200),
+        "HTTP_BODY_READ_ERROR",
+        &b_h1.messages,
+        None,
+    );
+    assert!(matches!(out_h1, ZaloPushFailureOutcome::ScheduledRetry { .. }));
+    assert_eq!(q_h1.total_unacked_count(), 1, "HTTP_BODY_READ_ERROR must preserve unacked item");
+    assert_eq!(q_h1.acked_count(), 0);
+
+    // H2: Partial ACK with unconfirmed msg_id applies bounded backoff and exhausts at MAX_ZALO_PUSH_RETRY_ATTEMPTS
+    let scope_h2 = ZaloPushQueueScope::from_validated("http://127.0.0.1:8080", "888102").unwrap();
+    let mut q_h2 = DurableZaloPushQueue::open_scoped(None, scope_h2);
+    q_h2.enqueue_messages(vec![sample_push_msg("t1", "m_unconf", None, "Missing from acked")], None);
+    let mut t_ms = now_epoch_ms();
+    for expected_attempt in 1..=MAX_ZALO_PUSH_RETRY_ATTEMPTS {
+        let b = q_h2.take_next_batch(t_ms, 10, None).expect("ready batch");
+        assert_eq!(b.messages.len(), 1);
+        let rep = q_h2.ack_in_flight_partial(1, Some(&[]), &[], t_ms);
+        assert_eq!(rep.requeued, 1);
+        assert!(!rep.retry_budget_exhausted);
+        let delay = rep.next_retry_delay_secs.expect("must schedule backoff delay");
+        assert!((1.0..=60.0).contains(&delay));
+        assert_eq!(q_h2.consecutive_retry_attempts(), expected_attempt);
+        assert!(
+            q_h2.take_next_batch(t_ms + 500, 10, None).is_none(),
+            "requeued item must not be immediately re-taken at 0ms"
+        );
+        t_ms += (delay * 1000.0).ceil() as i64 + 1;
+    }
+    let last_b = q_h2.take_next_batch(t_ms, 10, None).expect("final attempt");
+    assert_eq!(last_b.messages.len(), 1);
+    let final_rep = q_h2.ack_in_flight_partial(1, Some(&[]), &[], t_ms);
+    assert_eq!(final_rep.requeued, 1);
+    assert!(final_rep.retry_budget_exhausted);
+    assert!(q_h2.is_retry_exhausted());
+    assert!(q_h2.take_next_batch(t_ms + 120_000, 10, None).is_none());
+
+    // H2 (GUI) + M3 (Banner isolation):
+    let tmp = TempDir::new().expect("tempdir");
+    let ctx = egui::Context::default();
+    let mut harness = DeskNativeZaloTestHarness::new(Vec::new(), Vec::new());
+    harness.set_api_token("tok_h2_m3");
+    harness.set_zalo_push_queue_root_for_test(tmp.path().join("h2_m3_q"));
+    let cmd_rx = harness.attach_mock_cmd_channel();
+    harness.set_connected_and_bootstrap(true, true);
+    harness.sync_native(NativeZaloSnapshot {
+        logged_in: true,
+        user_uin: "888103".into(),
+        ..Default::default()
+    });
+    while cmd_rx.try_recv().is_ok() {}
+
+    // H2 GUI: Partial ACK with requeued > 0 schedules retry timer and does NOT flush immediately
+    let thread = Thread {
+        id: "t_h2".into(),
+        name: "Khach H2".into(),
+        messages: vec![ChatMessage {
+            id: "m_h2_1".into(),
+            ts: 1_735_689_600_000,
+            text: "Partial ack test".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let hidden = HashSet::new();
+    harness.push_live_zalo_for_test(&ctx, "888103", &[thread], &[], &hidden);
+    while cmd_rx.try_recv().is_ok() {}
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloEventsPushed {
+            uin: "888103".into(),
+            count: 1,
+            acked_msg_ids: Some(Vec::new()),
+            rejected_items: Vec::new(),
+        },
+    );
+    assert!(
+        harness.next_zalo_push_retry_at_for_test().is_some(),
+        "requeued partial ACK must set retry timer"
+    );
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        assert!(
+            !matches!(cmd, DeskCmd::PushZaloEvents { .. }),
+            "requeued partial ACK must NOT immediately flush in a 0ms loop: {cmd:?}"
+        );
+    }
+
+    // M3: Push 503 -> Sale encounters unrelated send error -> push recovers -> Sale error must remain intact!
+    let msg_m3 = sample_push_msg("t_m3", "m_m3_1", None, "M3 test");
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloEventsPushFailed {
+            uin: "888103".into(),
+            messages: vec![msg_m3],
+            retryable: true,
+            status_code: Some(503),
+            error_code: Some("HTTP_5XX".into()),
+        },
+    );
+    harness.set_error_for_test("Không gửi được tin nhắn cho khách do mất kết nối.");
+    harness.apply_event_for_test(
+        &ctx,
+        DeskEvent::ZaloEventsPushed {
+            uin: "888103".into(),
+            count: 1,
+            acked_msg_ids: None,
+            rejected_items: Vec::new(),
+        },
+    );
+    let (banner_after, is_err_after) = harness.status_banner_for_test();
+    assert!(is_err_after, "unrelated Sale error flag must NOT be cleared by push recovery");
+    assert_eq!(
+        banner_after, "Không gửi được tin nhắn cho khách do mất kết nối.",
+        "push recovery must NOT overwrite unrelated Sale error banner"
+    );
+}
+
+#[test]
+fn desk84_push_ensure_and_sqlite_hydrate_propagate_valid_album_layout_only() {
+    use zalo_rust::chat::MediaGroupLayout;
+    use zalo_rust::citilap_bridge::{build_zalo_push_message, collect_recent_zalo_ensure_messages};
+    use zalo_rust::zalo_push_queue::hydrate_zalo_push_message_from_native_db;
+
+    let valid = MediaGroupLayout {
+        id: "1796926849554".into(),
+        index: 1,
+        total: 4,
+    };
+    let invalids = [
+        MediaGroupLayout { id: "0".into(), index: 0, total: 2 },
+        MediaGroupLayout { id: "ok_id".into(), index: 0, total: 1 },
+        MediaGroupLayout { id: "ok_id".into(), index: 2, total: 2 },
+    ];
+    let mk_msg = |id: &str, group: Option<MediaGroupLayout>| ChatMessage {
+        id: id.into(),
+        sender: "Mai".into(),
+        text: "[Hình ảnh]".into(),
+        ts: 1_735_689_600_000,
+        kind: MessageKind::Photo,
+        media_group: group,
+        ..Default::default()
+    };
+    let mut thread = Thread {
+        id: "777840".into(),
+        name: "CitiGroup 84".into(),
+        is_group: true,
+        ..Default::default()
+    };
+    let m_ok = mk_msg("m_ok", Some(valid.clone()));
+    let pushed_ok = build_zalo_push_message("888840", &thread, &m_ok).expect("valid push");
+    assert_eq!(
+        pushed_ok.media_metadata.as_ref().and_then(|mm| mm.album_layout.as_ref()),
+        Some(&valid)
+    );
+    let ser = serde_json::to_value(&pushed_ok).expect("serialize push");
+    assert_eq!(ser["mediaMetadata"]["album_layout"]["id"], "1796926849554");
+    let rt_snake: DeskZaloPushMessage = serde_json::from_value(serde_json::json!({
+        "threadId": "777840",
+        "msgId": "m_snake",
+        "media_metadata": {"album_layout": {"id": "snake_84", "index": 0, "total": 2}}
+    }))
+    .expect("deserialize snake_case alias");
+    assert_eq!(
+        rt_snake.media_metadata.as_ref().and_then(|mm| mm.album_layout.as_ref()).map(|g| g.id.as_str()),
+        Some("snake_84")
+    );
+
+    thread.messages.push(m_ok);
+    for (idx, bad) in invalids.iter().enumerate() {
+        let m_bad = mk_msg(&format!("m_bad_{idx}"), Some(bad.clone()));
+        let pushed_bad = build_zalo_push_message("888840", &thread, &m_bad).expect("bad push");
+        assert!(pushed_bad.media_metadata.is_none(), "invalid layout must be dropped: {bad:?}");
+        thread.messages.push(m_bad);
+    }
+    let ensured = collect_recent_zalo_ensure_messages("888840", &thread, 10);
+    let ens_by: std::collections::HashMap<_, _> =
+        ensured.iter().map(|m| (m.msg_id.as_str(), m)).collect();
+    assert_eq!(
+        ens_by["m_ok"].media_metadata.as_ref().and_then(|mm| mm.album_layout.as_ref()),
+        Some(&valid)
+    );
+    for idx in 0..invalids.len() {
+        assert!(ens_by[format!("m_bad_{idx}").as_str()].media_metadata.is_none());
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("native84.db");
+    {
+        let _store = MessageStore::open(db_path.to_str().unwrap()).expect("open native db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+        conn.execute(
+            "INSERT INTO threads (thread_id, name, is_group, last_ts) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params!["777840", "CitiGroup 84", 1i64, 1_735_689_600_000i64],
+        )
+        .expect("insert thread");
+        for (mid, raw) in [
+            ("h_ok", r#"{"media_group":{"id":"1796926849554","index":1,"total":4}}"#),
+            ("h_zero", r#"{"media_group":{"id":"0","index":0,"total":2}}"#),
+            ("h_one", r#"{"media_group":{"id":"ok_id","index":0,"total":1}}"#),
+            ("h_oob", r#"{"media_group":{"id":"ok_id","index":2,"total":2}}"#),
+        ] {
+            conn.execute(
+                "INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                rusqlite::params![
+                    mid, "777840", "555840", "Mai", "[Hình ảnh]", "chat.photo",
+                    1_735_689_600_000i64, 0i64, raw,
+                ],
+            )
+            .expect("insert msg");
+        }
+    }
+    let h_ok = hydrate_zalo_push_message_from_native_db(&db_path, "888840", "777840", "h_ok")
+        .expect("hydrate valid");
+    assert_eq!(
+        h_ok.media_metadata.as_ref().and_then(|mm| mm.album_layout.as_ref()),
+        Some(&valid)
+    );
+    for bad_mid in ["h_zero", "h_one", "h_oob"] {
+        let h_bad = hydrate_zalo_push_message_from_native_db(&db_path, "888840", "777840", bad_mid)
+            .expect("hydrate bad");
+        assert!(h_bad.media_metadata.is_none(), "invalid hydrated layout must be dropped: {bad_mid}");
+    }
 }

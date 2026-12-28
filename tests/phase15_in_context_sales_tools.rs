@@ -570,3 +570,46 @@ fn phase15_create_mutation_lock_clears_on_success_for_draft_and_appointment() {
         "subsequent appointment create must be allowed after first create settles"
     );
 }
+
+#[test]
+fn deposit_validation_and_create_key_are_explicit() {
+    use zalo_rust::citilap_bridge::checked_draft_deposit;
+    for invalid in ["-1", "abc", "1.23", "1,000.000", "2 000 001", "999999999999999999999"] {
+        assert_eq!(checked_draft_deposit(invalid, 1_000_000, 2), None);
+    }
+    assert_eq!(checked_draft_deposit("", 1_000_000, 2), Some(0));
+    assert_eq!(checked_draft_deposit("2.000.000", 1_000_000, 2), Some(2_000_000));
+    let request = DeskOrderDraftCreateRequest {
+        idempotency_key: "desk_order_test_1".into(),
+        ..Default::default()
+    };
+    assert_eq!(build_create_order_draft_body(&request)["idempotency_key"], "desk_order_test_1");
+}
+
+#[test]
+fn order_editor_resets_on_switch_and_preserves_internal_note() {
+    let a = active_thread("a", "one");
+    let b = active_thread("b", "two");
+    let mut h = DeskNativeZaloTestHarness::new(vec![a.clone(), b], Vec::new());
+    h.set_active_conv_and_messages(a, Vec::new());
+    h.set_note_input_for_test("private A");
+    h.set_sales_draft_editing_id_for_test(Some("draft_a"));
+    h.select_thread("a");
+    assert_eq!(h.sales_draft_editing_id(), Some("draft_a"));
+    h.select_thread("b");
+    assert!(h.sales_draft_editing_id().is_none());
+    assert_eq!(h.note_input_for_test(), "");
+    assert_eq!(h.note_draft_for_test("a"), Some("private A"));
+}
+
+#[test]
+fn catalog_changes_create_key_only_for_a_different_sku() {
+    let mut h = DeskNativeZaloTestHarness::new(Vec::new(), Vec::new());
+    assert!(h.pick_order_sku_for_test("CL-A", "CL-A"));
+    assert!(!h.pick_order_sku_for_test("CL-A", "CL-B"));
+
+    h.set_active_conv_and_messages(active_thread("conv_a", "acc_a"), Vec::new());
+    assert!(h.begin_sales_mutation_for_test("draft_create:conv_a"));
+    assert!(h.pick_order_sku_for_test("CL-A", "CL-B"));
+    assert!(h.is_sales_mutation_in_flight_for_test("draft_create:conv_a"));
+}

@@ -2178,6 +2178,8 @@ fn medium6_zalo_push_resets_retry_on_success_and_ignores_stale_uin_failure() {
         DeskEvent::ZaloEventsPushed {
             uin: "888001".into(),
             count: 1,
+            acked_msg_ids: None,
+            rejected_items: Vec::new(),
         },
     );
     for _ in 0..4 {

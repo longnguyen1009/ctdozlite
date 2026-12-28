@@ -150,6 +150,7 @@ fn ready_conv(id: &str, channel_type: &str, channel_short: &str) -> DeskThread {
             private_reply: false,
             spec_card: true,
             quote: true,
+            ..Default::default()
         },
         ..Default::default()
     }
@@ -393,9 +394,10 @@ fn call_and_video_call_cards_render_distinct_red_and_green_styles_and_safe_callb
 #[test]
 fn grouped_photo_burst_and_album_grids_open_image_viewer_and_expand_collapse() {
     let base_ts = 1_735_689_600_000_i64;
-    let burst = vec![
+    let mut burst = vec![
         DeskMessage {
             id: "p1".into(),
+            caption_text: "[Hình ảnh]".into(),
             sender_origin: "CUSTOMER".into(),
             sender_name: "Khách Ảnh".into(),
             content_kind: "IMAGE".into(),
@@ -406,10 +408,14 @@ fn grouped_photo_burst_and_album_grids_open_image_viewer_and_expand_collapse() {
         },
         DeskMessage {
             id: "p2".into(),
+            reactions: vec![zalo_rust::citilap_bridge::DeskMessageReaction {
+                icon: "👍".into(), count: 2, ..Default::default()
+            }],
             sender_origin: "CUSTOMER".into(),
             sender_name: "Khách Ảnh".into(),
             content_kind: "IMAGE".into(),
             media_urls: vec!["/api/media/files/b2.png".into()],
+            is_pinned: true,
             created_at_vn: "11:00".into(),
             created_at_ms: base_ts + 4_000,
             ..Default::default()
@@ -420,7 +426,7 @@ fn grouped_photo_burst_and_album_grids_open_image_viewer_and_expand_collapse() {
             sender_name: "Khách Ảnh".into(),
             content_kind: "PHOTO".into(),
             media_urls: vec!["/api/media/files/b3.png".into()],
-            caption_text: "3 góc máy thực tế".into(),
+            caption_text: "[Photo] 3 góc máy thực tế".into(),
             created_at_vn: "11:00".into(),
             created_at_ms: base_ts + 8_000,
             ..Default::default()
@@ -447,6 +453,12 @@ fn grouped_photo_burst_and_album_grids_open_image_viewer_and_expand_collapse() {
             ..Default::default()
         },
     ];
+    for (index, photo) in burst.iter_mut().take(3).enumerate() {
+        photo.sender_id = "member".into();
+        photo.media_metadata = Some(serde_json::from_value(serde_json::json!({
+            "album_layout":{"id":"burst","index":index,"total":3}
+        })).unwrap());
+    }
     assert_eq!(
         DeskNativeZaloTestHarness::album_run_lengths_for_test(&burst),
         vec![3, 0, 0, 1, 1]
@@ -463,6 +475,11 @@ fn grouped_photo_burst_and_album_grids_open_image_viewer_and_expand_collapse() {
     let labels = collect_labels(&out);
     assert!(labels.iter().any(|l| l == "3 ảnh"), "missing '3 ảnh' in {labels:?}");
     assert!(labels.iter().any(|l| l == "3 góc máy thực tế"));
+    assert!(labels.iter().all(|l| !l.contains("[Hình ảnh]") && !l.contains("[Photo]")));
+    assert!(labels.iter().any(|l| l.contains("Ảnh 2") && l.contains("Thích 2")), "{labels:?}");
+    assert!(labels.iter().any(|l| l.contains("Ghim (1)")));
+    assert_eq!(labels.iter().filter(|l| l.contains("Đã ghim")).count(), 1,
+        "the second photo should mark its album once");
 
     let mut image_rects: Vec<egui::Rect> = out
         .shapes
@@ -496,7 +513,7 @@ fn grouped_photo_burst_and_album_grids_open_image_viewer_and_expand_collapse() {
     let viewer_out = render_frames(&ctx, bounds, &mut harness, click_events(image_rects[1].center()));
     let viewer = harness.image_viewer_state().expect("clicking tile opens image viewer");
     assert_eq!(viewer.index, 1);
-    assert_eq!(viewer.urls.len(), 3);
+    assert_eq!(viewer.urls, ["/api/media/files/b1.png", "/api/media/files/b2.png", "/api/media/files/b3.png"]);
     let viewer_out_2 = render_frames(&ctx, bounds, &mut harness, Vec::new());
     let v_labels = collect_labels(&viewer_out_2);
     let _ = viewer_out;
@@ -511,6 +528,16 @@ fn grouped_photo_burst_and_album_grids_open_image_viewer_and_expand_collapse() {
     let twenty_urls: Vec<String> = (0..20)
         .map(|i| format!("/api/media/files/alb20_{i}.png"))
         .collect();
+    let rx = alb_harness.attach_mock_cmd_channel();
+    let (shown, hidden) = zalo_rust::photo_album_layout::visible_tiles(twenty_urls.len(), false);
+    assert_eq!((shown, hidden), (16, 5));
+    let covered_url = twenty_urls[shown - 1].clone();
+    alb_harness.apply_event_for_test(&ctx, zalo_rust::citilap_bridge::DeskEvent::ImageLoaded {
+        url: covered_url.clone(),
+        generation: alb_harness.current_media_generation(),
+        image: None,
+        raw_bytes: None,
+    });
     alb_harness.set_active_conv_and_messages(
         ready_conv("conv_alb20", "FANPAGE", "Fanpage"),
         vec![DeskMessage {
@@ -525,6 +552,7 @@ fn grouped_photo_burst_and_album_grids_open_image_viewer_and_expand_collapse() {
         }],
     );
     let alb_out = render_frames(&ctx, bounds, &mut alb_harness, Vec::new());
+    assert!(!collect_labels(&alb_out).iter().any(|l| l == "Thử lại"));
     let plus_pos = collect_text_rects(&alb_out)
         .into_iter()
         .find(|(t, _)| t == "+5")
@@ -532,8 +560,13 @@ fn grouped_photo_burst_and_album_grids_open_image_viewer_and_expand_collapse() {
         .expect("+5 overflow tile");
     let _ = render_frames(&ctx, bounds, &mut alb_harness, click_events(plus_pos));
     assert!(alb_harness.is_album_expanded("alb20"));
+    assert!(alb_harness.image_viewer_state().is_none());
+    assert!(!rx.try_iter().any(|cmd| matches!(cmd,
+        zalo_rust::citilap_bridge::DeskCmd::FetchImage { url, .. } if url == covered_url
+    )));
     let expanded_out = render_frames(&ctx, bounds, &mut alb_harness, Vec::new());
     let exp_labels = collect_labels(&expanded_out);
+    assert_eq!(exp_labels.iter().filter(|l| *l == "Thử lại").count(), 1);
     assert!(
         exp_labels.iter().any(|l| l.contains("Thu gọn")),
         "missing 'Thu gọn' after expanding album: {exp_labels:?}"
@@ -652,4 +685,650 @@ fn safe_bridge_send_gating_blocks_unsupported_files_capabilities_stop_all_uncert
     assert!(!harness.can_click_send_for_test().0);
     harness.queue_picked_attachments_for_test("conv_gate", vec![PathBuf::from("ok.png")]);
     assert!(cmd_rx.try_recv().is_err(), "unsafe Bridge URL must block upload");
+}
+
+#[test]
+fn p2_loaded_pins_skip_recalls_and_jump_without_sending() {
+    let ctx = egui::Context::default();
+    let mut conv = ready_conv("pins", "ZALO", "Zalo");
+    conv.peer_kind = "GROUP".into();
+    let mut desk = DeskNativeZaloTestHarness::new(vec![conv.clone()], vec![]);
+    let rx = desk.attach_mock_cmd_channel();
+    let messages = (0..30)
+        .map(|i| DeskMessage {
+            id: format!("mid{i}"),
+            sender_origin: "CUSTOMER".into(),
+            sender_name: "Lan".into(),
+            sender_id: "member".into(),
+            content_kind: "TEXT".into(),
+            content_text: format!("Nội dung {i}"),
+            created_at_ms: 1700000000000 + i * 1000,
+            is_pinned: matches!(i, 0 | 2 | 29),
+            is_recalled: i == 29,
+            reply_to: (i == 29).then(|| serde_json::json!({"content_text":"Trích dẫn đã thu hồi"})),
+            ..Default::default()
+        })
+        .collect();
+    desk.set_active_conv_and_messages(conv, messages);
+    desk.set_draft_text("pins", "Đang soạn");
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 820.));
+    let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+    let labels = collect_labels(&out);
+    assert!(labels.iter().any(|l| l.contains("Ghim (2)")), "{labels:?}");
+    assert!(!labels.iter().any(|l| l.contains("Nội dung 29")));
+    assert!(!labels.iter().any(|l| l.contains("Trích dẫn đã thu hồi")));
+    let pos = collect_text_rects(&out)
+        .into_iter()
+        .find(|(l, _)| l == "Lan · Nội dung 2")
+        .expect("compact pin preview")
+        .1
+        .center();
+    render_frames(&ctx, bounds, &mut desk, click_events(pos));
+    assert_eq!(desk.quote_jump_target_for_test(), Some("mid2"));
+    assert_eq!(desk.draft_text_for_test("pins"), "Đang soạn");
+    assert!(rx
+        .try_iter()
+        .all(|cmd| !matches!(cmd, DeskCmd::SendMessage { .. } | DeskCmd::MarkRead(_))));
+}
+
+#[test]
+fn p2_tag_strip_requires_send_scope_and_online_bootstrap() {
+    use zalo_rust::citilap_bridge::DeskRuntimeMode;
+    for mode in [DeskRuntimeMode::Host, DeskRuntimeMode::Client] {
+        check_tag_and_order_access(mode);
+    }
+}
+
+fn check_tag_and_order_access(mode: zalo_rust::citilap_bridge::DeskRuntimeMode) {
+    use zalo_rust::citilap_bridge::{
+        DeskBootstrap, DeskCurrentUser, DeskEvent, DeskMessagesFetchMode, DeskTag,
+        DeskThreadDetailResponse,
+    };
+    use zalo_rust::gui::DeskRuntimeModeTestHarness;
+    for (send, scope, online, ready, group) in [
+        (true, true, true, true, false),
+        (true, true, true, true, true),
+        (false, true, true, true, false),
+        (true, false, true, true, false),
+        (true, true, false, true, false),
+        (true, true, true, false, false),
+    ] {
+        let ctx = egui::Context::default();
+        let mut conv = ready_conv("tag1", "FANPAGE", "Fanpage");
+        if group { conv.peer_kind = "GROUP".into(); }
+        conv.account_id = "demo".into();
+        let (runtime, _) =
+            DeskRuntimeModeTestHarness::new(Default::default(), mode);
+        let mut desk = runtime.into_sync_harness();
+        let preset = DeskTag {
+            key: "hen".into(),
+            label: "Hẹn xem".into(),
+            color: "#06b6d4".into(),
+        };
+        let rx = desk.attach_mock_cmd_channel();
+        desk.apply_event_for_test(
+            &ctx,
+            DeskEvent::BootstrapLoaded(DeskBootstrap {
+                ok: true,
+                current_user: Some(DeskCurrentUser {
+                    role: "SALE".into(),
+                    account_scope_mode: "EXPLICIT".into(),
+                    allowed_account_ids: vec![if scope { "demo" } else { "other" }.into()],
+                    permissions: HashMap::from([("send".into(), send), ("view".into(), true)]),
+                    ..Default::default()
+                }),
+                preset_tags: vec![preset.clone()],
+                ..Default::default()
+            }),
+        );
+        desk.set_active_conv_and_messages(conv.clone(), vec![]);
+        desk.set_connected_and_bootstrap(online, ready);
+        desk.set_draft_text("tag1", "Nháp Sale");
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 820.));
+        let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+        let tag = collect_text_rects(&out)
+            .into_iter()
+            .find(|(text, _)| text == "Hẹn xem");
+        let allowed = send && scope && online && ready;
+        assert_eq!(tag.is_some(), allowed, "{:?}", collect_labels(&out));
+        if let Some((_, rect)) = tag {
+            assert!(bounds.contains_rect(rect));
+            let send_rect = collect_text_rects(&out)
+                .into_iter()
+                .find(|(text, _)| text == "Gửi")
+                .expect("send button")
+                .1;
+            assert!(bounds.contains_rect(send_rect) && send_rect.top() > rect.bottom());
+            render_frames(&ctx, bounds, &mut desk, click_events(rect.center()));
+        }
+        let mut changes = 0;
+        for cmd in rx.try_iter() {
+            match cmd {
+                DeskCmd::ToggleTag {
+                    conv_id,
+                    action,
+                    tag_key,
+                    ..
+                } => {
+                    assert_eq!(
+                        (conv_id.as_str(), action.as_str(), tag_key.as_str()),
+                        ("tag1", "add", "hen")
+                    );
+                    changes += 1;
+                }
+                DeskCmd::SendMessage { .. } => panic!("unexpected send"),
+                _ => {}
+            }
+        }
+        assert_eq!(changes, usize::from(allowed));
+        if allowed {
+            desk.apply_event_for_test(
+                &ctx,
+                DeskEvent::MessagesLoaded {
+                    request_seq: 1,
+                    mode: DeskMessagesFetchMode::Initial,
+                    detail: Box::new(DeskThreadDetailResponse {
+                        ok: true,
+                        conversation: conv,
+                        tags: vec![preset],
+                        ..Default::default()
+                    }),
+                },
+            );
+            assert_eq!(desk.tags().len(), 1);
+            let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+            let pos = collect_text_rects(&out)
+                .into_iter()
+                .filter(|(l, _)| l == "Hẹn xem")
+                .map(|(_, r)| r.center())
+                .max_by(|a, b| a.y.total_cmp(&b.y))
+                .unwrap();
+            render_frames(&ctx, bounds, &mut desk, click_events(pos));
+            assert!(rx.try_iter().any(|cmd|matches!(cmd,DeskCmd::ToggleTag{action,conv_id,..} if action=="remove" && conv_id=="tag1")));
+        }
+        desk.seed_catalog_for_test(vec![zalo_rust::citilap_bridge::DeskCatalogItem {
+            sku: "TEST82".into(), model_name: "Fixture 82".into(), status: "CON_HANG".into(),
+            ..Default::default()
+        }]);
+        let mut catalog = || ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() },
+            |ui| desk.render_catalog_for_test(ui));
+        catalog().textures_delta.clear();
+        let mut output = catalog();
+        output.textures_delta.clear();
+        let labels = collect_labels(&output);
+        assert_eq!(labels.iter().any(|l| l == "Lập đơn nháp"), allowed && !group, "{labels:?}");
+        desk.set_composer_internal_note_mode_for_test(true);
+        desk.set_note_input_for_test("Ghi chú 82");
+        let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+        let save = collect_text_rects(&out).into_iter().find(|(l, _)| l == "Lưu ghi chú").unwrap().1;
+        render_frames(&ctx, bounds, &mut desk, click_events(save.center()));
+        assert_eq!(rx.try_iter().filter(|cmd| matches!(cmd, DeskCmd::AddNote { .. })).count(), usize::from(allowed));
+        if !allowed {
+            assert_eq!(desk.note_input_for_test(), "Ghi chú 82");
+        }
+        desk.set_note_input_for_test("Ghi chú CRM 82");
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 1400.));
+        for label in ["Lưu", "Chốt WON"] {
+            let panel = render_frames(&ctx, wide, &mut desk, vec![]);
+            let button = collect_text_rects(&panel).into_iter().find(|(l, _)| l == label);
+            if group && label == "Chốt WON" {
+                assert!(button.is_none());
+                continue;
+            }
+            render_frames(&ctx, wide, &mut desk, click_events(button.expect(label).1.center()));
+            let mut mutations = 0;
+            for cmd in rx.try_iter() {
+                match cmd {
+                    DeskCmd::AddNote { .. } if label == "Lưu" => mutations += 1,
+                    DeskCmd::SetOutcome { .. } if label == "Chốt WON" => mutations += 1,
+                    DeskCmd::SendMessage { .. } => panic!("unexpected send"),
+                    _ => {}
+                }
+            }
+            assert_eq!(mutations, usize::from(allowed), "{label} send={send} scope={scope} online={online} ready={ready}");
+        }
+        assert_eq!(desk.draft_text_for_test("tag1"), "Nháp Sale");
+    }
+}
+
+#[test]
+fn p2_failed_image_needs_manual_retry_and_uncertain_draft_stays_locked() {
+    check_failed_image_retry(false);
+    check_failed_image_retry(true);
+}
+
+fn check_failed_image_retry(album: bool) {
+    use zalo_rust::citilap_bridge::DeskEvent;
+    let ctx = egui::Context::default();
+    let mut conv = ready_conv("broken", "ZALO", "Zalo");
+    conv.previous_send_uncertain = true;
+    conv.has_unresolved_send = true;
+    let mut desk = DeskNativeZaloTestHarness::new(vec![conv.clone()], vec![]);
+    let rx = desk.attach_mock_cmd_channel();
+    let url = "https://photo-stal-zpg.zdn.vn/broken.jpg";
+    let mut urls = vec![url.into()];
+    if album {
+        let second = "/api/media/files/second.png";
+        desk.seed_ready_image(&ctx, second, tiny_color_image(), tiny_png_bytes());
+        urls.push(second.into());
+    }
+    desk.set_active_conv_and_messages(
+        conv,
+        vec![DeskMessage {
+            id: "broken1".into(),
+            sender_origin: "CUSTOMER".into(),
+            content_kind: "IMAGE".into(),
+            media_urls: urls,
+            ..Default::default()
+        }],
+    );
+    desk.set_draft_text("broken", "Không gửi lại");
+    desk.apply_event_for_test(
+        &ctx,
+        DeskEvent::ImageLoaded {
+            url: url.into(),
+            generation: desk.current_media_generation(),
+            image: None,
+            raw_bytes: None,
+        },
+    );
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 950.));
+    let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+    assert!(!desk.can_click_send_for_test().0);
+    assert!(rx.try_iter().all(|cmd| !matches!(
+        cmd,
+        DeskCmd::SendMessage { .. } | DeskCmd::FetchImage { .. }
+    )));
+    let pos = collect_text_rects(&out)
+        .into_iter()
+        .find(|(l, _)| l == "Thử lại")
+        .expect("image retry")
+        .1
+        .center();
+    render_frames(&ctx, bounds, &mut desk, click_events(pos));
+    let mut loads = 0;
+    for cmd in rx.try_iter() {
+        match cmd {
+            DeskCmd::FetchImage { url: src, .. } => {
+                assert_eq!(src, url);
+                loads += 1;
+            }
+            DeskCmd::SendMessage { .. } => panic!("unexpected resend"),
+            _ => {}
+        }
+    }
+    assert_eq!(loads, 1);
+    assert_eq!(desk.draft_text_for_test("broken"), "Không gửi lại");
+    assert!(desk.image_viewer_state().is_none(), "retry opened viewer, album={album}");
+}
+
+#[test]
+fn p2_click_quote_fetches_two_older_pages_and_returns_to_reply() {
+    use zalo_rust::citilap_bridge::{DeskEvent, DeskMessagesFetchMode, DeskThreadDetailResponse};
+    let ctx = egui::Context::default();
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(880., 900.));
+    let conv = ready_conv("quote", "ZALO", "Zalo");
+    let mut desk = DeskNativeZaloTestHarness::new(vec![conv.clone()], vec![]);
+    let rx = desk.attach_mock_cmd_channel();
+    desk.select_thread(&conv.id);
+    desk.set_draft_text(&conv.id, "Giữ nguyên");
+    let mut modes = Vec::new();
+    for i in 0..3 {
+        let (seq, mode) = rx
+            .try_iter()
+            .find_map(|cmd| match cmd {
+                DeskCmd::FetchMessages {
+                    request_seq,
+                    mode,
+                    conv_id,
+                    ..
+                } => {
+                    assert_eq!(conv_id, "quote");
+                    Some((request_seq, mode))
+                }
+                DeskCmd::SendMessage { .. } => panic!("unexpected send"),
+                _ => None,
+            })
+            .expect("expected history request");
+        if let DeskMessagesFetchMode::Older { before } = &mode {
+            modes.push(before.clone());
+        }
+        let msg = DeskMessage{
+            id:["reply","middle","original"][i].into(),sender_origin:"CUSTOMER".into(),
+            sender_name:"Mai".into(),content_text:format!("Nội dung {i}"),content_kind:"TEXT".into(),
+            created_at_ms:1700000000000-i as i64*60000,
+            reply_to:(i==0).then(||serde_json::json!({"id":"original","sender_name":"Lan","content_text":"Hẹn chiều"})),
+            ..Default::default()
+        };
+        desk.apply_event_for_test(
+            &ctx,
+            DeskEvent::MessagesLoaded {
+                request_seq: seq,
+                mode,
+                detail: Box::new(DeskThreadDetailResponse {
+                    ok: true,
+                    conversation: conv.clone(),
+                    messages: vec![msg],
+                    has_more: i < 2,
+                    next_cursor: (i < 2).then(|| format!("older{i}")),
+                    ..Default::default()
+                }),
+            },
+        );
+        if i == 0 {
+            let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+            let pos = collect_text_rects(&out)
+                .into_iter()
+                .find(|(l, _)| l.contains("Hẹn chiều"))
+                .expect("quote excerpt")
+                .1
+                .center();
+            render_frames(&ctx, bounds, &mut desk, click_events(pos));
+        }
+    }
+    assert_eq!(modes, ["older0", "older1"]);
+    assert_eq!(desk.quote_jump_target_for_test(), Some("original"));
+    let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+    let pos = collect_text_rects(&out)
+        .into_iter()
+        .find(|(l, _)| l.contains("Quay lại vị trí cũ"))
+        .expect("return to reply")
+        .1
+        .center();
+    render_frames(&ctx, bounds, &mut desk, click_events(pos));
+    assert_eq!(desk.quote_jump_target_for_test(), Some("reply"));
+    assert_eq!(desk.draft_text_for_test("quote"), "Giữ nguyên");
+}
+
+#[test]
+fn parity82_ready_image_hides_only_photo_markers_and_retains_fallback() {
+    let ctx = egui::Context::default();
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 860.));
+    let url = "/api/media/files/ready.png";
+    for (caption, ready, expected) in [
+        ("[Hình ảnh]", true, ""),
+        ("[Photo] Mặt trước", true, "Mặt trước"),
+        ("Ảnh [Photo] test", true, "Ảnh [Photo] test"),
+        ("[Hình ảnh]", false, "[Hình ảnh]"),
+    ] {
+        let mut desk = DeskNativeZaloTestHarness::new(Vec::new(), Vec::new());
+        desk.seed_ready_image(&ctx, url, tiny_color_image(), tiny_png_bytes());
+        desk.set_active_conv_and_messages(ready_conv("single", "ZALO", "Zalo"), vec![DeskMessage {
+            id: "photo".into(), sender_origin: "CUSTOMER".into(), content_kind: "IMAGE".into(),
+            caption_text: caption.into(), content_text: caption.into(),
+            media_urls: if ready { vec![url.into()] } else { vec![] },
+            ..Default::default()
+        }]);
+        let labels = collect_labels(&render_frames(&ctx, bounds, &mut desk, Vec::new()));
+        assert_eq!(labels.iter().any(|l| l == caption), caption == expected, "{labels:?}");
+        if !expected.is_empty() {
+            assert!(labels.iter().any(|l| l == expected), "{labels:?}");
+        }
+    }
+}
+
+#[test]
+fn parity82_group_crm_keeps_conversation_controls_without_customer_order() {
+    let ctx = egui::Context::default();
+    let mut conv = ready_conv("group82", "ZALO", "Zalo");
+    conv.peer_kind = "GROUP".into();
+    conv.customer_name = "CitiGroup 82".into();
+    let mut desk = DeskNativeZaloTestHarness::new(vec![conv.clone()], vec![]);
+    desk.set_active_conv_and_messages(conv, vec![]);
+    desk.set_draft_text("group82", "Nháp nhóm");
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 1200.));
+    let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+    let labels = collect_labels(&out);
+    assert!(!labels.iter().any(|l| l.contains("Chốt đơn") || l.contains("Đơn nháp") || l.contains("Lịch sử đơn")));
+    assert!(labels.iter().any(|l| l.contains("Hội thoại nhóm")));
+    assert!(labels.iter().any(|l| l.contains("Nhãn hội thoại")));
+    assert!(labels.iter().any(|l| l.contains("Ghi chú nội bộ")));
+    assert_eq!(desk.draft_text_for_test("group82"), "Nháp nhóm");
+}
+
+#[test]
+fn desk84_group_panel_acl_and_authoritative_four_photo_album() {
+    let make_user = |view: bool, read_att: bool, allowed: &[&str]| {
+        serde_json::from_value(serde_json::json!({
+            "user_id": "usr_sale_84",
+            "display_name": "Sale 84",
+            "role": "SALE",
+            "permissions": {"view": view, "send": true, "read_attachments": read_att},
+            "account_scope_mode": "EXPLICIT",
+            "allowed_account_ids": allowed,
+        }))
+        .unwrap()
+    };
+    let image_rects_in = |out: &egui::FullOutput, min_x: f32, max_x: f32| -> Vec<egui::Rect> {
+        let mut rects = Vec::new();
+        for cs in &out.shapes {
+            let raw = match &cs.shape {
+                egui::Shape::Mesh(m)
+                    if m.texture_id != egui::TextureId::default() && !m.vertices.is_empty() =>
+                {
+                    let mut r = egui::Rect::NOTHING;
+                    for v in &m.vertices {
+                        r.extend_with(v.pos);
+                    }
+                    Some(r)
+                }
+                egui::Shape::Rect(rs) if rs.fill_texture_id() != egui::TextureId::default() => {
+                    Some(rs.rect)
+                }
+                _ => None,
+            };
+            if let Some(r) = raw {
+                let vis = r.intersect(cs.clip_rect);
+                if vis.is_positive()
+                    && vis.width() >= 30.0
+                    && vis.height() >= 30.0
+                    && vis.center().x >= min_x
+                    && vis.center().x <= max_x
+                {
+                    rects.push(vis);
+                }
+            }
+        }
+        rects.sort_by(|a, b| a.top().total_cmp(&b.top()).then_with(|| a.left().total_cmp(&b.left())));
+        rects
+    };
+
+    let ctx = egui::Context::default();
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 1100.));
+    let mut conv = ready_conv("group84", "ZALO", "Zalo");
+    conv.peer_kind = "GROUP".into();
+    conv.account_id = "acc_1".into();
+    conv.customer_name = "CitiGroup 84".into();
+    let base_ts = 1_735_689_600_000_i64;
+    let pin_msg = DeskMessage {
+        id: "pin84".into(),
+        sender_origin: "CUSTOMER".into(),
+        sender_id: "u_m1".into(),
+        sender_name: "An".into(),
+        content_kind: "TEXT".into(),
+        content_text: "Nội quy nhóm 84".into(),
+        is_pinned: true,
+        created_at_ms: base_ts,
+        created_at_vn: "09:00".into(),
+        ..Default::default()
+    };
+    let ok_photo = DeskMessage {
+        id: "p_ok".into(),
+        sender_origin: "CUSTOMER".into(),
+        sender_id: "u_m1".into(),
+        sender_name: "An".into(),
+        content_kind: "IMAGE".into(),
+        media_urls: vec!["/api/media/files/g84_ok.png".into()],
+        created_at_ms: base_ts + 1000,
+        created_at_vn: "09:01".into(),
+        ..Default::default()
+    };
+    let sticker_msg = DeskMessage {
+        id: "p_stk".into(),
+        sender_origin: "CUSTOMER".into(),
+        sender_id: "u_m1".into(),
+        sender_name: "An".into(),
+        content_kind: "STICKER".into(),
+        media_urls: vec!["/api/media/files/g84_stk.png".into()],
+        created_at_ms: base_ts + 2000,
+        created_at_vn: "09:02".into(),
+        ..Default::default()
+    };
+    let failed_photo = DeskMessage {
+        id: "p_fail".into(),
+        sender_origin: "HUMAN_CHATWOOT".into(),
+        sender_name: "Sale 84".into(),
+        content_kind: "IMAGE".into(),
+        media_urls: vec!["/api/media/files/g84_fail.png".into()],
+        delivery_status: "failed".into(),
+        created_at_ms: base_ts + 3000,
+        created_at_vn: "09:03".into(),
+        ..Default::default()
+    };
+    let file_msg = DeskMessage {
+        id: "f_ok".into(),
+        sender_origin: "CUSTOMER".into(),
+        sender_id: "u_m1".into(),
+        sender_name: "An".into(),
+        content_kind: "FILE".into(),
+        attachments: vec![
+            zalo_rust::citilap_bridge::DeskAttachment {
+                kind: "FILE".into(),
+                file_name: "bao-gia.pdf".into(),
+                url: "/api/media/files/g84_doc.pdf".into(),
+                ..Default::default()
+            },
+            zalo_rust::citilap_bridge::DeskAttachment {
+                kind: "FILE".into(),
+                file_name: "bi-mat.pdf".into(),
+                ..Default::default()
+            },
+        ],
+        created_at_ms: base_ts + 4000,
+        created_at_vn: "09:04".into(),
+        ..Default::default()
+    };
+
+    let mut desk = DeskNativeZaloTestHarness::new(vec![conv.clone()], vec![]);
+    let rx = desk.attach_mock_cmd_channel();
+    desk.set_connected_and_bootstrap(true, true);
+    desk.set_current_user_for_test(Some(make_user(true, true, &["acc_1"])));
+    for u in [
+        "/api/media/files/g84_ok.png",
+        "/api/media/files/g84_stk.png",
+        "/api/media/files/g84_fail.png",
+    ] {
+        desk.seed_ready_image(
+            &ctx,
+            u,
+            egui::ColorImage::filled([120, 80], egui::Color32::from_rgb(90, 140, 200)),
+            vec![],
+        );
+    }
+    desk.set_active_conv_and_messages(
+        conv.clone(),
+        vec![pin_msg, ok_photo, sticker_msg, failed_photo, file_msg],
+    );
+    desk.set_draft_text("group84", "Nháp nhóm 84");
+    while rx.try_recv().is_ok() {}
+
+    let labels_in = |out: &egui::FullOutput, min_x: f32, max_x: f32| -> Vec<String> {
+        collect_text_rects(out)
+            .into_iter()
+            .filter(|(_, r)| r.center().x >= min_x && r.center().x <= max_x)
+            .map(|(text, _)| text)
+            .collect()
+    };
+    let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+    let labels = labels_in(&out, bounds.width() * 0.68, bounds.width());
+    assert!(labels.iter().any(|l| l.contains("Thông tin nhóm · Đã tải")));
+    assert!(labels.iter().any(|l| l.contains("bao-gia.pdf")));
+    assert!(!labels.iter().any(|l| l.contains("bi-mat.pdf")));
+    let right_thumbs = image_rects_in(&out, bounds.width() * 0.68, bounds.width());
+    assert_eq!(right_thumbs.len(), 1, "only valid non-sticker non-failed photo should appear");
+
+    render_frames(&ctx, bounds, &mut desk, click_events(right_thumbs[0].center()));
+    assert_eq!(desk.quote_jump_target_for_test(), Some("p_ok"));
+    assert!(!rx.try_iter().any(|cmd| matches!(
+        cmd,
+        DeskCmd::SendMessage { .. } | DeskCmd::FetchImage { .. }
+    )));
+
+    desk.set_current_user_for_test(Some(make_user(true, false, &["acc_1"])));
+    let no_att_out = render_frames(&ctx, bounds, &mut desk, vec![]);
+    let no_att_labels = labels_in(&no_att_out, bounds.width() * 0.68, bounds.width());
+    assert!(no_att_labels.iter().any(|l| l.contains("Thông tin nhóm · Đã tải")));
+    assert!(no_att_labels.iter().any(|l| l.contains("Nội quy nhóm 84")));
+    assert!(!no_att_labels.iter().any(|l| l.contains("bao-gia.pdf")));
+    assert_eq!(image_rects_in(&no_att_out, bounds.width() * 0.68, bounds.width()).len(), 0);
+
+    desk.set_current_user_for_test(Some(make_user(true, true, &["acc_other"])));
+    let out_scope_labels = collect_labels(&render_frames(&ctx, bounds, &mut desk, vec![]));
+    assert!(!out_scope_labels.iter().any(|l| l.contains("Thông tin nhóm · Đã tải")));
+
+    desk.set_current_user_for_test(Some(make_user(false, true, &["acc_1"])));
+    let no_view_labels = collect_labels(&render_frames(&ctx, bounds, &mut desk, vec![]));
+    assert!(!no_view_labels.iter().any(|l| l.contains("Thông tin nhóm · Đã tải")));
+
+    desk.set_current_user_for_test(Some(make_user(true, true, &["acc_1"])));
+    desk.set_connected_and_bootstrap(false, true);
+    let offline_labels = collect_labels(&render_frames(&ctx, bounds, &mut desk, vec![]));
+    assert!(!offline_labels.iter().any(|l| l.contains("Thông tin nhóm · Đã tải")));
+
+    let mk_album = |total: usize| -> Vec<DeskMessage> {
+        (0..total)
+            .map(|idx| DeskMessage {
+                id: format!("alb4_{idx}"),
+                sender_origin: "CUSTOMER".into(),
+                sender_id: "u_verified".into(),
+                sender_name: "Minh".into(),
+                content_kind: "IMAGE".into(),
+                caption_text: "[Hình ảnh]".into(),
+                media_urls: vec![format!("/api/media/files/a84_{idx}.png")],
+                media_metadata: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "album_layout": {"id": "lay84", "index": idx, "total": 4}
+                    }))
+                    .unwrap(),
+                ),
+                created_at_ms: base_ts + (idx as i64) * 1000,
+                created_at_vn: "09:10".into(),
+                ..Default::default()
+            })
+            .collect()
+    };
+    let four = mk_album(4);
+    let incomplete = mk_album(3);
+    assert_eq!(DeskNativeZaloTestHarness::album_run_lengths_for_peer_for_test(&four, true), vec![4, 0, 0, 0]);
+    assert_eq!(DeskNativeZaloTestHarness::album_run_lengths_for_peer_for_test(&incomplete, true), vec![1, 1, 1]);
+
+    for (dims, expect_feature_four) in [([300usize, 112usize], true), ([112usize, 300usize], false)] {
+        let c = egui::Context::default();
+        let mut d = DeskNativeZaloTestHarness::new(vec![conv.clone()], vec![]);
+        d.set_connected_and_bootstrap(true, true);
+        d.set_current_user_for_test(Some(make_user(true, true, &["acc_1"])));
+        for idx in 0..4 {
+            d.seed_ready_image(
+                &c,
+                &format!("/api/media/files/a84_{idx}.png"),
+                egui::ColorImage::filled(dims, egui::Color32::from_rgb(120, 160, 200)),
+                vec![],
+            );
+        }
+        d.set_active_conv_and_messages(conv.clone(), four.clone());
+        d.set_draft_text("group84", "Nháp nhóm 84");
+        let render = render_frames(&c, bounds, &mut d, vec![]);
+        assert!(collect_labels(&render).iter().any(|l| l == "4 ảnh"));
+        let tiles = image_rects_in(&render, 0.0, bounds.width() * 0.72);
+        assert_eq!(tiles.len(), 4);
+        assert!((tiles[0].top() - tiles[1].top()).abs() <= 1.0);
+        if expect_feature_four {
+            assert!(tiles[2].width() > tiles[0].width() + 20.0);
+            assert!(tiles[3].top() > tiles[2].bottom());
+        } else {
+            assert!((tiles[2].top() - tiles[3].top()).abs() <= 1.0);
+        }
+        assert_eq!(d.draft_text_for_test("group84"), "Nháp nhóm 84");
+    }
+    assert_eq!(desk.draft_text_for_test("group84"), "Nháp nhóm 84");
 }
