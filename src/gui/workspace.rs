@@ -492,13 +492,17 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_chat_workspace(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+        self.render_zalo_workspace(ui, pal, false);
+    }
+
+    pub(super) fn render_zalo_workspace(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, embedded: bool) {
         let ctx = &ui.ctx().clone();
         self.load_selected_local_history();
         self.maybe_refresh_board_pins(false);
         self.process_pending_group_jump(ctx);
         let lang = self.ui_lang();
         // Responsive breakpoints based on live viewport width
-        let screen_rect = ctx.content_rect();
+        let screen_rect = if embedded { ui.max_rect() } else { ctx.content_rect() };
         let screen_w = screen_rect.width();
         let is_compact_w = screen_w < 880.0;
         let is_narrow_w = screen_w < 620.0;
@@ -509,6 +513,7 @@ impl ZaloGuiApp {
         }
         let left_rail_w = if is_narrow_w { 52.0 } else { 62.0 };
 
+        if !embedded {
         egui::Panel::left("left_nav_rail")
             .resizable(false)
             .exact_size(left_rail_w)
@@ -3403,6 +3408,8 @@ impl ZaloGuiApp {
                     }
                 }
             });
+
+        }
 
         // Extract lightweight metadata for Header, Right Info Drawer, and Central Chat Stream
         let mut thread_meta = self.threads.get(self.selected_thread_index).map(|t| {
@@ -6393,6 +6400,10 @@ impl ZaloGuiApp {
             }
         }
 
+        if embedded && open_chat_member.is_some() {
+            self.show_toast("Hãy mở Zalo gốc để chuyển sang trò chuyện riêng.");
+            open_chat_member = None;
+        }
         if let Some(m) = open_chat_member {
             if let Some(idx) = self.threads.iter().position(|t| t.id == m.id) {
                 self.switch_thread_with_draft(idx);

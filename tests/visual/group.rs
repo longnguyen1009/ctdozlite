@@ -73,6 +73,7 @@ fn synthetic_group_visual() {
             (2048, 1279, 1.25),
             (2048, 1279, 1.5),
             (1600, 900, 1.),
+            (1600, 1100, 1.),
             (1280, 840, 1.),
             (880, 800, 1.),
             (480, 760, 1.),
@@ -111,7 +112,10 @@ fn synthetic_group_visual() {
             photos.content_kind = "IMAGE".into();
             photos.caption_text = "[Hình ảnh]".into();
             photos.created_at_ms = pin.created_at_ms + 60000;
-            for (i, height) in [112, 112, 130, 150].into_iter().enumerate() {
+            let legacy = h == 1100;
+            let heights = if legacy { vec![300; 9] } else { vec![112, 112, 130, 150] };
+            let mut history = vec![pin];
+            for (i, height) in heights.into_iter().enumerate() {
                 let url = format!("/api/media/files/demo-{i}.png");
                 let mut tile = ColorImage::filled(
                     [300, height],
@@ -120,7 +124,7 @@ fn synthetic_group_visual() {
                         Color32::from_rgb(227, 158, 120),
                         Color32::from_rgb(151, 154, 211),
                         Color32::from_rgb(146, 201, 173),
-                    ][i],
+                    ][i % 4],
                 );
                 for x in 0..300_usize {
                     for y in 0..height {
@@ -135,10 +139,24 @@ fn synthetic_group_visual() {
                         }
                     }
                 }
-                desk.seed_ready_image(&ctx, &url, tile, vec![]);
-                photos.media_urls.push(url);
+                desk.seed_ready_image(&ctx, &url, tile, vec![1]);
+                if legacy {
+                    let mut photo = photos.clone();
+                    photo.id = format!("photo-{i}");
+                    photo.external_msg_id = format!("ext-{i}");
+                    photo.sender_id.clear();
+                    photo.created_at_ms += i as i64 * 106;
+                    photo.media_urls.push(url);
+                    photo.media_metadata = Some(serde_json::from_value(serde_json::json!({
+                        "album_layout": {"id": "demo-nine", "index": i, "total": 9}
+                    })).unwrap());
+                    history.push(photo);
+                } else {
+                    photos.media_urls.push(url);
+                }
             }
-            desk.set_active_conv_and_messages(group, vec![pin, photos]);
+            if !legacy { history.push(photos); }
+            desk.set_active_conv_and_messages(group, history);
             let mut textures = HashMap::<TextureId, ColorImage>::new();
             for frame in 0..4 {
                 let screen =
@@ -237,6 +255,14 @@ fn synthetic_group_visual() {
                     center_tiles.sort_by(|a, b| {
                         a.top().total_cmp(&b.top()).then_with(|| a.left().total_cmp(&b.left()))
                     });
+                    if legacy {
+                        assert_eq!(center_tiles.len(), 9, "{name} expected nine photos");
+                        if let Some(dir) = std::env::var_os("DESK84_VISUAL_DIR") {
+                            raster(&ctx, out, &textures, w, h,
+                                std::path::PathBuf::from(dir).join(format!("nine-{theme:?}.png")));
+                        }
+                        continue;
+                    }
                     assert_eq!(
                         center_tiles.len(),
                         4,

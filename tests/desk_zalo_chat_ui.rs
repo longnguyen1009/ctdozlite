@@ -1299,6 +1299,73 @@ fn desk84_group_panel_acl_and_authoritative_four_photo_album() {
     };
     let four = mk_album(4);
     let incomplete = mk_album(3);
+    // Legacy Bridge history has a full Zalo album and sender name but no member IDs.
+    let mut nine = mk_album(9);
+    let grid_ctx = egui::Context::default();
+    let mut grid = DeskNativeZaloTestHarness::new(vec![conv.clone()], vec![]);
+    grid.set_connected_and_bootstrap(true, true);
+    grid.set_current_user_for_test(Some(make_user(true, true, &["acc_1"])));
+    for (idx, photo) in nine.iter_mut().enumerate() {
+        photo.sender_id.clear();
+        photo.external_msg_id = format!("external_{idx}");
+        photo.created_at_ms = base_ts + idx as i64 * 106;
+        photo.media_metadata.as_mut().unwrap().album_layout.as_mut().unwrap().total = 9;
+        grid.seed_ready_image(
+            &grid_ctx, &photo.media_urls[0],
+            egui::ColorImage::filled([120, 160], egui::Color32::from_rgb(30 + idx as u8 * 20, 120, 170)),
+            vec![1, 2, 3],
+        );
+    }
+    let runs = |msgs: &[DeskMessage]| DeskNativeZaloTestHarness::album_run_lengths_for_peer_for_test(msgs, true);
+    assert_eq!(runs(&nine), [9, 0, 0, 0, 0, 0, 0, 0, 0]);
+    for case in 0..6 {
+        let mut broken = nine.clone();
+        match case {
+            0 => broken[2].sender_id = "different".into(),
+            1 => broken[3].sender_name = "Other".into(),
+            2 => broken[4].external_msg_id = broken[0].external_msg_id.clone(),
+            3 => broken[5].is_recalled = true,
+            4 => broken[6].media_metadata = None,
+            _ => broken[7].sender_origin = "HUMAN_CHATWOOT".into(),
+        }
+        assert_eq!(runs(&broken), [1; 9]);
+    }
+    grid.set_active_conv_and_messages(conv.clone(), nine);
+    let out = render_frames(&grid_ctx, bounds, &mut grid, vec![]);
+    let labels = collect_labels(&out);
+    assert!(labels.iter().any(|l| l == "9 ảnh"));
+    assert!(labels.iter().any(|l| l.contains("Tải tất cả")));
+    let tiles = image_rects_in(&out, 0.0, bounds.width() * 0.72);
+    assert_eq!(tiles.len(), 9);
+    for (i, tile) in tiles.iter().enumerate() {
+        assert!((tile.top() - tiles[i / 3 * 3].top()).abs() < 1.0);
+        assert!((tile.left() - tiles[i % 3].left()).abs() < 1.0);
+        assert!((tile.width() - tile.height()).abs() <= 2.0);
+    }
+    grid.sync_native(NativeZaloSnapshot {
+        logged_in: true, user_uin: "111".into(), ..Default::default()
+    });
+    grid.set_current_user_for_test(Some(zalo_rust::citilap_bridge::DeskCurrentUser {
+        is_master_token: true, ..Default::default()
+    }));
+    let mut reversed = four.clone();
+    reversed.reverse();
+    assert_eq!(runs(&reversed), [4, 0, 0, 0]);
+    reversed[2].media_metadata = reversed[1].media_metadata.clone();
+    assert_eq!(runs(&reversed), [1, 1, 1, 1]);
+    let mut selected = four.clone();
+    selected[2].external_msg_id = "777".into();
+    grid.set_active_conv_and_messages(conv.clone(), selected);
+    let out = render_frames(&grid_ctx, bounds, &mut grid, vec![]);
+    let tiles = image_rects_in(&out, 0.0, bounds.width() * 0.72);
+    assert_eq!(tiles.len(), 4);
+    render_frames(&grid_ctx, bounds, &mut grid, vec![egui::Event::PointerMoved(tiles[2].center())]);
+    let out = render_frames(&grid_ctx, bounds, &mut grid, vec![]);
+    let more = collect_text_rects(&out).into_iter().find(|(t,_)| t == "•••").unwrap().1.center();
+    assert!(tiles[2].contains(more));
+    render_frames(&grid_ctx, bounds, &mut grid, click_events(more));
+    assert_eq!(grid.pending_zalo_actions_len(), 1);
+    assert!(grid.image_viewer_state().is_none());
     assert_eq!(DeskNativeZaloTestHarness::album_run_lengths_for_peer_for_test(&four, true), vec![4, 0, 0, 0]);
     assert_eq!(DeskNativeZaloTestHarness::album_run_lengths_for_peer_for_test(&incomplete, true), vec![1, 1, 1]);
 
@@ -1331,4 +1398,142 @@ fn desk84_group_panel_acl_and_authoritative_four_photo_album() {
         assert_eq!(d.draft_text_for_test("group84"), "Nháp nhóm 84");
     }
     assert_eq!(desk.draft_text_for_test("group84"), "Nháp nhóm 84");
+}
+
+#[test]
+fn desk_host_hover_and_context_menu_target_the_selected_message() {
+    let ctx = egui::Context::default();
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 880.0));
+    let mut harness = DeskNativeZaloTestHarness::new(vec![], vec![]);
+    harness.sync_native(NativeZaloSnapshot {
+        logged_in: true, user_uin: "111".into(), ..Default::default()
+    });
+    harness.set_current_user_for_test(Some(serde_json::from_value(serde_json::json!({
+        "user_id": "owner", "role": "OWNER", "is_master_token": true
+    })).unwrap()));
+    let mut conv = ready_conv("con", "ZALO", "Zalo");
+    conv.peer_kind = "GROUP".into();
+    harness.set_active_conv_and_messages(conv, vec![DeskMessage {
+        id: "bridge1".into(), external_msg_id: "900".into(),
+        sender_origin: "CUSTOMER".into(), content_text: "ACTION_TARGET".into(),
+        ..Default::default()
+    }]);
+    let out = render_frames(&ctx, bounds, &mut harness, vec![]);
+    let pos = collect_text_rects(&out).into_iter().find(|(t,_)| t == "ACTION_TARGET").unwrap().1.center();
+    render_frames(&ctx, bounds, &mut harness, vec![egui::Event::PointerMoved(pos)]);
+    let out = render_frames(&ctx, bounds, &mut harness, vec![]);
+    let more = collect_text_rects(&out).into_iter().find(|(t,_)| t == "•••").unwrap().1.center();
+    assert_eq!(harness.pending_zalo_actions_len(), 0);
+    render_frames(&ctx, bounds, &mut harness, click_events(more));
+    assert_eq!(harness.pending_zalo_actions_len(), 1);
+}
+
+#[test]
+fn native_action_lookup_rejects_ambiguous_or_missing_ids() {
+    use zalo_rust::message_navigation::unique_reference_index;
+    let first = ChatMessage { id: "101".into(), ..Default::default() };
+    let second = ChatMessage { id: "102".into(), client_message_id: "101".into(), ..Default::default() };
+    let rows = [first, second];
+    assert_eq!(unique_reference_index(&rows, "101"), None);
+    assert_eq!(unique_reference_index(&rows, "103"), None);
+    assert_eq!(unique_reference_index(&rows, "102"), Some(1));
+}
+
+#[test]
+fn desk_inline_find_folds_vietnamese_and_skips_recalled_messages() {
+    let ctx = egui::Context::default();
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440., 900.));
+    let mut desk = DeskNativeZaloTestHarness::new(vec![], vec![]);
+    desk.set_active_conv_and_messages(ready_conv("find", "ZALO", "Zalo"),
+        (0..3).map(|i| DeskMessage {
+            id: format!("m{i}"), content_text: format!("Điện thoại {i}"),
+            sender_origin: "CUSTOMER".into(), is_recalled: i == 2, ..Default::default()
+        }).collect());
+    desk.set_draft_text("find", "Nháp");
+    let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+    let button = collect_text_rects(&out).into_iter().find(|(s,_)| s.contains("Tìm tin")).unwrap().1;
+    render_frames(&ctx, bounds, &mut desk, click_events(button.center()));
+    let out = render_frames(&ctx, bounds, &mut desk, vec![egui::Event::Text("dien thoai".into())]);
+    assert_eq!(desk.quote_jump_target_for_test(), Some("m1"));
+    let up = collect_text_rects(&out).into_iter().find(|(s,_)| s == "↑").unwrap().1;
+    render_frames(&ctx, bounds, &mut desk, click_events(up.center()));
+    assert_eq!(desk.quote_jump_target_for_test(), Some("m0"));
+    assert_eq!(desk.draft_text("find"), "Nháp");
+    desk.set_active_conv_and_messages(ready_conv("other", "ZALO", "Zalo"), vec![]);
+    let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+    assert!(!collect_labels(&out).iter().any(|s| s.contains("dien thoai")));
+}
+
+#[test]
+fn desk_native_group_metadata_and_album_require_matching_account() {
+    let ctx = egui::Context::default();
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 1050.));
+    let mut conv = ready_conv("group", "ZALO", "Zalo");
+    conv.peer_kind = "GROUP".into();
+    conv.account_id = "acc".into();
+    conv.customer_name = "Nhóm 123".into();
+    conv.external_thread_id = "zalo:conn:123".into();
+    let conn = DeskConnectionInfo {
+        id: "conn".into(), enabled: true, status: "CONNECTED".into(),
+        external_id: Some("888".into()), account_id: Some("acc".into()),
+        connector_type: "zalo_ctdozlite".into(), ..Default::default()
+    };
+    let mut desk = DeskNativeZaloTestHarness::new(vec![conv.clone()], vec![conn]);
+    desk.set_current_user_for_test(Some(zalo_rust::citilap_bridge::DeskCurrentUser {
+        is_master_token: true, ..Default::default()
+    }));
+    let mut g = Thread { id: "123".into(), name: "Nhóm kiểm thử".into(), is_group: true, ..Default::default() };
+    g.presentation.member_count = Some(25);
+    let mut rows = vec![];
+    for i in 0..4 {
+        let id = format!("9{i}");
+        let url = format!("/api/media/files/a{i}.png");
+        desk.seed_ready_image(&ctx, &url, tiny_color_image(), tiny_png_bytes());
+        rows.push(DeskMessage {
+            id: format!("bridge{i}"), external_msg_id: id.clone(), sender_origin: "CUSTOMER".into(),
+            sender_id: "100".into(), content_kind: "IMAGE".into(), media_urls: vec![url],
+            ..Default::default()
+        });
+        g.messages.push(ChatMessage {
+            id, sender: "An".into(), text: "[Hình ảnh]".into(),
+            media_group: Some(zalo_rust::chat::MediaGroupLayout { id:"album".into(), index:3-i, total:4 }),
+            ..Default::default()
+        });
+    }
+    desk.sync_native(NativeZaloSnapshot {
+        logged_in: true, user_uin: "888".into(), threads: vec![g.clone()], ..Default::default()
+    });
+    desk.set_active_conv_and_messages(conv.clone(), rows.clone());
+    let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+    let labels = collect_labels(&out);
+    assert_eq!(desk.threads().iter().find(|t| t.id == "group").unwrap().customer_name, "Nhóm kiểm thử");
+    assert!(labels.iter().any(|t| t.contains("25 thành viên")));
+    assert!(labels.iter().any(|t| t == "4 ảnh"));
+    let mut tiles: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Rect(r) if r.fill_texture_id() != egui::TextureId::default()
+            && r.rect.width() >= 60.0 => Some(r.rect),
+        egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default()
+            && m.calc_bounds().width() >= 60.0 => Some(m.calc_bounds()),
+        _ => None,
+    }).collect();
+    tiles.retain(|tile| tile.center().x < bounds.width() * 0.72);
+    tiles.sort_by(|a, b| a.top().total_cmp(&b.top()).then_with(|| a.left().total_cmp(&b.left())));
+    assert_eq!(tiles.len(), 4);
+    render_frames(&ctx, bounds, &mut desk, click_events(tiles[0].center()));
+    let viewer = desk.image_viewer_state().unwrap();
+    assert_eq!(viewer.index, 0);
+    assert_eq!(viewer.urls, rows.iter().rev().map(|r| r.media_urls[0].clone()).collect::<Vec<_>>());
+    render_frames(&ctx, bounds, &mut desk, vec![egui::Event::Key {
+        key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
+    }]);
+    let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+    let open = collect_text_rects(&out).into_iter().find(|(s,_)| s == "Chat Zalo gốc").unwrap().1;
+    render_frames(&ctx, bounds, &mut desk, click_events(open.center()));
+    let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+    assert!(collect_labels(&out).iter().any(|t| t.contains("Chat Desk")));
+    desk.sync_native(NativeZaloSnapshot {
+        logged_in: true, user_uin: "999".into(), threads: vec![g], ..Default::default()
+    });
+    let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+    assert!(!collect_labels(&out).iter().any(|t| t.contains("25 thành viên") || t == "4 ảnh"));
 }

@@ -5856,6 +5856,64 @@ impl ZaloGuiApp {
         }
     }
 
+    fn open_desk_message(
+        &mut self, ctx: &egui::Context, cid: &str, mid: &str, intent: citilap_desk::MessageIntent,
+    ) -> Result<(), &'static str> {
+        use citilap_desk::MessageIntent;
+        let missing = "Không xác định được đúng tin trong Zalo gốc. Hãy tải thêm lịch sử rồi thử lại.";
+        let reference = self.citilap_desk.native_message_reference(cid, mid).ok_or(missing)?;
+        let peer = self.citilap_desk.resolve_peer(self.is_logged_in, &self.user_uin,
+            self.account_switch_in_flight, self.active_call.is_some(), &self.settings.hidden_threads, true)
+            .map_err(|reason| reason.vietnamese_message())?;
+        let mut candidates = self.threads.iter().enumerate().filter(|(_, t)| t.id == peer.partner_id);
+        let (index, thread) = candidates.next().ok_or(missing)?;
+        if candidates.next().is_some() || thread.is_group != peer.is_group || thread.presentation.hidden {
+            return Err(missing);
+        }
+        let idx = crate::message_navigation::unique_reference_index(&thread.messages, &reference).ok_or(missing)?;
+        let msg = thread.messages[idx].clone();
+        if crate::chat::is_vanished_message(&msg) || msg.id.is_empty() { return Err(missing); }
+        if self.editing_message.is_some() || self.forward_msg.is_some() {
+            return Err("Hãy hoàn tất thao tác đang mở trong Zalo gốc trước.");
+        }
+        self.switch_thread_with_draft(index);
+        self.citilap_desk.mode = citilap_desk::DeskWorkspaceMode::ZaloNative;
+        self.focus_loaded_message(&peer.partner_id, reference);
+        match intent {
+            MessageIntent::Reply => {
+                self.replying_to = Some(msg);
+                self.composer_focus_pending = true;
+            }
+            MessageIntent::Forward => {
+                self.forward_msg = Some(msg);
+                self.forward_filter.clear();
+                self.forward_tab = 0;
+                self.forward_category = None;
+                self.forward_selected_ids.clear();
+                self.forward_note.clear();
+            }
+            MessageIntent::Menu => {
+                messages::open_bubble_context_menu(ctx, format!("{}_{}", msg.id, msg.ts),
+                    ctx.pointer_hover_pos().unwrap_or(ctx.content_rect().center()), idx, ctx.input(|i| i.time));
+            }
+        }
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    fn focus_loaded_message(&mut self, thread_id: &str, reference: String) {
+        self.force_scroll_to_bottom = false;
+        self.filter_starred_only = false;
+        self.in_chat_search_open = false;
+        self.in_chat_search_query.clear();
+        self.quote_jump = Some(QuoteJump {
+            thread_id: thread_id.to_string(),
+            reference,
+            highlight_until: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            scroll_pending: true,
+        });
+    }
+
     /// Nhảy tới tin của reminder (đổi thread giữ nháp + QuoteJump highlight) (WaveA1).
     pub(super) fn jump_to_reminder(&mut self, thread_id: &str, msg_id: &str) {
         let idx = match self.threads.iter().position(|t| t.id == thread_id) {
@@ -5874,15 +5932,7 @@ impl ZaloGuiApp {
         self.reminder_due_pending
             .retain(|r| !(r.thread_id == thread_id && r.msg_id == msg_id));
         if has_msg {
-            self.filter_starred_only = false;
-            self.in_chat_search_open = false;
-            self.in_chat_search_query.clear();
-            self.quote_jump = Some(QuoteJump {
-                thread_id: thread_id.to_string(),
-                reference,
-                highlight_until: std::time::Instant::now() + std::time::Duration::from_secs(5),
-                scroll_pending: true,
-            });
+            self.focus_loaded_message(thread_id, reference);
         } else {
             self.show_toast("Chưa tải tin nhắn gốc — hãy tải thêm lịch sử rồi thử lại.");
         }
@@ -11051,6 +11101,33 @@ impl ZaloGuiApp {
                 );
             }
             self.citilap_desk.render_workspace(ui, &pal);
+            let mut embedded = false;
+            if let Some(rect) = self.citilap_desk.embedded_rect.take() {
+                let peer = self.citilap_desk.resolve_peer(self.is_logged_in, &self.user_uin,
+                    self.account_switch_in_flight, false, &self.settings.hidden_threads, true).ok();
+                let index = peer.and_then(|peer| {
+                    let mut matches = self.threads.iter().enumerate().filter(|(_, t)| t.id == peer.partner_id);
+                    let (idx, t) = matches.next()?;
+                    (matches.next().is_none() && !t.presentation.hidden && t.is_group == peer.is_group).then_some(idx)
+                });
+                if let Some(idx) = index.filter(|_| self.runtime_mode.is_host() && !self.app_locked
+                    && self.extension_active_tab.is_none() && self.group_jump_pending.is_none()) {
+                    if self.selected_thread_index != idx {
+                        self.switch_thread_with_draft(idx);
+                        self.in_chat_search_open = false;
+                        self.in_chat_search_query.clear();
+                    }
+                    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("desk_native_chat")
+                        .max_rect(rect).layout(Layout::top_down(Align::Min)));
+                    child.set_clip_rect(rect);
+                    embedded = true;
+                    self.render_zalo_workspace(&mut child, &pal, true);
+                } else {
+                    self.citilap_desk.embedded_conv = None;
+                    self.citilap_desk.set_error("Không mở được đúng hội thoại Zalo gốc. Kiểm tra phiên và trạng thái tài khoản.".into());
+                    ctx.request_repaint();
+                }
+            }
             let pending_zalo_actions =
                 std::mem::take(&mut self.citilap_desk.pending_zalo_actions);
             if self.runtime_mode.is_host() {
@@ -11085,6 +11162,11 @@ impl ZaloGuiApp {
                                 if let Some(tx) = WORKER_TX.get() {
                                     let _ = tx.send(WorkerCmd::LookupPhone { phone: phone_q });
                                 }
+                            }
+                        }
+                        citilap_desk::DeskNativeZaloAction::Message { conversation, message, intent } => {
+                            if let Err(reason) = self.open_desk_message(ctx, &conversation, &message, intent) {
+                                self.citilap_desk.set_error(reason.to_owned());
                             }
                         }
                         citilap_desk::DeskNativeZaloAction::OpenPhoneSync => {
@@ -11139,14 +11221,16 @@ impl ZaloGuiApp {
                         }
                     }
                 }
-                self.render_phone_lookup_modal(ctx, &pal);
-                self.render_sync_popover(ctx, &pal);
-                self.render_call_overlay(ctx, &pal);
+                if !embedded {
+                    self.render_phone_lookup_modal(ctx, &pal);
+                    self.render_sync_popover(ctx, &pal);
+                    self.render_call_overlay(ctx, &pal);
+                    self.render_logout_confirm(ctx, &pal);
+                }
                 self.render_app_lock_setup_modal(ctx, &pal);
-                self.render_logout_confirm(ctx, &pal);
             }
             #[cfg(windows)]
-            self.render_toast_overlay(ctx, &pal);
+            if !embedded { self.render_toast_overlay(ctx, &pal); }
             if std::mem::take(&mut self.citilap_desk.new_unread)
                 && self.settings.enable_notifications
             {
@@ -11534,6 +11618,8 @@ impl ZaloGuiApp {
             t.name.hash(&mut hasher);
             t.avatar.hash(&mut hasher);
             t.is_group.hash(&mut hasher);
+            t.presentation.member_count.hash(&mut hasher);
+            self.group_members_map.get(&t.id).map(Vec::len).hash(&mut hasher);
             t.presentation.hidden.hash(&mut hasher);
             t.messages.len().hash(&mut hasher);
             if let Some(last) = t.messages.last() {
@@ -11570,7 +11656,12 @@ impl ZaloGuiApp {
                 logged_in: true,
                 user_uin: self.user_uin.clone(),
                 user_name: self.user_name.clone(),
-                threads: self.threads.clone(),
+                threads: self.threads.iter().cloned().map(|mut t| {
+                    if let Some(members) = self.group_members_map.get(&t.id).filter(|v| !v.is_empty()) {
+                        t.presentation.member_count = Some(members.len() as u64);
+                    }
+                    t
+                }).collect(),
                 pinned_ids: self.settings.pinned_threads.clone(),
                 hidden_ids: self.settings.hidden_threads.clone(),
                 unread_counts: self.unread_counts.clone(),

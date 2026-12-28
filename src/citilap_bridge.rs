@@ -9493,6 +9493,13 @@ pub struct DeskZaloCallContext<'a> {
 pub fn resolve_zalo_call_target(
     ctx: &DeskZaloCallContext<'_>,
 ) -> Result<DeskZaloCallTarget, DeskZaloCallBlockReason> {
+    resolve_zalo_peer(ctx, false)
+}
+
+pub fn resolve_zalo_peer(
+    ctx: &DeskZaloCallContext<'_>,
+    allow_group: bool,
+) -> Result<DeskZaloCallTarget, DeskZaloCallBlockReason> {
     let DeskZaloCallContext {
         bridge_connected,
         bootstrap_loaded,
@@ -9533,7 +9540,8 @@ pub fn resolve_zalo_call_target(
     if conv.channel_type != "ZALO" {
         return Err(DeskZaloCallBlockReason::NotZaloConversation);
     }
-    if conv.peer_kind.eq_ignore_ascii_case("GROUP") {
+    let group = conv.peer_kind.eq_ignore_ascii_case("GROUP");
+    if group && !allow_group {
         return Err(DeskZaloCallBlockReason::GroupCallUnsupported);
     }
 
@@ -9571,7 +9579,7 @@ pub fn resolve_zalo_call_target(
         if raw_thread.presentation.hidden {
             return Err(DeskZaloCallBlockReason::HiddenOrPinProtected);
         }
-        if raw_thread.is_group {
+        if raw_thread.is_group != group {
             return Err(DeskZaloCallBlockReason::GroupCallUnsupported);
         }
         if raw_tid.is_empty() || raw_tid == "0" || !raw_tid.bytes().all(|b| b.is_ascii_digit()) {
@@ -9587,7 +9595,7 @@ pub fn resolve_zalo_call_target(
         return Ok(DeskZaloCallTarget {
             partner_id: raw_tid.to_string(),
             partner_name,
-            is_group: false,
+            is_group: group,
         });
     }
 
@@ -9614,7 +9622,7 @@ pub fn resolve_zalo_call_target(
     if native_zalo
         .threads
         .iter()
-        .any(|t| t.id.trim() == raw_tid && t.is_group)
+        .any(|t| t.id.trim() == raw_tid && t.is_group != group)
     {
         return Err(DeskZaloCallBlockReason::GroupCallUnsupported);
     }
@@ -9649,7 +9657,7 @@ pub fn resolve_zalo_call_target(
     Ok(DeskZaloCallTarget {
         partner_id: raw_tid.to_string(),
         partner_name,
-        is_group: false,
+        is_group: group,
     })
 }
 

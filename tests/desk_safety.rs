@@ -1566,6 +1566,22 @@ fn zalo_outgoing_call_target_resolution_enforces_exact_identity_and_safety_guard
         Err(DeskZaloCallBlockReason::GroupCallUnsupported)
     );
 
+    let mut ctx = DeskZaloCallContext {
+        bridge_connected: true, bootstrap_loaded: true, logged_in: true,
+        current_uin: "888001", account_switch_in_flight: false, has_active_call: false,
+        stop_all: false, selected_conv_id: Some(&grp_id), active_conv: Some(&grp_conv),
+        accounts: &accounts, connections: &conns, native_zalo: &snap, hidden_ids: &empty_hidden,
+    };
+    let resolve = zalo_rust::citilap_bridge::resolve_zalo_peer;
+    let peer = resolve(&ctx, true).unwrap();
+    assert!(peer.is_group);
+    assert_eq!(peer.partner_id, "2003");
+    ctx.stop_all = true;
+    assert_eq!(resolve(&ctx, true), Err(DeskZaloCallBlockReason::StopAllActive));
+    ctx.stop_all = false;
+    ctx.current_uin = "999";
+    assert!(resolve(&ctx, true).is_err());
+
     let hid_set = HashSet::from(["2001".to_string()]);
     assert_eq!(
         call_check(true, "888001", false, false, false, Some(&native_id), Some(&native_conv), &conns, &hid_set),

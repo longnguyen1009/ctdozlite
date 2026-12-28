@@ -1,7 +1,7 @@
 use super::*;
 
 mod photo_album;
-pub(super) use photo_album::{prepare_album_jump, take_album_jump_tile};
+pub(super) use photo_album::{album_display_order, prepare_album_jump, take_album_jump_tile};
 use photo_album::{album_rendered_width, render_photo_album_grid, AlbumRenderCtx};
 
 // Chat Bubble & Sticker Widget Rendering
@@ -7767,7 +7767,7 @@ fn should_dismiss_context_menu_on_pointer(
 }
 
 /// Open the bubble context menu from either right-click or the hover bar `...` button with synced keys.
-fn open_bubble_context_menu(
+pub(super) fn open_bubble_context_menu(
     ctx: &egui::Context,
     msg_key: String,
     anchor_pos: Pos2,

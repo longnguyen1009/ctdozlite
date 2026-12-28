@@ -24,7 +24,7 @@ type AlbumSortKey = (usize, u32);
 
 /// Album order: Zalo albums in the order they arrived, then each photo's slot in its album.
 /// One run can hold several albums when Zalo split a large send.
-fn album_display_order<'a>(album: &[(usize, &'a ChatMessage)]) -> Vec<(usize, &'a ChatMessage)> {
+pub(crate) fn album_display_order<'a>(album: &[(usize, &'a ChatMessage)]) -> Vec<(usize, &'a ChatMessage)> {
     let mut groups: Vec<&str> = Vec::new();
     let mut keyed: Vec<(AlbumSortKey, (usize, &ChatMessage))> = album
         .iter()
