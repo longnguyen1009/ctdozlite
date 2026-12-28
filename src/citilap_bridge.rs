@@ -10965,8 +10965,77 @@ pub fn parse_zalo_relay_leased_json(
     ))
 }
 
+#[derive(Clone)]
+pub enum PhoneAction {
+    Accounts,
+    Lookup { account_id: String, phone: String },
+    Open { account_id: String, lookup_id: String },
+}
+
+impl std::fmt::Debug for PhoneAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PhoneAction(redacted)")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum PhoneReply {
+    Accounts(Vec<(String, String)>),
+    Found(String, String),
+    Opened(String),
+    Notice(&'static str),
+}
+
+async fn phone_request(cfg: &BridgeConfig, action: PhoneAction) -> Result<PhoneReply, &'static str> {
+    const ERROR: &str = "Không thể kết nối Bridge. Kiểm tra tài khoản và thử lại.";
+    let base = validate_bridge_base_url(&cfg.base_url).map_err(|_| ERROR)?;
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(18)).build().map_err(|_| ERROR)?;
+    let root = format!("{base}/api/inbox/v2");
+    let request = match &action {
+        PhoneAction::Accounts => client.get(format!("{root}/bootstrap")),
+        PhoneAction::Lookup { account_id, phone } => {
+            let mut nonce = [0u8; 16];
+            getrandom::fill(&mut nonce).map_err(|_| ERROR)?;
+            client.post(format!("{root}/zalo/phone-lookups")).json(&serde_json::json!({
+                "account_id": account_id, "phone": phone, "request_id": hex_encode(&nonce)
+            }))
+        }
+        PhoneAction::Open { account_id, lookup_id } => client.post(format!("{root}/zalo/open-conversation"))
+            .json(&serde_json::json!({"account_id": account_id, "lookup_id": lookup_id})),
+    };
+    let response = request.headers(auth_headers(&cfg.api_token)).send().await.map_err(|_| ERROR)?;
+    match response.status().as_u16() {
+        200 => {}
+        401 | 403 => return Err("Cần phiên nhân viên có quyền tra SĐT trên nick này."),
+        410 => return Err("Kết quả đã hết hạn. Hãy tra lại."),
+        422 => return Err("Kiểm tra lại số điện thoại Việt Nam."),
+        429 => return Err("Đã đạt giới hạn tra cứu. Hãy thử lại sau."),
+        503 => return Err("Nick Zalo đang bận hoặc mất kết nối."),
+        _ => return Err(ERROR),
+    }
+    let data = response.json::<serde_json::Value>().await.map_err(|_| ERROR)?;
+    let field = |key: &str| data[key].as_str().filter(|v| !v.is_empty()).map(str::to_owned).ok_or(ERROR);
+    match action {
+        PhoneAction::Accounts => Ok(PhoneReply::Accounts(data["accounts"].as_array().ok_or(ERROR)?
+            .iter().filter(|a| a["lookup_available"] == true)
+            .filter_map(|a| Some((a["id"].as_str()?.into(), a["name"].as_str()?.into()))).collect())),
+        PhoneAction::Lookup { account_id, .. } if data["account_id"] == account_id => {
+            match data["status"].as_str() {
+                Some("FOUND") => Ok(PhoneReply::Found(field("lookup_id")?, field("display_name").unwrap_or_else(|_| "Người dùng Zalo".into()))),
+                Some("NOT_FOUND") => Err("Không tìm thấy tài khoản Zalo."),
+                _ => Err(ERROR),
+            }
+        }
+        PhoneAction::Open { account_id, .. } if data["account_id"] == account_id =>
+            Ok(PhoneReply::Opened(field("conversation_id")?)),
+        _ => Err(ERROR),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DeskCmd {
+    Phone(u64, PhoneAction),
     Configure {
         cfg: BridgeConfig,
         config_gen: u64,
@@ -11196,6 +11265,7 @@ pub struct DeskEventEnvelope {
 
 #[derive(Clone)]
 pub enum DeskEvent {
+    Phone(u64, PhoneReply),
     Connected(bool),
     SseConnected {
         seq: Option<i64>,
@@ -12358,6 +12428,10 @@ async fn bridge_worker_loop(
 
         match cmd {
             DeskCmd::Configure { .. } => {}
+            DeskCmd::Phone(seq, action) => {
+                let reply = phone_request(&cfg, action).await.unwrap_or_else(PhoneReply::Notice);
+                emit_ev(DeskEvent::Phone(seq, reply));
+            }
             DeskCmd::Bootstrap => {
                 let Ok(safe_base) = validate_bridge_base_url(&cfg.base_url) else {
                     emit_ev(DeskEvent::Connected(false));

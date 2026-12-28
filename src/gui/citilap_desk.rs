@@ -23,7 +23,7 @@ use crate::citilap_bridge::{
     should_use_zalo_relay_mode,
     save_persisted_desk_settings_to_path, LoadedDeskSettings,
     unsafe_bridge_url_vietnamese_error, validate_bridge_base_url, BridgeConfig, DeskAccount,
-    DeskBootstrap, DeskBoundedLru, DeskBridgeHandle, DeskBulkAssignConflict,
+    PhoneAction, PhoneReply, DeskBootstrap, DeskBoundedLru, DeskBridgeHandle, DeskBulkAssignConflict,
     DeskBulkAssignItem, DeskCacheScope, DeskCatalogItem, DeskCmd,
     DeskConnectionInfo, DeskCurrentUser, DeskDeliveryOutcome, DeskEvent, DeskEventEnvelope,
     DeskFilterCounts, DeskHealthResponse, DeskImageViewerState, DeskLocalCacheStore, DeskMediaAsset,
@@ -77,7 +77,19 @@ struct DeskSettingsDraft {
     error: Option<String>,
 }
 
+#[derive(Default)]
+struct PhoneDialog {
+    phone: String,
+    accounts: Vec<(String, String)>,
+    account: String,
+    found: Option<(String, String)>,
+    notice: String,
+    busy: bool,
+}
+
 pub(super) struct CitiLapDeskState {
+    phone_dialog: Option<PhoneDialog>,
+    phone_seq: u64,
     pub mode: DeskWorkspaceMode,
     cfg: BridgeConfig,
     safety: DeskSafetyState,
@@ -1623,6 +1635,8 @@ impl CitiLapDeskState {
             connections: Vec::new(),
             health: None,
             health_loading: false,
+            phone_dialog: None,
+            phone_seq: 0,
             health_error: String::new(),
             who_counts: DeskWhoCounts::default(),
             filter_counts: DeskFilterCounts::default(),
@@ -1825,7 +1839,7 @@ impl CitiLapDeskState {
 
     fn invalidate_sale_session(&mut self, refresh: bool) {
         self.auth_revoked = !refresh;
-        self.config_gen.cancel();
+        self.phone_dialog = None; self.config_gen.cancel();
         self.clear_session_caches(true);
         self.current_user = None;
         self.active_cache_scope = None;
@@ -2972,7 +2986,7 @@ impl CitiLapDeskState {
         self.bridge_threads_match_current_query = false;
         self.note_input.clear();
         self.order_code_input.clear();
-        self.config_gen.cancel();
+        self.phone_dialog = None; self.config_gen.cancel();
         let next_config_gen = self.config_gen.capture();
         self.media_gen.cancel();
         self.avatar_gen.cancel();
@@ -4200,7 +4214,7 @@ impl CitiLapDeskState {
                             && self.active_cache_scope != next_scope
                         {
                             self.clear_session_caches(true);
-                            self.config_gen.cancel();
+                            self.phone_dialog = None; self.config_gen.cancel();
                             if let Some(h) = &self.handle {
                                 let _ = h.cmd_tx.send(DeskCmd::Configure {
                                     cfg: self.cfg.clone(),
@@ -4313,6 +4327,29 @@ impl CitiLapDeskState {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                DeskEvent::Phone(seq, reply) => {
+                    if seq != self.phone_seq { return; }
+                    let Some(d) = self.phone_dialog.as_mut() else { return };
+                    d.busy = false;
+                    match reply {
+                        PhoneReply::Accounts(accounts) => {
+                            if accounts.is_empty() {
+                                d.notice = "Chưa có nick quản lý trực tuyến được cấp quyền tra SĐT.".into();
+                            } else if accounts.len() == 1 {
+                                d.account = accounts[0].0.clone();
+                            }
+                            d.accounts = accounts;
+                        }
+                        PhoneReply::Notice(msg) => d.notice = msg.into(),
+                        PhoneReply::Found(id, name) => d.found = Some((id, name)),
+                        PhoneReply::Opened(cid) => {
+                            self.phone_dialog = None;
+                            self.search_query.clear();
+                            self.select_thread(cid);
+                            self.dispatch_fetch_threads(true);
                         }
                     }
                 }
@@ -5423,15 +5460,10 @@ impl CitiLapDeskState {
                                             .push(DeskNativeZaloAction::OpenPhoneSync);
                                     }
                                     if toolbar_button(ui, "Tìm SĐT", false, pal)
-                                        .on_hover_text("Tìm kiếm số điện thoại Zalo & Kết bạn")
+                                        .on_hover_text("Tra SĐT qua Bridge")
                                         .clicked()
                                     {
-                                        self.pending_zalo_actions.push(
-                                            DeskNativeZaloAction::OpenPhoneLookup {
-                                                initial_phone: self.search_query.trim().to_string(),
-                                                auto_submit: looks_like_zalo_phone(&self.search_query),
-                                            },
-                                        );
+                                        self.start_phone_lookup(self.search_query.trim().to_owned());
                                     }
                                 }
                             }
@@ -6339,6 +6371,7 @@ impl CitiLapDeskState {
         if self.settings.is_some() {
             self.render_settings_modal(&ctx, pal);
         }
+        self.render_bridge_phone(&ctx);
         if self.show_health {
             self.render_health_window(&ctx, pal);
         }
@@ -6885,6 +6918,64 @@ impl CitiLapDeskState {
         if open {
             self.doc_viewer = Some(viewer);
         }
+    }
+
+    fn start_phone_lookup(&mut self, phone: String) {
+        self.phone_dialog = Some(PhoneDialog {
+            phone: if looks_like_zalo_phone(&phone) { phone } else { String::new() },
+            ..Default::default()
+        });
+        self.phone_action(PhoneAction::Accounts);
+    }
+
+    fn phone_action(&mut self, action: PhoneAction) {
+        let Some(d) = self.phone_dialog.as_mut() else { return };
+        d.notice.clear();
+        d.found = None;
+        self.phone_seq = self.phone_seq.wrapping_add(1);
+        d.busy = self.handle.as_ref().is_some_and(|h| h.cmd_tx.send(DeskCmd::Phone(self.phone_seq, action)).is_ok());
+        if !d.busy { d.notice = "Chưa kết nối Bridge.".into(); }
+    }
+
+    fn render_bridge_phone(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.phone_dialog.as_mut() else { return };
+        let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut action = None;
+        egui::Window::new("Tra SĐT trên Zalo").open(&mut open).collapsible(false)
+            .resizable(false).default_width(350.0).show(ctx, |ui| {
+                ui.add_enabled_ui(!d.busy, |ui| {
+                    let before = d.account.clone();
+                    egui::ComboBox::from_id_salt("bridge_phone_account")
+                        .selected_text(d.accounts.iter().find(|a| a.0 == d.account)
+                            .map(|a| a.1.as_str()).unwrap_or("Chọn nick Zalo"))
+                        .show_ui(ui, |ui| {
+                            for (id, name) in &d.accounts {
+                                ui.selectable_value(&mut d.account, id.clone(), name);
+                            }
+                        });
+                    let input = ui.add(egui::TextEdit::singleline(&mut d.phone)
+                        .hint_text("Số điện thoại Việt Nam").char_limit(24));
+                    if input.changed() || before != d.account {
+                        d.found = None;
+                        if !d.accounts.is_empty() { d.notice.clear(); }
+                    }
+                    let valid = !d.account.is_empty() && looks_like_zalo_phone(&d.phone);
+                    if ui.add_enabled(valid, egui::Button::new("Tra cứu")).clicked() {
+                        action = Some(PhoneAction::Lookup { account_id: d.account.clone(), phone: d.phone.trim().to_owned() });
+                    }
+                    if let Some((id, name)) = &d.found {
+                        ui.separator();
+                        ui.strong(name);
+                        if ui.button("Mở hội thoại").clicked() {
+                            action = Some(PhoneAction::Open { account_id: d.account.clone(), lookup_id: id.clone() });
+                        }
+                    }
+                });
+                if d.busy { ui.spinner(); }
+                if !d.notice.is_empty() { ui.label(&d.notice); }
+            });
+        if !open { self.phone_dialog = None; }
+        else if let Some(action) = action { self.phone_action(action); }
     }
 
     fn render_health_window(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
@@ -7851,15 +7942,13 @@ impl CitiLapDeskState {
         let mut query_changed = false;
 
         let mut open_phone_lookup_query: Option<String> = None;
-        let query_phone_candidate = self.runtime_mode.is_host()
-            && self.native_zalo.logged_in
-            && looks_like_zalo_phone(&self.search_query);
+        let query_phone_candidate = looks_like_zalo_phone(&self.search_query);
         let search_phone_trim = self.search_query.trim().to_string();
 
         ui.horizontal(|ui| {
             let unread_w = 72.0;
             let phone_btn_w =
-                if self.runtime_mode.is_host() && self.native_zalo.logged_in && ui.available_width() >= 270.0 {
+                if ui.available_width() >= 270.0 {
                     46.0
                 } else {
                     0.0
@@ -7920,7 +8009,7 @@ impl CitiLapDeskState {
                 }
                 if phone_btn_w > 0.0
                     && filter_pill_button(ui, "SĐT", false, pal.accent_online, pal, None)
-                        .on_hover_text("Tìm kiếm số điện thoại Zalo & Kết bạn")
+                        .on_hover_text("Tra SĐT qua Bridge")
                         .clicked()
                 {
                     open_phone_lookup_query = Some(search_phone_trim.clone());
@@ -7930,7 +8019,7 @@ impl CitiLapDeskState {
 
         if query_phone_candidate {
             ui.add_space(5.0);
-            let btn_lbl = format!("🔍 Tra cứu SĐT Zalo & Kết bạn: {search_phone_trim}");
+            let btn_lbl = "🔍 Tra SĐT Zalo qua Bridge";
             if ui
                 .add(
                     egui::Button::new(
@@ -7951,12 +8040,7 @@ impl CitiLapDeskState {
             }
         }
         if let Some(q_phone) = open_phone_lookup_query {
-            let auto = looks_like_zalo_phone(&q_phone);
-            self.pending_zalo_actions
-                .push(DeskNativeZaloAction::OpenPhoneLookup {
-                    initial_phone: q_phone,
-                    auto_submit: auto,
-                });
+            self.start_phone_lookup(q_phone);
         }
 
         ui.add_space(4.0);

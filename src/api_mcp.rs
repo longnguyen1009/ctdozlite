@@ -1395,6 +1395,81 @@ pub async fn run_mcp_stdio_server_bound(
     Ok(())
 }
 
+const MANAGED_PHONE_LOOKUP_PATH: &str = "/api/v1/lookup/phone";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedPhoneLookupRequest {
+    uin: String,
+    phone: String,
+}
+
+fn valid_lookup_phone(phone: &str) -> bool {
+    let bytes = phone.as_bytes();
+    bytes.len() == 10
+        && bytes.first() == Some(&b'0')
+        && bytes.get(1).is_some_and(|b| matches!(*b, b'3' | b'5' | b'7' | b'8' | b'9'))
+        && bytes.iter().all(u8::is_ascii_digit)
+}
+
+/// A dedicated read-only managed operation. Never exposes a full user profile
+/// or raw provider errors. The outer HTTP server enforces the separate token.
+async fn managed_phone_lookup(
+    session: &Arc<Mutex<Session>>,
+    body: &str,
+    db_path: &str,
+    managed: Option<&ManagedStatusContext>,
+) -> (u16, Value) {
+    let Some(ctx) = managed else {
+        return (403, json!({"status": "OFFLINE"}));
+    };
+    let Ok(req) = serde_json::from_str::<ManagedPhoneLookupRequest>(body) else {
+        return (400, json!({"status": "INVALID_REQUEST"}));
+    };
+    if !valid_lookup_phone(&req.phone) || req.uin != ctx.expected_uin() {
+        return (400, json!({"status": "INVALID_REQUEST"}));
+    }
+    let guard = session.lock().await;
+    if effective_managed_state(&guard, ctx) != ManagedState::Connected
+        || crate::background_accounts::validate_managed_session(&guard, ctx.expected_uin(), db_path)
+            != ManagedState::Starting
+    {
+        return (403, json!({"status": "OFFLINE"}));
+    }
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        chat::find_user_by_phone(&guard, &req.phone),
+    ).await {
+        Ok(Ok(result)) if !result.user_id.is_empty()
+            && result.user_id.len() <= 64
+            && result.user_id.bytes().all(|b| b.is_ascii_digit()) => {
+            let normalized = chat::normalize_phone_for_lookup(&req.phone);
+            let name = if result.display_name.contains(&req.phone) || result.display_name.contains(&normalized) {
+                "Khách Zalo".to_owned()
+            } else {
+                result.display_name.chars().filter(|c| !c.is_control()).take(200).collect()
+            };
+            (200, json!({"status": "FOUND", "uin": ctx.expected_uin(), "uid": result.user_id, "display_name": name}))
+        }
+        Ok(Err(err)) if err.downcast_ref::<chat::PhoneLookupNotFound>().is_some() => {
+            (200, json!({"status": "NOT_FOUND", "uin": ctx.expected_uin()}))
+        }
+        _ => (503, json!({"status": "OFFLINE"})),
+    }
+}
+
+fn lookup_token_matches(head: &str, expected: &str) -> bool {
+    let mut headers = head.lines().filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization").then_some(value.trim())
+    });
+    let Some(value) = headers.next() else { return false; };
+    if headers.next().is_some() { return false; }
+    value.strip_prefix("Bearer ").is_some_and(|candidate| {
+        crate::app_lock::constant_time_eq(candidate.as_bytes(), expected.as_bytes())
+    })
+}
+
 /// Handle a REST API request and return `(status_code, json_body)`.
 pub async fn handle_rest_request(
     session: &Arc<Mutex<Session>>,
@@ -1428,6 +1503,12 @@ pub async fn handle_rest_request_with_managed(
         .collect();
 
     match (method, path) {
+        ("POST", MANAGED_PHONE_LOOKUP_PATH) => {
+            if !query_str.is_empty() {
+                return (400, json!({"status": "INVALID_REQUEST"}));
+            }
+            managed_phone_lookup(session, body, db_path, managed).await
+        }
         ("GET", "/api/v1/status") | ("GET", "/health") => {
             execute_tool_call_managed(session, "zalo_status", &json!({}), db_path, &None, managed)
                 .await
@@ -1803,6 +1884,10 @@ pub async fn run_local_http_server_managed(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| anyhow::anyhow!("Cần đặt CTDOZLITE_API_TOKEN để bật REST/MCP HTTP"))?;
+    let lookup_token = std::env::var("CTDOZLITE_LOOKUP_TOKEN").ok()
+        .filter(|value| managed.is_some() && value.len() >= 32
+            && !crate::app_lock::constant_time_eq(value.as_bytes(), expected_token.as_bytes()))
+        .map(|value| Arc::new(zeroize::Zeroizing::new(value)));
     let bind_addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&bind_addr).await?;
 
@@ -1812,6 +1897,7 @@ pub async fn run_local_http_server_managed(
         let db = db_path.clone();
         let tok = expected_token.clone();
         let managed_ctx = managed.clone();
+        let lookup_tok = lookup_token.clone();
         tokio::spawn(async move {
             let (head, body_part) = match read_http_request(&mut stream).await {
                 Ok(parsed) => parsed,
@@ -1837,12 +1923,15 @@ pub async fn run_local_http_server_managed(
             let method = parts.next().unwrap_or("GET");
             let path = parts.next().unwrap_or("/");
 
-            let authorized = head.lines().any(|line| {
+            let bare_path = path.split('?').next().unwrap_or("");
+            let authorized = if bare_path == MANAGED_PHONE_LOOKUP_PATH {
+                lookup_tok.as_ref().is_some_and(|token| lookup_token_matches(&head, token.as_str()))
+            } else { head.lines().any(|line| {
                 line.split_once(':').is_some_and(|(name, value)| {
                     name.eq_ignore_ascii_case("authorization")
                         && value.trim().strip_prefix("Bearer ") == Some(tok.as_str())
                 })
-            });
+            }) };
             if !authorized {
                 let body_str = json!({ "ok": false, "error": "Unauthorized: invalid or missing Bearer token" }).to_string();
                 let resp = format!(
@@ -1854,7 +1943,7 @@ pub async fn run_local_http_server_managed(
                 return;
             }
 
-            let (status, json_val) = handle_rest_request_with_managed(
+            let (status, mut json_val) = handle_rest_request_with_managed(
                 &sess,
                 method,
                 path,
@@ -1863,6 +1952,9 @@ pub async fn run_local_http_server_managed(
                 managed_ctx.as_ref(),
             )
             .await;
+            if method == "GET" && path == "/api/v1/status" && status == 200 && managed_ctx.is_some() {
+                json_val["phone_lookup_v1"] = json!(lookup_tok.is_some());
+            }
             let status_text = match status {
                 200 => "200 OK",
                 202 => "202 Accepted",
@@ -1871,6 +1963,7 @@ pub async fn run_local_http_server_managed(
                 404 => "404 Not Found",
                 413 => "413 Payload Too Large",
                 502 => "502 Bad Gateway",
+                503 => "503 Service Unavailable",
                 _ => "500 Internal Server Error",
             };
             let body_str = serde_json::to_string(&json_val).unwrap_or_else(|_| "{}".into());

@@ -12512,6 +12512,19 @@ pub fn normalize_phone_for_lookup(raw: &str) -> String {
     }
 }
 
+/// The provider reports no discoverable user. Keep GUI wording unchanged while
+/// allowing the managed adapter to distinguish this from transport failures.
+#[derive(Debug)]
+pub struct PhoneLookupNotFound(pub &'static str);
+
+impl std::fmt::Display for PhoneLookupNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PhoneLookupNotFound {}
+
 /// Look up a Zalo user profile by phone number (`getUserByPhone` in `compact-app-pc.js:14306443`, cmd `11420`).
 ///
 /// Endpoint: `GET {domains.friend}/api/friend/profile/get?{common}&params={encodeAES({ phone, avatar_size: 240, language: "vi", imei, reqSrc: 40 })}`
@@ -12545,9 +12558,9 @@ pub async fn find_user_by_phone(s: &Session, raw_phone: &str) -> Result<PhoneLoo
     if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
         if code != 0 {
             if code == 216 {
-                anyhow::bail!(
-                    "Số điện thoại chưa đăng ký Zalo hoặc người dùng đã chặn tìm kiếm qua SĐT (mã 216)"
-                );
+                return Err(PhoneLookupNotFound(
+                    "Số điện thoại chưa đăng ký Zalo hoặc người dùng đã chặn tìm kiếm qua SĐT (mã 216)",
+                ).into());
             }
             let err_msg = dec
                 .get("error_message")
@@ -12559,7 +12572,7 @@ pub async fn find_user_by_phone(s: &Session, raw_phone: &str) -> Result<PhoneLoo
 
     let data = dec.get("data").unwrap_or(&dec);
     let Some(uid) = pick_str(data, &["uid", "userId", "id", "globalId"]) else {
-        anyhow::bail!("Không tìm thấy tài khoản Zalo ứng với số điện thoại này");
+        return Err(PhoneLookupNotFound("Không tìm thấy tài khoản Zalo ứng với số điện thoại này").into());
     };
     let display_name = pick_str(
         data,
