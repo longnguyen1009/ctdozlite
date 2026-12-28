@@ -311,11 +311,23 @@ fn health_panel_renders_vietnamese_metrics_at_mobile_and_desktop_widths() {
     for width in [480.0_f32, 1280.0_f32] {
         let ctx = egui::Context::default();
         let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0));
-        let mut output = egui::FullOutput::default();
-        for _ in 0..2 {
-            output = ctx.run_ui(
+        // The second connection can be below the fold. Exercise the actual scroll area.
+        let mut all_text = String::new();
+        for frame in 0..12 {
+            let mut events = vec![egui::Event::PointerMoved(egui::pos2(240.0, 460.0))];
+            if (2..8).contains(&frame) {
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -120.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(bounds),
+                    events,
                     ..Default::default()
                 },
                 |ui| {
@@ -326,16 +338,15 @@ fn health_panel_renders_vietnamese_metrics_at_mobile_and_desktop_widths() {
                 },
             );
             output.textures_delta.clear();
+            if frame > 0 {
+                for clipped in &output.shapes {
+                    if let egui::Shape::Text(t) = &clipped.shape {
+                        all_text.push_str(t.galley.text());
+                        all_text.push('\n');
+                    }
+                }
+            }
         }
-        let all_text = output
-            .shapes
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(t) => Some(t.galley.text()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
 
         for expected in [
             "Trạng thái kênh & Hàng đợi",

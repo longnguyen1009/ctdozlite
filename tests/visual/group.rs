@@ -144,7 +144,8 @@ fn synthetic_group_visual() {
                     let mut photo = photos.clone();
                     photo.id = format!("photo-{i}");
                     photo.external_msg_id = format!("ext-{i}");
-                    photo.sender_id.clear();
+                    // Separate inbound group messages require one verified sender.
+                    photo.sender_id = "demo-member-9".into();
                     photo.created_at_ms += i as i64 * 106;
                     photo.media_urls.push(url);
                     photo.media_metadata = Some(serde_json::from_value(serde_json::json!({
@@ -268,18 +269,24 @@ fn synthetic_group_visual() {
                         4,
                         "{name} expected 4 visible center album tiles, got {center_tiles:?}"
                     );
-                    assert!(
-                        (center_tiles[0].top() - center_tiles[1].top()).abs() <= 1.0
-                            && center_tiles[0].left() < center_tiles[1].left(),
-                        "{name} expected row 0 pair: {center_tiles:?}"
-                    );
-                    assert!(
-                        center_tiles[2].top() > center_tiles[0].bottom()
-                            && center_tiles[2].width() > center_tiles[0].width() + 20.0
-                            && center_tiles[3].top() > center_tiles[2].bottom()
-                            && center_tiles[3].width() > center_tiles[0].width() + 20.0,
-                        "{name} expected [2,1,1] landscape album layout: {center_tiles:?}"
-                    );
+                    for row in center_tiles.chunks_exact(2) {
+                        assert!(
+                            (row[0].top() - row[1].top()).abs() <= 1.0
+                                && row[0].right() < row[1].left()
+                                && (row[0].width() - row[1].width()).abs() <= 1.0,
+                            "{name} expected two distinct equal-width photos per row: {center_tiles:?}"
+                        );
+                    }
+                    for col in 0..2 {
+                        let upper = center_tiles[col];
+                        let lower = center_tiles[col + 2];
+                        assert!(
+                            lower.top() > upper.bottom()
+                                && (lower.left() - upper.left()).abs() <= 1.0
+                                && (lower.right() - upper.right()).abs() <= 1.0,
+                            "{name} expected aligned 2x2 landscape album: {center_tiles:?}"
+                        );
+                    }
                     if screen.width() >= 1120.0 {
                         let right_tiles: Vec<egui::Rect> = tile_rects
                             .iter()
