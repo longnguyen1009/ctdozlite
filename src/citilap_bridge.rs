@@ -10858,8 +10858,38 @@ pub fn parse_handoff_outcome(conv_id: &str, status_code: u16, body: &str) -> Des
     }
 }
 
+/// A reaction is a separate operation and must never fall back to a text send.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayReaction {
+    pub message_id: String,
+    pub client_id: String,
+    pub icon: String,
+}
+
+impl RelayReaction {
+    pub fn valid(&self) -> bool {
+        let numeric = |id: &str| {
+            !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())
+                && id.parse::<u64>().is_ok_and(|n| n > 0)
+        };
+        numeric(&self.message_id) && numeric(&self.client_id) && self.message_id != self.client_id
+            && matches!(self.icon.as_str(), "👍" | "❤️" | "😆" | "😮" | "😢" | "😠" | "clear")
+    }
+
+    pub fn acknowledged(response: &serde_json::Value) -> bool {
+        matches!(response.get("error_code"), Some(v) if v.as_i64() == Some(0) || v.as_str() == Some("0"))
+            && response.get("data").and_then(|data| data.get("error_code"))
+                .is_none_or(|v| v.as_i64() == Some(0) || v.as_str() == Some("0"))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DeskZaloRelayedTask {
+    #[serde(default)]
+    pub reaction: Option<RelayReaction>,
+    #[serde(skip)]
+    pub reaction_lease_started: Option<std::time::Instant>,
     #[serde(default)]
     pub task_id: String,
     #[serde(default)]
@@ -10878,6 +10908,16 @@ pub struct DeskZaloRelayedTask {
     pub account_lock_generation: i64,
     #[serde(default)]
     pub staged_file_paths: Vec<PathBuf>,
+}
+
+impl DeskZaloRelayedTask {
+    pub fn reaction_ready(&self) -> bool {
+        const MAX_REACTION_LEASE_AGE_SECS: u64 = 30;
+        self.reaction_lease_started.is_some_and(|at| at.elapsed().as_secs() < MAX_REACTION_LEASE_AGE_SECS)
+            && self.reaction.as_ref().is_some_and(RelayReaction::valid)
+            && self.text.is_empty() && self.staged_file_paths.is_empty()
+            && !self.raw_thread_id.is_empty()
+    }
 }
 
 pub fn should_use_zalo_relay_mode(base_url: &str) -> bool {
@@ -10955,8 +10995,23 @@ pub fn parse_zalo_relay_leased_json(
         .get("attachments")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
+    let reaction = if let Some(value) = obj.get("reaction") {
+        let action: RelayReaction = serde_json::from_value(value.clone()).ok()?;
+        if !action.valid() || !text.is_empty() || !obj.get("attachments")?.as_array()?.is_empty()
+            || obj.get("is_group")?.as_bool().is_none() || uin.is_empty()
+            || obj.get("account_id")?.as_str()? != format!("acc_zalo_{uin}")
+            || !raw_thread_id.bytes().all(|b| b.is_ascii_digit()) || raw_thread_id.starts_with('0')
+        {
+            return None;
+        }
+        Some(action)
+    } else {
+        None
+    };
     Some((
         DeskZaloRelayedTask {
+            reaction,
+            reaction_lease_started: None,
             task_id,
             conversation_id,
             uin,
@@ -11153,6 +11208,7 @@ pub enum DeskCmd {
         uin: String,
     },
     CompleteZaloOutboundRelay {
+        reaction_ack: bool,
         uin: String,
         task_id: String,
         task_lease_generation: i64,
@@ -14753,12 +14809,14 @@ async fn bridge_worker_loop(
                     };
                     let lease_url = format!("{safe_base}/api/desk/v1/zalo/outbound-lease");
                     let complete_url = format!("{safe_base}/api/desk/v1/zalo/outbound-complete");
+                    let lease_started = std::time::Instant::now();
                     let lease_resp = http_snap
                         .post(&lease_url)
                         .headers(auth_headers(&cfg_snap.api_token))
                         .json(&serde_json::json!({
                             "uin": uin.trim(),
                             "lease_seconds": 60,
+                            "reaction_v1": true,
                         }))
                         .send()
                         .await;
@@ -14793,6 +14851,9 @@ async fn bridge_worker_loop(
                         );
                         return;
                     };
+                    if relayed.reaction.is_some() && relayed.uin == uin.trim() {
+                        relayed.reaction_lease_started = Some(lease_started);
+                    }
                     if relayed.uin.is_empty() {
                         relayed.uin = uin.trim().to_string();
                     }
@@ -14901,6 +14962,7 @@ async fn bridge_worker_loop(
                 });
             }
             DeskCmd::CompleteZaloOutboundRelay {
+                reaction_ack,
                 uin,
                 task_id,
                 task_lease_generation,
@@ -14936,6 +14998,7 @@ async fn bridge_worker_loop(
                                 "task_id": task_id.trim(),
                                 "task_lease_generation": task_lease_generation,
                                 "account_lock_generation": account_lock_generation,
+                                "reaction_ack": reaction_ack,
                                 "outcome": outcome,
                                 "external_msg_id": external_msg_id,
                                 "error_message": error_message,

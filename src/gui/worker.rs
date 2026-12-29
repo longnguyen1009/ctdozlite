@@ -6272,6 +6272,37 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     ctx_clone.request_repaint();
                                     return;
                                 }
+                                if let Some(action) = &task.reaction {
+                                    let (outcome, reason) = if !task.reaction_ready() {
+                                        ("FAILED", "INVALID_REACTION")
+                                    } else {
+                                        let mut target = crate::chat::ChatMessage {
+                                            id: action.message_id.clone(),
+                                            client_message_id: action.client_id.clone(),
+                                            ..Default::default()
+                                        };
+                                        target.wire_ref.server_id = Some(serde_json::json!(action.message_id));
+                                        target.wire_ref.client_id = Some(serde_json::json!(action.client_id));
+                                        let result = tokio::time::timeout(
+                                            std::time::Duration::from_secs(20),
+                                            crate::chat::send_reaction(
+                                                &s, &task.raw_thread_id, task.is_group, &target, &action.icon,
+                                            ),
+                                        ).await;
+                                        match result {
+                                            Ok(Ok(value)) if crate::citilap_bridge::RelayReaction::acknowledged(&value) =>
+                                                ("SUCCEEDED", ""),
+                                            _ => ("UNCERTAIN", "REACTION_NOT_CONFIRMED"),
+                                        }
+                                    };
+                                    let _ = gui_tx_clone.send(GuiEvent::BridgeRelayedSendDone {
+                                        task, outcome: outcome.to_string(),
+                                        external_msg_id: String::new(),
+                                        error_message: reason.to_string(),
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
                                 if task.raw_thread_id.trim().is_empty()
                                     || (task.text.trim().is_empty()
                                         && task.staged_file_paths.is_empty())
