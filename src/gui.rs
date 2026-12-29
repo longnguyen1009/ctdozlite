@@ -11136,7 +11136,6 @@ impl ZaloGuiApp {
                         }
                         if !members.is_empty() {
                             t.presentation.members = members.clone();
-                            t.presentation.member_count = Some(members.len() as u64);
                         }
                     }
                     self.group_members_map.insert(group_id, members);
@@ -13982,7 +13981,6 @@ impl ZaloGuiApp {
             t.avatar.hash(&mut hasher);
             t.is_group.hash(&mut hasher);
             t.presentation.member_count.hash(&mut hasher);
-            self.group_members_map.get(&t.id).map(Vec::len).hash(&mut hasher);
             t.presentation.hidden.hash(&mut hasher);
             t.messages.len().hash(&mut hasher);
             if let Some(last) = t.messages.last() {
@@ -14019,12 +14017,7 @@ impl ZaloGuiApp {
                 logged_in: true,
                 user_uin: self.user_uin.clone(),
                 user_name: self.user_name.clone(),
-                threads: self.threads.iter().cloned().map(|mut t| {
-                    if let Some(members) = self.group_members_map.get(&t.id).filter(|v| !v.is_empty()) {
-                        t.presentation.member_count = Some(members.len() as u64);
-                    }
-                    t
-                }).collect(),
+                threads: self.threads.clone(),
                 pinned_ids: self.settings.pinned_threads.clone(),
                 hidden_ids: self.settings.hidden_threads.clone(),
                 unread_counts: self.unread_counts.clone(),

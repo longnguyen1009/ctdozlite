@@ -8875,7 +8875,7 @@ fn resolve_zalo_cli_msg_id(msg: &ChatMessage) -> Option<String> {
     None
 }
 
-fn group_avatar_for_push(group: bool, raw: Option<&str>) -> Option<String> {
+pub(crate) fn group_avatar_for_push(group: bool, raw: Option<&str>) -> Option<String> {
     if !group {
         return None;
     }

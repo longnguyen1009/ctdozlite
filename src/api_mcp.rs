@@ -360,6 +360,7 @@ async fn handle_mcp_request_bound_managed(
                         HistoryAccess::ReadScheduled
                     };
                     let bound_tid = bound.clone();
+                    let managed_ctx = managed.cloned();
                     match with_history(
                         session_account(session).await,
                         db_path,
@@ -369,6 +370,11 @@ async fn handle_mcp_request_bound_managed(
                                 let mut list = load_account_threads(uin, store, 20);
                                 if let Some(tid) = bound_tid.as_deref() {
                                     list.retain(|t| t.id == tid);
+                                }
+                                if let Some(ctx) = managed_ctx.as_ref() {
+                                    for t in &mut list {
+                                        ctx.enrich_group(uin, t);
+                                    }
                                 }
                                 Ok(serde_json::to_string_pretty(&list)?)
                             } else {
@@ -848,8 +854,14 @@ async fn execute_tool_call_managed(
                 .and_then(Value::as_u64)
                 .unwrap_or(50)
                 .min(500) as usize;
+            let owner = session_account(session).await;
+            if let Some(ctx) = managed {
+                if owner != ctx.expected_uin() {
+                    return (403, json!({ "error": PROFILE_ACCESS_ERROR }));
+                }
+            }
             let result = with_history(
-                session_account(session).await,
+                owner.clone(),
                 db_path,
                 HistoryAccess::ReadMessages,
                 |store, uin| Ok(load_account_threads(uin, store, 5)),
@@ -869,11 +881,16 @@ async fn execute_tool_call_managed(
                 .into_iter()
                 .skip(offset)
                 .take(limit)
-                .map(|t| {
+                .map(|mut t| {
+                    if let Some(ctx) = managed {
+                        ctx.enrich_group(&owner, &mut t);
+                    }
                     json!({
                         "id": t.id,
                         "name": t.name,
                         "is_group": t.is_group,
+                        "member_count": t.presentation.member_count.filter(|n| t.is_group && *n > 0 && *n <= i32::MAX as u64),
+                        "group_avatar": crate::citilap_bridge::group_avatar_for_push(t.is_group, t.avatar.as_deref()),
                         "preview": t.preview,
                         "time": t.time,
                         "message_count": t.messages.len(),

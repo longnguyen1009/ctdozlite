@@ -1873,14 +1873,19 @@ impl Thread {
         }
     }
 
-    /// Parse only group roster metadata observed in the original getmg-v2 consumer.
-    pub fn apply_group_sidebar_metadata(&mut self, info: &Value) {
+    pub(crate) fn apply_group_count(&mut self, info: &Value) {
         if let Some(count) = info
             .get("totalMember")
             .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            .filter(|n| *n > 0 && *n <= i32::MAX as u64)
         {
             self.presentation.member_count = Some(count);
         }
+    }
+
+    /// Parse only group roster metadata observed in the original getmg-v2 consumer.
+    pub fn apply_group_sidebar_metadata(&mut self, info: &Value) {
+        self.apply_group_count(info);
         let mut ids = Vec::new();
         if let Some(list) = info.get("memVerList").and_then(Value::as_array) {
             for item in list.iter().filter_map(Value::as_str) {
@@ -2507,6 +2512,15 @@ pub fn merge_thread_into(
     incoming_id_is_authoritative: bool,
 ) {
     let same_thread = !target.id.is_empty() && target.id == incoming.id;
+    if same_thread && incoming.is_group {
+        if let Some(count) = incoming
+            .presentation
+            .member_count
+            .filter(|n| *n > 0 && *n <= i32::MAX as u64)
+        {
+            target.presentation.member_count = Some(count);
+        }
+    }
     if incoming.presentation.posting_restricted.is_some() {
         target.presentation.posting_restricted = incoming.presentation.posting_restricted;
     }
@@ -9673,6 +9687,7 @@ pub async fn get_groups(s: &Session) -> Result<Vec<Thread>> {
                             .map(|login| login.uin.as_str())
                             .unwrap_or("");
                         g.presentation.posting_restricted = group_posting_restricted(info, uid);
+                        g.apply_group_count(info);
                         if let Some(name) = pick_str(info, &["name", "groupName", "displayName"]) {
                             g.name = name;
                         }
@@ -9844,6 +9859,9 @@ pub async fn resolve_thread_names(s: &Session, threads: &mut [Thread]) {
                             .trim_start_matches('g')
                             .trim_start_matches('G');
                     if let Some(info) = info_map.get(&t.id).or_else(|| info_map.get(clean_id)) {
+                        if t.is_group {
+                            t.apply_group_count(info);
+                        }
                         if let Some(name) = pick_str(info, &["name", "groupName", "displayName"]) {
                             if !name.is_empty() {
                                 t.name = name;

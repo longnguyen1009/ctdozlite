@@ -1,5 +1,6 @@
 use rusqlite::Connection;
 use serde_json::json;
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,9 +9,10 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use zalo_rust::api_mcp::{
-    handle_mcp_request, handle_mcp_request_bound, handle_rest_request, read_http_request,
-    run_local_http_server,
+    handle_mcp_request, handle_mcp_request_bound, handle_rest_request,
+    handle_rest_request_with_managed, read_http_request, run_local_http_server,
 };
+use zalo_rust::background_accounts::{ManagedState, ManagedStatusContext};
 use zalo_rust::session::{LoginInfo, Session};
 use zalo_rust::store::{self, MessageStore, StoredMessage, StoredThread};
 
@@ -93,6 +95,201 @@ fn set_logged_in(session: &mut Session, uin: &str, display_name: &str) {
         ..Default::default()
     });
     session.zpw_sek = Some(format!("sek_{uin}"));
+}
+
+#[tokio::test]
+async fn group_snapshot_exposes_total_and_avatar_only_for_current_account() {
+    let _guard = TempCwdGuard::new();
+    let mut base = Session::new(false, false, false).unwrap();
+    set_logged_in(&mut base, "acc_1", "One");
+    let session = Arc::new(Mutex::new(base));
+    let avatar = "https://s120-ava-talk.zadn.vn/group/1.jpg";
+    let mut thread = zalo_rust::chat::Thread {
+        id: "222".into(),
+        name: "Group".into(),
+        avatar: Some(avatar.into()),
+        is_group: true,
+        ..Default::default()
+    };
+    thread.apply_group_sidebar_metadata(&json!({"totalMember": "25"}));
+    let mut partial_only = zalo_rust::chat::Thread {
+        id: "223".into(),
+        name: "Partial Roster".into(),
+        is_group: true,
+        ..Default::default()
+    };
+    partial_only.apply_group_sidebar_metadata(&json!({
+        "memVerList": ["10_0", "11_0", "12_0"],
+        "topMember": [{"id": "10", "displayName": "Alice"}]
+    }));
+    assert_eq!(partial_only.presentation.members.len(), 3);
+    assert_eq!(partial_only.presentation.member_count, None);
+    let mut existing = thread.clone();
+    existing.presentation.member_count = None;
+    zalo_rust::chat::merge_thread_into(&mut existing, thread, true);
+    zalo_rust::chat::save_threads_cache_for("acc_1", &[existing, partial_only]);
+    let (code, page) = handle_rest_request(&session, "GET", "/api/v1/threads", "", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(page["threads"][0]["member_count"], 25);
+    assert_eq!(page["threads"][0]["group_avatar"], avatar);
+    assert!(page["threads"][1]["member_count"].is_null());
+    set_logged_in(&mut *session.lock().await, "acc_2", "Two");
+    let (_, page) = handle_rest_request(&session, "GET", "/api/v1/threads", "", "").await;
+    assert_eq!(page["threads"], json!([]));
+}
+
+#[tokio::test]
+async fn managed_group_enrichment_is_account_scoped_and_ignores_stale_or_partial_counts() {
+    let _guard = TempCwdGuard::new();
+    let mut base = Session::new(false, false, false).unwrap();
+    set_logged_in(&mut base, "acc_m1", "Managed One");
+    let session = Arc::new(Mutex::new(base));
+
+    let cached_avatar = "https://s120-ava-talk.zadn.vn/group/cached.jpg";
+    let fresh_avatar = "https://s120-ava-talk.zadn.vn/group/fresh.jpg";
+    let mut group_known = zalo_rust::chat::Thread {
+        id: "333".into(),
+        name: "Stale Name".into(),
+        avatar: Some(cached_avatar.into()),
+        is_group: true,
+        ..Default::default()
+    };
+    group_known.presentation.member_count = Some(3);
+    let mut group_partial = zalo_rust::chat::Thread {
+        id: "group_444".into(),
+        name: "Cached Partial".into(),
+        avatar: Some(cached_avatar.into()),
+        is_group: true,
+        ..Default::default()
+    };
+    group_partial.presentation.member_count = Some(2);
+    zalo_rust::chat::save_threads_cache_for("acc_m1", &[group_known, group_partial]);
+
+    let mut info = serde_json::Map::new();
+    info.insert(
+        "333".into(),
+        json!({
+            "name": "Fresh Group",
+            "fullAvt": fresh_avatar,
+            "totalMember": 42,
+            "memVerList": ["1_0", "2_0"]
+        }),
+    );
+    info.insert(
+        "444".into(),
+        json!({
+            "name": "Partial Roster Group",
+            "avt": "https://s120-ava-talk.zadn.vn/group/default",
+            "memVerList": ["1_0", "2_0", "3_0"]
+        }),
+    );
+    let ids = vec!["333".into(), "group_444".into()];
+    let empty_removed = HashSet::new();
+
+    let ctx = ManagedStatusContext::new("acc_m1".into(), ManagedState::Starting);
+    ctx.apply_group_profiles("acc_m1", &ids, &info, &empty_removed);
+    let (code, page) = handle_rest_request_with_managed(
+        &session,
+        "GET",
+        "/api/v1/threads",
+        "",
+        "",
+        Some(&ctx),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(page["threads"][0]["name"], "Stale Name");
+    assert!(page["threads"][0]["member_count"].is_null());
+    assert!(page["threads"][1]["member_count"].is_null());
+
+    ctx.set_state(ManagedState::Connected);
+    ctx.apply_group_profiles("acc_m2", &ids, &info, &empty_removed);
+    let (code, page) = handle_rest_request_with_managed(
+        &session,
+        "GET",
+        "/api/v1/threads",
+        "",
+        "",
+        Some(&ctx),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(page["threads"][0]["name"], "Stale Name");
+    assert!(page["threads"][0]["member_count"].is_null());
+
+    ctx.apply_group_profiles("acc_m1", &ids, &info, &empty_removed);
+    let (code, page) = handle_rest_request_with_managed(
+        &session,
+        "GET",
+        "/api/v1/threads",
+        "",
+        "",
+        Some(&ctx),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(page["threads"][0]["name"], "Fresh Group");
+    assert_eq!(page["threads"][0]["member_count"], 42);
+    assert_eq!(page["threads"][0]["group_avatar"], fresh_avatar);
+    assert_eq!(page["threads"][1]["name"], "Partial Roster Group");
+    assert!(page["threads"][1]["member_count"].is_null());
+    assert_eq!(page["threads"][1]["group_avatar"], cached_avatar);
+
+    let mut wrong_owner = zalo_rust::chat::Thread {
+        id: "333".into(),
+        name: "Other Account Group".into(),
+        avatar: Some(cached_avatar.into()),
+        is_group: true,
+        ..Default::default()
+    };
+    wrong_owner.presentation.member_count = Some(9);
+    ctx.enrich_group("acc_m2", &mut wrong_owner);
+    assert_eq!(wrong_owner.name, "Other Account Group");
+    assert_eq!(wrong_owner.avatar.as_deref(), Some(cached_avatar));
+    assert_eq!(wrong_owner.presentation.member_count, None);
+
+    let removed = HashSet::from(["333".to_string()]);
+    ctx.apply_group_profiles("acc_m1", &["333".into()], &serde_json::Map::new(), &removed);
+    let (code, page) = handle_rest_request_with_managed(
+        &session,
+        "GET",
+        "/api/v1/threads",
+        "",
+        "",
+        Some(&ctx),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(page["threads"][0]["name"], "Stale Name");
+    assert!(page["threads"][0]["member_count"].is_null());
+
+    ctx.apply_group_profiles("acc_m1", &ids, &info, &empty_removed);
+    ctx.set_state(ManagedState::Error);
+    ctx.set_state(ManagedState::Connected);
+    let (code, page) = handle_rest_request_with_managed(
+        &session,
+        "GET",
+        "/api/v1/threads",
+        "",
+        "",
+        Some(&ctx),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(page["threads"][0]["name"], "Stale Name");
+    assert!(page["threads"][0]["member_count"].is_null());
+
+    set_logged_in(&mut *session.lock().await, "acc_m2", "Wrong Owner");
+    let (code, _) = handle_rest_request_with_managed(
+        &session,
+        "GET",
+        "/api/v1/threads",
+        "",
+        "",
+        Some(&ctx),
+    )
+    .await;
+    assert_eq!(code, 403);
 }
 
 #[tokio::test]

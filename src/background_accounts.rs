@@ -303,6 +303,14 @@ impl ManagedState {
 pub struct ManagedStatusContext {
     expected_uin: String,
     state: Arc<std::sync::RwLock<ManagedState>>,
+    groups: Arc<std::sync::RwLock<HashMap<String, GroupSummary>>>,
+}
+
+#[derive(Clone, Debug)]
+struct GroupSummary {
+    name: Option<String>,
+    avatar: Option<String>,
+    total: Option<u64>,
 }
 
 impl ManagedStatusContext {
@@ -311,12 +319,121 @@ impl ManagedStatusContext {
         Self {
             expected_uin,
             state: Arc::new(std::sync::RwLock::new(initial)),
+            groups: Default::default(),
         }
     }
 
     /// Expected Zalo UIN bound to this managed process.
     pub fn expected_uin(&self) -> &str {
         &self.expected_uin
+    }
+
+    pub fn enrich_group(&self, uin: &str, thread: &mut Thread) {
+        // Legacy GUI snapshots sometimes counted loaded members, not totalMember.
+        thread.presentation.member_count = None;
+        if !thread.is_group
+            || !account_manager::is_safe_uin(uin)
+            || uin != self.expected_uin
+            || self.state() != ManagedState::Connected
+        {
+            return;
+        }
+        let groups = self
+            .groups
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(g) = groups.get(&crate::chat::canonical_group_id(&thread.id)) {
+            if let Some(name) = &g.name {
+                thread.name.clone_from(name);
+            }
+            if g.avatar.is_some() {
+                thread.avatar.clone_from(&g.avatar);
+            }
+            if let Some(total) = g.total.filter(|n| *n > 0 && *n <= i32::MAX as u64) {
+                thread.presentation.member_count = Some(total);
+            }
+        }
+    }
+
+    /// Apply fetched group profile summaries for `uin` when this managed context is connected.
+    pub fn apply_group_profiles(
+        &self,
+        uin: &str,
+        group_ids: &[String],
+        info: &serde_json::Map<String, serde_json::Value>,
+        removed: &HashSet<String>,
+    ) {
+        if !account_manager::is_safe_uin(uin)
+            || uin != self.expected_uin
+            || self.state() != ManagedState::Connected
+        {
+            return;
+        }
+        let mut cache = self
+            .groups
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for raw_id in group_ids {
+            let id = crate::chat::canonical_group_id(raw_id);
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if removed.contains(raw_id.as_str()) || removed.contains(id.as_str()) {
+                cache.remove(&id);
+                continue;
+            }
+            let Some(row) = info.get(raw_id.as_str()).or_else(|| info.get(id.as_str())) else {
+                continue;
+            };
+            let mut thread = Thread::default();
+            thread.apply_group_count(row);
+            let avatar = crate::chat::pick_str(row, &["fullAvt", "avt", "avatar"])
+                .and_then(|raw| crate::citilap_bridge::group_avatar_for_push(true, Some(raw.as_str())))
+                .filter(|u| !u.ends_with("/default"));
+            cache.insert(
+                id,
+                GroupSummary {
+                    name: crate::chat::pick_str(row, &["name", "groupName", "displayName"])
+                        .filter(|s| !s.trim().is_empty()),
+                    avatar,
+                    total: thread.presentation.member_count,
+                },
+            );
+        }
+    }
+
+    // Keep only group presentation data. Never persist the roster or write over a GUI snapshot.
+    async fn refresh_groups(&self, session: &Session) {
+        if !account_manager::is_safe_uin(self.expected_uin())
+            || session.login.as_ref().map(|l| l.uin.as_str()) != Some(self.expected_uin())
+            || !should_listen(session)
+            || self.state() != ManagedState::Connected
+        {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let groups: Vec<_> = crate::chat::load_threads_cache_for(self.expected_uin())
+            .into_iter()
+            .filter(|t| t.is_group)
+            .map(|t| crate::chat::canonical_group_id(&t.id))
+            .filter(|id| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && seen.insert(id.clone())
+            })
+            .collect();
+        for chunk in groups.chunks(50) {
+            if self.state() != ManagedState::Connected {
+                return;
+            }
+            let Ok(Ok((info, removed))) = tokio::time::timeout(
+                Duration::from_secs(NAME_RESOLVE_SECS),
+                crate::chat::fetch_group_profiles(session, chunk),
+            )
+            .await
+            else {
+                return;
+            };
+            self.apply_group_profiles(self.expected_uin(), chunk, &info, &removed);
+        }
     }
 
     /// Current sanitized managed state.
@@ -334,6 +451,13 @@ impl ManagedStatusContext {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = next;
+        drop(guard);
+        if next != ManagedState::Connected {
+            self.groups
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
     }
 }
 
@@ -602,7 +726,20 @@ pub async fn run_managed_inbound(
     ctx.set_state(ManagedState::Starting);
     let sess_for_socket = session.lock().await.clone();
     let (events, link_status) = crate::socket::spawn_passive_with_status(sess_for_socket);
-    drive_managed_inbound(session, expected_uin, db_path, ctx, events, link_status).await;
+    let metadata_ctx = ctx.clone();
+    let metadata_session = session.lock().await.clone();
+    let refresh = async {
+        while metadata_ctx.state() == ManagedState::Starting {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        metadata_ctx.refresh_groups(&metadata_session).await;
+    };
+    let inbound = drive_managed_inbound(session, expected_uin, db_path, ctx, events, link_status);
+    tokio::pin!(inbound);
+    tokio::select! {
+        _ = &mut inbound => {},
+        _ = refresh => inbound.await,
+    }
 }
 
 fn is_fresh(ts: i64, started_ms: i64) -> bool {
