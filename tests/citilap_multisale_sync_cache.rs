@@ -413,3 +413,55 @@ fn zalo_relay_helpers_enforce_remote_mode_payload_validation_and_uncertain_safet
         assert_eq!(atts[0].preferred_fetch_url(), "/api/desk/v1/media/med_1/bytes");
     }
 }
+
+#[test]
+fn reaction_lease_preserves_wire_ids_and_never_falls_back_to_text() {
+    use serde_json::json;
+    let mut lease = json!({"leased": {
+        "uin": "123", "account_id": "acc_zalo_123", "is_group": true, "raw_thread_id": "777",
+        "task_id": "react", "task_lease_generation": 1, "account_lock_generation": 2,
+        "text": "", "attachments": [],
+        "reaction": {"message_id": "9007199254740993", "client_id": "443322", "icon": "👍"}
+    }});
+    for icon in ["👍", "❤️", "😆", "😮", "😢", "😠", "clear"] {
+        lease["leased"]["reaction"]["icon"] = json!(icon);
+        let (mut task, files) = parse_zalo_relay_leased_json(&lease).expect("valid reaction");
+        assert!(!task.reaction_ready());
+        task.reaction_lease_started = Some(std::time::Instant::now());
+        assert!(task.reaction_ready());
+        task.reaction_lease_started = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(31));
+        assert!(!task.reaction_ready());
+        let action = task.reaction.expect("typed operation");
+        assert_eq!(action.message_id, "9007199254740993");
+        assert_eq!(action.client_id, "443322");
+        assert_eq!(action.icon, icon);
+        assert!(task.text.is_empty() && files.is_empty() && task.is_group);
+    }
+    for (path, value) in [
+        ("/leased/reaction/message_id", json!(123)),
+        ("/leased/reaction/client_id", json!("0")),
+        ("/leased/reaction/client_id", json!("9007199254740993")),
+        ("/leased/reaction/icon", json!("unknown")),
+        ("/leased/text", json!("do not send")),
+        ("/leased/account_id", json!("acc_zalo_456")),
+        ("/leased/attachments", json!([{}])),
+        ("/leased/raw_thread_id", json!("wrong")),
+        ("/leased/is_group", json!(null)),
+    ] {
+        let mut bad = lease.clone();
+        *bad.pointer_mut(path).expect("fixture field") = value;
+        assert!(parse_zalo_relay_leased_json(&bad).is_none());
+    }
+}
+
+#[test]
+fn reaction_success_needs_explicit_provider_ack() {
+    use serde_json::json;
+    use zalo_rust::citilap_bridge::RelayReaction;
+    for value in [json!({}), json!(null), json!({"error_code": 1}),
+                  json!({"error_code": 0, "data": {"error_code": 5}})] {
+        assert!(!RelayReaction::acknowledged(&value));
+    }
+    assert!(RelayReaction::acknowledged(&json!({"error_code": 0})));
+    assert!(RelayReaction::acknowledged(&json!({"error_code": "0"})));
+}

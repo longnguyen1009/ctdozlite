@@ -6157,6 +6157,7 @@ impl CitiLapDeskState {
     ) {
         if let Some(h) = &self.handle {
             let _ = h.cmd_tx.send(DeskCmd::CompleteZaloOutboundRelay {
+                reaction_ack: task.reaction.is_some() && outcome == "SUCCEEDED",
                 uin: task.uin,
                 task_id: task.task_id,
                 task_lease_generation: task.task_lease_generation,
