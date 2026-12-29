@@ -217,6 +217,7 @@ fn p0_group_never_clusters_different_or_unknown_members_for_bubbles_or_albums() 
     // A verified sender alone cannot establish album membership.
     let mut p1b = p1.clone();
     p1b.id = "p1b".to_string();
+    p1b.external_msg_id = "ext_p1b".to_string();
     p1b.created_at_ms = 1_700_000_004_000;
     p1b.media_urls = vec!["https://cdn.zdn.vn/1b.jpg".to_string()];
     let runs = |a: &DeskMessage, b: &DeskMessage| {
@@ -232,6 +233,9 @@ fn p0_group_never_clusters_different_or_unknown_members_for_bubbles_or_albums() 
         assert_eq!(runs(&p1,&p1b), [1,1]);
     }
     p1b.media_metadata = Some(layout("test",1,2));
+    let mut replay = p1b.clone();
+    replay.external_msg_id = p1.external_msg_id.clone();
+    assert_eq!(runs(&p1, &replay), [1, 1]);
     let mut changed = p1b.clone();
     changed.sender_id = "other".into();
     assert_eq!(runs(&p1,&changed), [1,1]);

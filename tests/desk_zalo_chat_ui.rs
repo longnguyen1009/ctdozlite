@@ -1299,14 +1299,14 @@ fn desk84_group_panel_acl_and_authoritative_four_photo_album() {
     };
     let four = mk_album(4);
     let incomplete = mk_album(3);
-    // Legacy Bridge history has a full Zalo album and sender name but no member IDs.
+    // Group photo albums require matching nonblank stable sender_id across every cell (M2 / F04).
     let mut nine = mk_album(9);
     let grid_ctx = egui::Context::default();
     let mut grid = DeskNativeZaloTestHarness::new(vec![conv.clone()], vec![]);
     grid.set_connected_and_bootstrap(true, true);
     grid.set_current_user_for_test(Some(make_user(true, true, &["acc_1"])));
     for (idx, photo) in nine.iter_mut().enumerate() {
-        photo.sender_id.clear();
+        photo.sender_id = "member_9".into();
         photo.external_msg_id = format!("external_{idx}");
         photo.created_at_ms = base_ts + idx as i64 * 106;
         photo.media_metadata.as_mut().unwrap().album_layout.as_mut().unwrap().total = 9;
@@ -1318,17 +1318,25 @@ fn desk84_group_panel_acl_and_authoritative_four_photo_album() {
     }
     let runs = |msgs: &[DeskMessage]| DeskNativeZaloTestHarness::album_run_lengths_for_peer_for_test(msgs, true);
     assert_eq!(runs(&nine), [9, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // Negative controls: missing UID, whitespace UID, placeholder UID ("0"), and mixed UID never group.
+    for bad_uid in ["", "   ", "0", "unknown"] {
+        let mut no_uid = nine.clone();
+        for photo in &mut no_uid {
+            photo.sender_id = bad_uid.into();
+        }
+        assert_eq!(runs(&no_uid), [1; 9], "group album must reject sender_id={bad_uid:?}");
+    }
     for case in 0..6 {
         let mut broken = nine.clone();
         match case {
             0 => broken[2].sender_id = "different".into(),
-            1 => broken[3].sender_name = "Other".into(),
+            1 => broken[3].sender_id = "   ".into(),
             2 => broken[4].external_msg_id = broken[0].external_msg_id.clone(),
             3 => broken[5].is_recalled = true,
             4 => broken[6].media_metadata = None,
             _ => broken[7].sender_origin = "HUMAN_CHATWOOT".into(),
         }
-        assert_eq!(runs(&broken), [1; 9]);
+        assert_eq!(runs(&broken), [1; 9], "case {case} must not group");
     }
     grid.set_active_conv_and_messages(conv.clone(), nine);
     let out = render_frames(&grid_ctx, bounds, &mut grid, vec![]);
@@ -1369,7 +1377,8 @@ fn desk84_group_panel_acl_and_authoritative_four_photo_album() {
     assert_eq!(DeskNativeZaloTestHarness::album_run_lengths_for_peer_for_test(&four, true), vec![4, 0, 0, 0]);
     assert_eq!(DeskNativeZaloTestHarness::album_run_lengths_for_peer_for_test(&incomplete, true), vec![1, 1, 1]);
 
-    for (dims, expect_feature_four) in [([300usize, 112usize], true), ([112usize, 300usize], false)] {
+    // F03: Both 4-landscape and 4-portrait valid group albums render a stable 2x2 grid (no 2+1+1 drift).
+    for dims in [[300usize, 112usize], [112usize, 300usize]] {
         let c = egui::Context::default();
         let mut d = DeskNativeZaloTestHarness::new(vec![conv.clone()], vec![]);
         d.set_connected_and_bootstrap(true, true);
@@ -1389,12 +1398,9 @@ fn desk84_group_panel_acl_and_authoritative_four_photo_album() {
         let tiles = image_rects_in(&render, 0.0, bounds.width() * 0.72);
         assert_eq!(tiles.len(), 4);
         assert!((tiles[0].top() - tiles[1].top()).abs() <= 1.0);
-        if expect_feature_four {
-            assert!(tiles[2].width() > tiles[0].width() + 20.0);
-            assert!(tiles[3].top() > tiles[2].bottom());
-        } else {
-            assert!((tiles[2].top() - tiles[3].top()).abs() <= 1.0);
-        }
+        assert!((tiles[2].top() - tiles[3].top()).abs() <= 1.0);
+        assert!(tiles[2].top() > tiles[0].bottom());
+        assert!((tiles[0].width() - tiles[2].width()).abs() <= 2.0);
         assert_eq!(d.draft_text_for_test("group84"), "Nháp nhóm 84");
     }
     assert_eq!(desk.draft_text_for_test("group84"), "Nháp nhóm 84");
@@ -1536,4 +1542,89 @@ fn desk_native_group_metadata_and_album_require_matching_account() {
     });
     let out = render_frames(&ctx, bounds, &mut desk, vec![]);
     assert!(!collect_labels(&out).iter().any(|t| t.contains("25 thành viên") || t == "4 ảnh"));
+}
+
+#[test]
+fn desk_bridge_group_header_member_count_crm_alias_and_account_separator() {
+    let ctx = egui::Context::default();
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+
+    let render_bridge_group = |payload: serde_json::Value| -> Vec<String> {
+        let thread: DeskThread = serde_json::from_value(payload).expect("valid Bridge DeskThread");
+        let mut desk = DeskNativeZaloTestHarness::new(vec![thread.clone()], vec![]);
+        desk.set_active_conv_and_messages(thread, vec![]);
+        collect_labels(&render_frames(&ctx, bounds, &mut desk, vec![]))
+    };
+
+    // 1. Official member_count=25 + distinct padded crm_alias + padded account_name -> trimmed badge & separator, no native group needed.
+    let labels_full = render_bridge_group(serde_json::json!({
+        "id": "conv_br_25",
+        "customer_name": "  Nhóm Nguồn A  ",
+        "crm_alias": "  Khách VIP Laptop  ",
+        "external_thread_id": "zalo:conn_1:88001",
+        "channel_type": "ZALO",
+        "channel_short": "Zalo",
+        "peer_kind": "GROUP",
+        "member_count": 25,
+        "account_id": "acc_1",
+        "account_name": "  Zalo Sale A  ",
+        "handoff_state": "HUMAN_ACTIVE"
+    }));
+    assert!(labels_full.iter().any(|l| l == "CRM: Khách VIP Laptop"), "{labels_full:?}");
+    assert!(labels_full.iter().any(|l| l == "25 thành viên · Zalo Sale A"), "{labels_full:?}");
+
+    // 2. Official member_count=25 + whitespace account_name -> NO trailing middot; whitespace crm_alias -> NO CRM badge.
+    let labels_no_acc = render_bridge_group(serde_json::json!({
+        "id": "conv_br_no_acc",
+        "customer_name": "Nhóm Nguồn B",
+        "crm_alias": "   ",
+        "external_thread_id": "zalo:conn_1:88002",
+        "channel_type": "ZALO",
+        "channel_short": "Zalo",
+        "peer_kind": "GROUP",
+        "member_count": 25,
+        "account_id": "acc_1",
+        "account_name": "   ",
+        "handoff_state": "HUMAN_ACTIVE"
+    }));
+    assert!(labels_no_acc.iter().any(|l| l == "25 thành viên"), "{labels_no_acc:?}");
+    assert!(!labels_no_acc.iter().any(|l| l.contains("25 thành viên ·")), "{labels_no_acc:?}");
+    assert!(!labels_no_acc.iter().any(|l| l.starts_with("CRM:")), "{labels_no_acc:?}");
+
+    // 3. Missing (null) and zero member_count -> unknown fallback; duplicate crm_alias (after trim) -> NO CRM badge.
+    for raw_count in [serde_json::Value::Null, serde_json::json!(0)] {
+        let labels_unknown = render_bridge_group(serde_json::json!({
+            "id": "conv_br_unk",
+            "customer_name": "  Nhóm Trùng Tên  ",
+            "crm_alias": "Nhóm Trùng Tên",
+            "external_thread_id": "zalo:conn_1:88003",
+            "channel_type": "ZALO",
+            "channel_short": "Zalo",
+            "peer_kind": "GROUP",
+            "member_count": raw_count,
+            "account_id": "acc_1",
+            "account_name": "Zalo Sale B",
+            "handoff_state": "HUMAN_ACTIVE"
+        }));
+        assert!(labels_unknown.iter().any(|l| l == "Chưa đồng bộ số thành viên · Zalo Sale B"), "{labels_unknown:?}");
+        assert!(!labels_unknown.iter().any(|l| l.contains("0 thành viên")), "{labels_unknown:?}");
+        assert!(!labels_unknown.iter().any(|l| l.starts_with("CRM:")), "{labels_unknown:?}");
+    }
+
+    // 4. Unknown member_count + whitespace account_name -> clean fallback without trailing middot.
+    let labels_unk_no_acc = render_bridge_group(serde_json::json!({
+        "id": "conv_br_unk_no_acc",
+        "customer_name": "Nhóm Chưa Đồng Bộ",
+        "crm_alias": "",
+        "external_thread_id": "zalo:conn_1:88004",
+        "channel_type": "ZALO",
+        "channel_short": "Zalo",
+        "peer_kind": "GROUP",
+        "member_count": null,
+        "account_id": "acc_1",
+        "account_name": "  ",
+        "handoff_state": "HUMAN_ACTIVE"
+    }));
+    assert!(labels_unk_no_acc.iter().any(|l| l == "Chưa đồng bộ số thành viên"), "{labels_unk_no_acc:?}");
+    assert!(!labels_unk_no_acc.iter().any(|l| l.contains("Chưa đồng bộ số thành viên ·")), "{labels_unk_no_acc:?}");
 }

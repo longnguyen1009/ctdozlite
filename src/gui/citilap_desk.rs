@@ -9529,7 +9529,8 @@ impl CitiLapDeskState {
             matched_group(&conv, &self.native_zalo, &self.connections)
         } else { None };
         if let Some(group) = native_group { apply_group_title(&mut conv, group); }
-        let member_count = native_group.and_then(|g| g.presentation.member_count).filter(|n| *n > 0);
+        let member_count = conv.member_count.filter(|n| compact_group && *n > 0)
+            .or_else(|| native_group.and_then(|g| g.presentation.member_count).filter(|n| *n > 0));
         let native_albums = native_group.map(|g| native_album_positions(g, &self.safety.active_messages))
             .unwrap_or_default();
         egui::Frame::NONE
@@ -9566,15 +9567,35 @@ impl CitiLapDeskState {
                                     .color(pal.text_primary)
                                     .size(14.5),
                             );
+                            let alias = conv.crm_alias.trim();
+                            if !alias.is_empty() && alias != conv.customer_name.trim() {
+                                paint_mini_badge(
+                                    ui,
+                                    &format!("CRM: {}", truncate_chars(alias, 18)),
+                                    pal.text_muted,
+                                    pal,
+                                );
+                            }
                             paint_mini_badge(ui, &conv.channel_short, ch_color, pal);
                         });
+                        let account_name = conv.account_name.trim();
                         ui.label(
                             RichText::new(if let Some(n) = member_count {
-                                format!("{n} thành viên · {}", conv.account_name)
-                            } else if conv.account_name.is_empty() {
+                                if account_name.is_empty() {
+                                    format!("{n} thành viên")
+                                } else {
+                                    format!("{n} thành viên · {account_name}")
+                                }
+                            } else if compact_group {
+                                if account_name.is_empty() {
+                                    "Chưa đồng bộ số thành viên".to_string()
+                                } else {
+                                    format!("Chưa đồng bộ số thành viên · {account_name}")
+                                }
+                            } else if account_name.is_empty() {
                                 "Tài khoản gửi: Chưa rõ".to_string()
                             } else {
-                                format!("Tài khoản gửi: {}", conv.account_name)
+                                format!("Tài khoản gửi: {account_name}")
                             })
                             .color(pal.text_muted)
                             .size(11.0),
@@ -10611,17 +10632,7 @@ impl CitiLapDeskState {
                                 } else if !album_urls.is_empty() {
                                     let expanded = expanded_albums.contains(&m.id);
                                     let total = album_urls.len();
-                                    let feature_four = compact_group
-                                        && total == 4
-                                        && album_urls.iter().all(|url| match images.get(url) {
-                                            Some(DeskImage::Ready(ready)) => {
-                                                let [tw, th] = ready.texture.resolution();
-                                                tw > th
-                                            }
-                                            _ => true,
-                                        });
-                                    let grid_w = if feature_four { inner_max_w.min(avail_w * 0.46).max(96.0) }
-                                        else { album_grid_width(total, inner_max_w) };
+                                    let grid_w = album_grid_width(total, inner_max_w);
                                     let (shown, hidden) = visible_tiles(total, expanded);
                                     let collapsible = collapse_limit(total).is_some();
                                     ui.horizontal(|ui| {
@@ -10677,24 +10688,9 @@ impl CitiLapDeskState {
                                     let old_spacing = ui.spacing().item_spacing;
                                     ui.spacing_mut().item_spacing = Vec2::splat(ALBUM_GAP);
                                     let mut next_idx = 0usize;
-                                    let rows = if feature_four { vec![2, 1, 1] } else { album_row_plan(shown, album_columns(total)) };
+                                    let rows = album_row_plan(shown, album_columns(total));
                                     for cols in rows {
-                                        let h = if feature_four {
-                                            let aspect = album_urls.get(next_idx).and_then(|url| images.get(url))
-                                                .and_then(|image| match image {
-                                                    DeskImage::Ready(ready) => {
-                                                        let [w, h] = ready.texture.resolution();
-                                                        Some(h as f32 / w.max(1) as f32)
-                                                    }
-                                                    _ => None,
-                                                }).unwrap_or(0.5625);
-                                            let clamped_aspect = aspect.clamp(0.35, 0.75);
-                                            if cols == 2 {
-                                                ((grid_w - ALBUM_GAP) * 0.5 * clamped_aspect).round()
-                                            } else {
-                                                (grid_w * clamped_aspect).round()
-                                            }
-                                        } else { row_height(cols, grid_w) };
+                                        let h = row_height(cols, grid_w);
                                         let widths = row_tile_widths(cols, grid_w);
                                         ui.horizontal(|ui| {
                                             for w in widths {
@@ -15578,8 +15574,9 @@ fn native_album_positions(
         let Some(mapped) = mapped else { continue; };
         let Some(lo) = mapped.iter().map(|(i, _)| *i).min() else { continue; };
         if mapped.iter().any(|(i, _)| *i >= lo + len) { continue; }
-        let members: HashSet<_> = rows[lo..lo + len].iter().map(|m| m.sender_id.trim()).filter(|s| !s.is_empty()).collect();
-        if members.len() > 1 { continue; }
+        if !rows[lo..lo + len].iter().all(|m| same_desk_message_sender_identity(&rows[lo], m, true)) {
+            continue;
+        }
         result.insert(lo, messages::album_display_order(&mapped).into_iter().map(|(i, _)| i).collect());
     }
     result
@@ -15629,22 +15626,17 @@ pub fn desk_photo_album_run_lengths_for_peer(
             i += 1;
             continue;
         }
-        let legacy_group = is_group && first.sender_origin == "CUSTOMER"
-            && first.sender_id.trim().is_empty() && !first.sender_name.trim().is_empty()
-            && first.created_at_ms > 0;
-        let mut external_ids = std::collections::HashSet::new();
         let mut captions = 0;
         let mut ids = std::collections::HashSet::new();
+        let mut external_ids = std::collections::HashSet::new();
         let mut slots = HashSet::new();
         let complete = msgs[i..i + len].iter().all(|m| {
             captions += usize::from(!desk_photo_caption(m).is_empty());
+            let ext_id = m.external_msg_id.trim();
             captions <= 1 && !m.id.is_empty() && ids.insert(m.id.as_str())
+                && (ext_id.is_empty() || external_ids.insert(ext_id))
                 && is_desk_single_photo_for_group(m) && m.reply_to.is_none()
-                && (same_desk_message_sender_identity(first, m, is_group)
-                    || (legacy_group && m.sender_origin == first.sender_origin
-                        && m.sender_id.trim().is_empty() && m.sender_name.trim() == first.sender_name.trim()
-                        && !m.external_msg_id.trim().is_empty() && external_ids.insert(m.external_msg_id.trim())
-                        && m.created_at_ms.abs_diff(first.created_at_ms) <= 60_000))
+                && same_desk_message_sender_identity(first, m, is_group)
                 && desk_vn_day(first.created_at_ms) == desk_vn_day(m.created_at_ms)
                 && m.media_metadata.as_ref().and_then(|mm| mm.album_layout.as_ref())
                     .is_some_and(|g| g.id == group.id && g.total == group.total && g.index < group.total && slots.insert(g.index))
@@ -17250,8 +17242,50 @@ mod os_text_clipboard {
         }
     }
 
+    struct ChildKillOnDrop(Option<std::process::Child>);
+
+    impl ChildKillOnDrop {
+        fn new(child: std::process::Child) -> Self {
+            Self(Some(child))
+        }
+
+        fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+            self.0.as_mut().and_then(|child| child.stdin.take())
+        }
+
+        fn finish_after_write(mut self, write_ok: bool) {
+            if let Some(mut child) = self.0.take() {
+                if !write_ok {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for ChildKillOnDrop {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn build_write_task(
+        child: ChildKillOnDrop,
+        mut stdin: std::process::ChildStdin,
+        payload: Vec<u8>,
+    ) -> impl FnOnce() {
+        move || {
+            let write_ok = stdin.write_all(&payload).is_ok();
+            drop(stdin);
+            child.finish_after_write(write_ok);
+        }
+    }
+
     fn run_write(program: &str, args: &[&str], text: &str) -> bool {
-        let Ok(mut child) = Command::new(program)
+        let Ok(child) = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -17260,30 +17294,18 @@ mod os_text_clipboard {
         else {
             return false;
         };
+        let mut child = ChildKillOnDrop::new(child);
         let payload = cap_utf8_prefix(text, MAX_CLIPBOARD_WRITE_BYTES)
             .as_bytes()
             .to_vec();
-        let Some(mut stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+        let Some(stdin) = child.take_stdin() else {
             return false;
         };
-        let spawned = std::thread::Builder::new()
+        let task = build_write_task(child, stdin, payload);
+        std::thread::Builder::new()
             .name("desk-clip-write".into())
-            .spawn(move || {
-                let write_err = stdin.write_all(&payload).is_err();
-                drop(stdin);
-                if write_err {
-                    let _ = child.kill();
-                }
-                let _ = child.wait();
-            });
-        if spawned.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return false;
-        }
-        true
+            .spawn(task)
+            .is_ok()
     }
 
     #[cfg(target_os = "macos")]
@@ -17323,5 +17345,70 @@ mod os_text_clipboard {
         }
         run_write("xclip", &["-selection", "clipboard", "-i"], text)
             || run_write("xsel", &["--clipboard", "--input"], text)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[cfg(unix)]
+        fn assert_reaped(pid: u32) {
+            // SAFETY: only query our own helper PID, with no status pointer or blocking wait.
+            let result = unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+            let error = std::io::Error::last_os_error();
+            assert_eq!(result, -1, "helper was still running or had not been reaped");
+            assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+        }
+
+        #[test]
+        fn child_guard_kills_and_reaps_when_unstarted_write_task_drops() {
+            let mut raw = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn disposable cat helper");
+            let mut stdout = raw.stdout.take().expect("piped stdout");
+            #[cfg(unix)]
+            let pid = raw.id();
+            let mut guard = ChildKillOnDrop::new(raw);
+            let stdin = guard.take_stdin().expect("piped stdin");
+            let task = build_write_task(guard, stdin, b"never-written".to_vec());
+            drop(task);
+            #[cfg(unix)]
+            assert_reaped(pid);
+            let mut out = Vec::new();
+            stdout.read_to_end(&mut out).expect("read stdout to EOF");
+            assert!(out.is_empty(), "unstarted write task must kill child without writing");
+        }
+
+        #[test]
+        fn write_task_writes_payload_closes_stdin_and_waits_cleanly() {
+            let mut raw = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn disposable cat helper");
+            let mut stdout = raw.stdout.take().expect("piped stdout");
+            #[cfg(unix)]
+            let pid = raw.id();
+            let mut guard = ChildKillOnDrop::new(raw);
+            let stdin = guard.take_stdin().expect("piped stdin");
+            let task = build_write_task(guard, stdin, b"xin chao".to_vec());
+            task();
+            #[cfg(unix)]
+            assert_reaped(pid);
+            let mut out = Vec::new();
+            stdout.read_to_end(&mut out).expect("read echoed bytes");
+            assert_eq!(out, b"xin chao");
+        }
+
+        #[test]
+        fn cap_utf8_prefix_preserves_utf8_boundary() {
+            assert_eq!(cap_utf8_prefix("xin chào", 6), "xin ch");
+            assert_eq!(cap_utf8_prefix("xin chào", 7), "xin ch");
+            assert_eq!(cap_utf8_prefix("xin chào", 8), "xin chà");
+        }
     }
 }
