@@ -17,7 +17,9 @@ use zalo_rust::chat::{
     SYNC2_PRIORITY_NORMAL,
 };
 use zalo_rust::endpoints::{
-    is_trusted_zalo_cookie_host, is_trusted_zalo_download_url, service, AUTH, SYNC_ACTION,
+    is_trusted_zalo_cookie_host, is_trusted_zalo_download_url, redirect_decision,
+    redirect_outside_allowlist_diagnostic, service, trusted_download_rejection_diagnostic,
+    RedirectDecision, AUTH, SYNC_ACTION,
 };
 use zalo_rust::history_sync::{dispatch_sync_v2_cmd_590_with, Cmd590DispatchResult};
 use zalo_rust::session::Session;
@@ -829,6 +831,13 @@ fn url_allowlist_enforces_trusted_https_zalo_domains() {
         "https://cdn.zadn.vn/backup.tar",
         "https://wpa.zaloapp.com/download",
         "https://f1.zdn.vn:443/sync/batch",
+        // (#363) Incoming file/video attachments are served from the storage CDN
+        // siblings of zdn.vn: file-stal-*.dlfl.vn, *.dlfl.me, video-stal-*.dlmd.me.
+        "https://file-stal-6.dlfl.vn/file/report.pdf",
+        "https://do36.dlfl.vn/file/table.xlsx",
+        "https://bfg28.dlfl.me/file/report.pdf",
+        "https://video-stal-13.dlmd.me/video/clip.mp4",
+        "https://f124-zvc.dlmd.me/video/clip.mp4",
     ];
     for url in accepted {
         // (INV-6) Trusted HTTPS Zalo domains on port 443 are accepted.
@@ -854,6 +863,12 @@ fn url_allowlist_enforces_trusted_https_zalo_domains() {
         "https://f1.zdn.vn:8443/sync/batch.bin",
         "https://f1.zdn.vn:80/sync/batch.bin",
         "ftp://f1.zdn.vn/sync/batch.bin",
+        // (#363) Look-alikes of the storage CDN suffixes must stay rejected.
+        "https://evil-dlfl.vn/file/report.pdf",
+        "https://dlfl.vn.evil.com/file/report.pdf",
+        "http://file-stal-6.dlfl.vn/file/report.pdf",
+        "https://evil-dlmd.me/video/clip.mp4",
+        "https://dlmd.me.evil.com/video/clip.mp4",
         "",
         "https://f1.zdn.vn/\nnewline",
     ];
@@ -870,6 +885,133 @@ fn url_allowlist_enforces_trusted_https_zalo_domains() {
             "Session::build_trusted_download_request must reject {url}"
         );
     }
+}
+
+#[test]
+fn url_allowlist_diagnostic_names_host_and_category_without_leaking_url() {
+    // (#363) Rejection diagnostics name only the redacted host and category:
+    // never the path, query, userinfo values or any token.
+    assert_eq!(
+        trusted_download_rejection_diagnostic("https://file-stal-6.dlfl.vn/file/report.pdf"),
+        None
+    );
+    let http =
+        trusted_download_rejection_diagnostic("http://f1.zdn.vn/sync/batch.bin?token=secret-value")
+            .expect("http URL must be rejected with a diagnostic");
+    assert_eq!(http, "host=f1.zdn.vn category=scheme");
+    assert!(!http.contains("secret-value") && !http.contains("batch"));
+
+    let foreign = trusted_download_rejection_diagnostic(
+        "https://evil.example.com/report.pdf?token=secret-value",
+    )
+    .expect("foreign host must be rejected with a diagnostic");
+    assert_eq!(foreign, "host=evil.example.com category=host");
+    assert!(!foreign.contains("secret-value") && !foreign.contains("report"));
+
+    let userinfo = trusted_download_rejection_diagnostic(
+        "https://user:pass-secret@f1.zdn.vn/x?token=secret-value",
+    )
+    .expect("userinfo URL must be rejected with a diagnostic");
+    assert_eq!(userinfo, "host=f1.zdn.vn category=userinfo");
+    assert!(!userinfo.contains("pass-secret") && !userinfo.contains("secret-value"));
+
+    let port =
+        trusted_download_rejection_diagnostic("https://f1.zdn.vn:8443/x?token=secret-value")
+            .expect("non-443 port must be rejected with a diagnostic");
+    assert_eq!(port, "host=f1.zdn.vn category=port");
+
+    // The session builder surfaces the same diagnostic in its error.
+    let sess = Session::new(false, false, false).expect("offline Session::new");
+    match sess.build_trusted_download_request(
+        "http://f1.zdn.vn/sync/batch.bin?token=secret-value",
+        Duration::from_secs(5),
+    ) {
+        Ok(_) => panic!("plain http URL must be rejected"),
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(msg.contains("host=f1.zdn.vn category=scheme"), "{msg}");
+            assert!(!msg.contains("secret-value"), "{msg}");
+        }
+    }
+}
+
+#[test]
+fn redirect_policy_follows_unknown_cdn_by_form_and_refuses_bad_hops() {
+    // (#436) The initial URL is allowlist-checked, redirect hops are decided by form:
+    // Zalo moved file-stal-17 from dlfl.vn (301) to flchat.vn, and beta3 broke on that hop.
+    let parse = |raw: &str| reqwest::Url::parse(raw).expect("test URL must parse");
+
+    for raw in [
+        // The exact beta3-failing chain, host-only.
+        "https://file-stal-17.flchat.vn/file/report.pdf",
+        "https://file-stal-17-te-vnno-ne-1.flchat.vn/file/report.pdf",
+        // Trusted suffixes keep following as before.
+        "https://file-stal-6.dlfl.vn/file/report.pdf",
+        "https://f1.zdn.vn:443/sync/batch.bin",
+        // Any other well-formed public HTTPS host: an unknown future CDN must not break downloads.
+        "https://storage-9.example.net/file/report.pdf",
+    ] {
+        assert_eq!(
+            redirect_decision(&parse(raw), 1),
+            RedirectDecision::Follow,
+            "expected follow: {raw}"
+        );
+    }
+    // Hop budget: the 6th redirect (5 previous) is refused even when well-formed.
+    assert_eq!(
+        redirect_decision(&parse("https://file-stal-17.flchat.vn/x"), 5),
+        RedirectDecision::TooManyRedirects
+    );
+    assert_eq!(
+        redirect_decision(&parse("https://file-stal-17.flchat.vn/x"), 4),
+        RedirectDecision::Follow
+    );
+
+    for raw in [
+        "http://file-stal-17.flchat.vn/file/report.pdf",
+        "https://127.0.0.1/file/report.pdf",
+        "https://[::1]/file/report.pdf",
+        "https://user:pass-secret@file-stal-17.flchat.vn/file/report.pdf",
+        "https://file-stal-17.flchat.vn:8443/file/report.pdf",
+        "ftp://file-stal-17.flchat.vn/file/report.pdf",
+    ] {
+        assert_eq!(
+            redirect_decision(&parse(raw), 1),
+            RedirectDecision::InvalidRedirect,
+            "expected refuse: {raw}"
+        );
+    }
+
+    // The audit diagnostic names only the outside-allowlist host; trusted suffixes and
+    // refused hops produce none, and no path/query/token ever leaks into it.
+    let outside = redirect_outside_allowlist_diagnostic(&parse(
+        "https://file-stal-17.flchat.vn/file/report.pdf?token=secret-value",
+    ))
+    .expect("flchat hop must be reported");
+    assert_eq!(
+        outside,
+        "host=file-stal-17.flchat.vn category=redirect-outside-allowlist"
+    );
+    assert!(!outside.contains("secret-value") && !outside.contains("report"));
+    assert_eq!(
+        redirect_outside_allowlist_diagnostic(&parse(
+            "https://file-stal-6.dlfl.vn/file/report.pdf"
+        )),
+        None
+    );
+    assert_eq!(
+        redirect_outside_allowlist_diagnostic(&parse("http://file-stal-17.flchat.vn/x")),
+        None
+    );
+
+    // Separation of duties: flchat.vn is still not a trusted *initial* URL (no cookie
+    // eligibility), only a followable redirect target from a trusted start.
+    assert!(!is_trusted_zalo_download_url(
+        "https://file-stal-17.flchat.vn/file/report.pdf"
+    ));
+    assert!(!is_trusted_zalo_cookie_host(
+        "https://file-stal-17.flchat.vn/file/report.pdf"
+    ));
 }
 
 #[test]

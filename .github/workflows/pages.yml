@@ -9,6 +9,8 @@ on:
       - "book.toml"
       - "scripts/gen-known-issues.sh"
       - ".github/workflows/pages.yml"
+  release:
+    types: [published, edited]
   workflow_dispatch:
 
 permissions:
@@ -22,6 +24,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.repository == 'ctdoteam1110/ctdozlite'
     name: Build landing & mdBook docs
     runs-on: ubuntu-latest
     steps:
@@ -29,7 +32,7 @@ jobs:
 
       - name: Setup Pages
         id: pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Install mdBook
         uses: taiki-e/install-action@v2
@@ -56,7 +59,7 @@ jobs:
           touch _site/.nojekyll
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: _site
 

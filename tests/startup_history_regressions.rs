@@ -81,12 +81,12 @@ fn sqlite_startup_summaries_include_metadata_without_hydrating_messages() {
         thread_id: thread_id.into(),
         name: "User A".into(),
         last_ts: 1_780_000_000_000,
-        last_read_msg_id: "fixture-1".into(),
+        last_read_msg_id: "100001".into(),
         ..Default::default()
     })
     .unwrap();
     db.upsert_message(&StoredMessage {
-        msg_id: "fixture-1".into(),
+        msg_id: "100001".into(),
         thread_id: thread_id.into(),
         sender_id: "fixture-sender".into(),
         sender_name: "User A".into(),
@@ -105,7 +105,7 @@ fn sqlite_startup_summaries_include_metadata_without_hydrating_messages() {
     assert_eq!(summaries[0].preview, "SQLite preview");
     assert_eq!(
         summaries[0].unread.last_seen_id.as_deref(),
-        Some("fixture-1")
+        Some("100001")
     );
 }
 

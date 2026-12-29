@@ -83,7 +83,32 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 
 ---
 
-## 🏆 주요 기여자 (Key Contributors)
+## 🏆 기여자 (Contributors)
+
+### 💻 PR 및 코드 기여자
+
+`ctdozlite`에 **147개의 병합된 Pull Request**를 기여해 주신 **35명**께 감사드립니다:
+
+<a href="https://ctdozlite.ctdo.net/contributors.html#prs">
+  <img src="../assets/pr-contributors.png" width="860" alt="ctdozlite PR 및 코드 기여자 아바타 목록">
+</a>
+
+### 🐛 Issue 및 버그 제보 기여자
+
+**205개의 Issue**로 버그를 제보하고 아이디어를 제안해 주신 **94명**께 감사드립니다:
+
+<a href="https://ctdozlite.ctdo.net/contributors.html#issues">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/issue-leaderboard-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="../assets/issue-leaderboard-light.png">
+    <img src="../assets/issue-leaderboard-light.png" width="860" alt="ctdozlite Issue 기여자 리더보드">
+  </picture>
+</a>
+
+👉 전체 기여자 검색 및 상세 현황: **[기여자 명예의 전당](https://ctdozlite.ctdo.net/contributors.html)**.
+
+<details>
+<summary><b>주요 기여자 상세 (Key Contributors)</b></summary>
 
 | 기여자 | GitHub | 주요 기여 내역 |
 | :--- | :--- | :--- |
@@ -92,7 +117,7 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 | **Thuong Tin** | [@thuongtin](https://github.com/thuongtin) | 10개 PR: `--data-dir`, macOS 헬퍼, 원자적 세션 저장, 미디어 캐시, 메시지 고유 식별 및 인용 점프 |
 | **커뮤니티 핵심 기여자** | [@cuongdm75](https://github.com/cuongdm75) · [@Fin12n](https://github.com/Fin12n) · [@hoanglong149](https://github.com/hoanglong149) · [@ngxccc](https://github.com/ngxccc) · [@TraiNguyenVan](https://github.com/TraiNguyenVan) · [@ducseul](https://github.com/ducseul) · [@gr219](https://github.com/gr219) · [@GrootTheDeveloper](https://github.com/GrootTheDeveloper) · [@minhngoc2512](https://github.com/minhngoc2512) · [@Leoaxo098](https://github.com/Leoaxo098) · [@ziq3](https://github.com/ziq3) · [@NamGTitm](https://github.com/NamGTitm) · [@Keinamvy](https://github.com/Keinamvy) · [@NguyenThoaizippro](https://github.com/NguyenThoaizippro) · [@thanhtrieunguyen](https://github.com/thanhtrieunguyen) · [@teexiii](https://github.com/teexiii) · [@Trinity030-dev](https://github.com/Trinity030-dev) · [@bangpham9706](https://github.com/bangpham9706) · [@khonloi](https://github.com/khonloi) | 순수 Rust Sync V2(`#274`), macOS `Cmd+V`/`NSImage`(`#273`), 음소거 동기화 및 `download_dir`(`#269`, `#275`), 이미지 줌 25% 개선(`#282`), Sync V2 / TUI LLM 에이전트 / 텔레그램 브리지(`@hoanglong149`), 파일 카드/전달, Linux IME, 다중 계정, 트레이, Twemoji 및 투표 |
 
-👉 전체 **124명 이상의 기여자 명단**: **[기여자 명예의 전당](https://ctdozlite.ctdo.net/contributors.html)**.
+</details>
 
 ---
 

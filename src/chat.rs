@@ -866,6 +866,52 @@ pub struct ChatMessage {
     pub edited: bool,
 }
 
+/// Return `true` when `m` is a delete control record or a completely blank stub with no text,
+/// media, card, or call identity that would otherwise render as an empty bubble (#353).
+#[must_use]
+pub fn is_hidden_deleted_or_empty_message(m: &ChatMessage) -> bool {
+    if m.kind == crate::message_model::MessageKind::Delete {
+        return true;
+    }
+    m.text.trim().is_empty()
+        && m.sticker_id.is_none()
+        && m.link_url.is_none()
+        && m.link_thumb.is_none()
+        && m.link_title.is_none()
+        && m.link_desc.is_none()
+        && m.photo_original_url.is_none()
+        && m.location.is_none()
+        && m.oa_card.is_none()
+        && m.backup_media_ref.is_none()
+        && m.media_group.is_none()
+        && !m.id.starts_with("call_")
+}
+
+/// Return `true` when `m` represents a voice/video call log bubble.
+fn is_call_log_message(m: &ChatMessage) -> bool {
+    if m.id.starts_with("call_") {
+        return true;
+    }
+    let raw = m.text.trim();
+    raw.starts_with("📞")
+        || raw.starts_with("📹")
+        || raw.starts_with("Cuộc gọi")
+        || matches!(raw, "Bạn đã hủy" | "Bạn bị nhỡ")
+        || m.link_title.as_deref() == Some("sendBubbleMessage")
+        || m.link_desc
+            .as_deref()
+            .is_some_and(|d| matches!(d.trim(), "Cuộc gọi" | "Cuộc gọi thoại" | "Cuộc gọi video"))
+}
+
+/// Convert either epoch seconds or epoch milliseconds to seconds for loose timestamp comparison.
+fn timestamp_as_secs(ts: i64) -> i64 {
+    if ts.abs() >= 100_000_000_000 {
+        ts / 1000
+    } else {
+        ts
+    }
+}
+
 /// Return `true` when `text` is a recall, delete, or vanish tombstone placeholder
 /// that must never expose structured or parsed location metadata.
 pub fn is_location_tombstone_text(text: &str) -> bool {
@@ -1601,12 +1647,28 @@ pub struct Thread {
     pub vanish: Option<VanishSetting>,
 }
 
+/// Reason why the current user is no longer an active member of a group (#422).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupExitReason {
+    Left,
+    Removed,
+    Blocked,
+    Disbanded,
+}
+
 /// Durable sidebar metadata, including metadata-only startup snapshots.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SidebarPresentation {
     /// Whether the current user is restricted from posting in this group.
     pub posting_restricted: Option<bool>,
+    /// Persisted self-exit reason when the user left, was removed/blocked, or the group disbanded (#422).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_exit_reason: Option<GroupExitReason>,
+    /// Ephemeral marker set by `get_groups` so merging an active group snapshot clears `group_exit_reason`.
+    #[serde(skip)]
+    pub group_membership_active: bool,
     pub members: Vec<SidebarMember>,
     /// Server totalMember only; never inferred from message senders or avatar samples.
     pub member_count: Option<u64>,
@@ -1650,52 +1712,95 @@ impl Thread {
         }
     }
 
+    fn apply_sidebar_presentation_message(
+        presentation: &mut SidebarPresentation,
+        message: &ChatMessage,
+    ) {
+        let ts = crate::clock::normalize_ts_ms(message.ts);
+        if ts >= crate::clock::normalize_ts_ms(presentation.last_message_ts) {
+            let sender_id = sidebar_sender_id(message)
+                .or_else(|| {
+                    (message.id == presentation.last_message_id
+                        && ts == crate::clock::normalize_ts_ms(presentation.last_message_ts))
+                    .then(|| presentation.last_sender_id.clone())
+                })
+                .unwrap_or_default();
+            let is_placeholder_msg_sender = message.sender.trim().is_empty()
+                || message.sender.trim() == "0"
+                || message.sender.bytes().all(|b| b.is_ascii_digit())
+                || crate::sync_proto::is_opaque_global_sender_id(&message.sender);
+            let prev_is_real = !presentation.last_sender.trim().is_empty()
+                && presentation.last_sender.trim() != "0"
+                && !presentation
+                    .last_sender
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                && !crate::sync_proto::is_opaque_global_sender_id(&presentation.last_sender);
+            let keep_resolved = message.id == presentation.last_message_id
+                && ts == crate::clock::normalize_ts_ms(presentation.last_message_ts)
+                && sender_id == presentation.last_sender_id
+                && prev_is_real
+                && is_placeholder_msg_sender;
+            presentation.last_message_ts = message.ts;
+            presentation.last_message_id = message.id.clone();
+            if !keep_resolved && (!is_placeholder_msg_sender || !prev_is_real) {
+                presentation.last_sender = if is_placeholder_msg_sender && !sender_id.is_empty() {
+                    sender_id.clone()
+                } else {
+                    message.sender.clone()
+                };
+            }
+            presentation.last_sender_id = sender_id;
+            presentation.last_outgoing = message.is_outgoing;
+        }
+    }
+
     pub fn refresh_sidebar_presentation(&mut self) {
         if let Some(message) = self
             .messages
             .iter()
             .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
         {
-            let ts = crate::clock::normalize_ts_ms(message.ts);
-            if ts >= crate::clock::normalize_ts_ms(self.presentation.last_message_ts) {
-                let sender_id = sidebar_sender_id(message)
-                    .or_else(|| {
-                        (message.id == self.presentation.last_message_id
-                            && ts
-                                == crate::clock::normalize_ts_ms(self.presentation.last_message_ts))
-                        .then(|| self.presentation.last_sender_id.clone())
-                    })
-                    .unwrap_or_default();
-                let is_placeholder_msg_sender = message.sender.trim().is_empty()
-                    || message.sender.trim() == "0"
-                    || message.sender.bytes().all(|b| b.is_ascii_digit())
-                    || crate::sync_proto::is_opaque_global_sender_id(&message.sender);
-                let prev_is_real = !self.presentation.last_sender.trim().is_empty()
-                    && self.presentation.last_sender.trim() != "0"
-                    && !self
-                        .presentation
-                        .last_sender
-                        .bytes()
-                        .all(|b| b.is_ascii_digit())
-                    && !crate::sync_proto::is_opaque_global_sender_id(&self.presentation.last_sender);
-                let keep_resolved = message.id == self.presentation.last_message_id
-                    && ts == crate::clock::normalize_ts_ms(self.presentation.last_message_ts)
-                    && sender_id == self.presentation.last_sender_id
-                    && prev_is_real
-                    && is_placeholder_msg_sender;
-                self.presentation.last_message_ts = message.ts;
-                self.presentation.last_message_id = message.id.clone();
-                if !keep_resolved && (!is_placeholder_msg_sender || !prev_is_real) {
-                    self.presentation.last_sender = if is_placeholder_msg_sender && !sender_id.is_empty() {
-                        sender_id.clone()
-                    } else {
-                        message.sender.clone()
-                    };
-                }
-                self.presentation.last_sender_id = sender_id;
-                self.presentation.last_outgoing = message.is_outgoing;
+            Self::apply_sidebar_presentation_message(&mut self.presentation, message);
+        }
+    }
+
+    /// Clone sidebar/thread metadata without cloning `messages`.
+    pub fn summary_clone(&self) -> Self {
+        let mut summary = Self {
+            presentation: self.presentation.clone(),
+            id: self.id.clone(),
+            name: self.name.clone(),
+            preview: self.preview.clone(),
+            time: self.time.clone(),
+            avatar: self.avatar.clone(),
+            is_group: self.is_group,
+            messages: Vec::new(),
+            unread: self.unread.clone(),
+            vanish: self.vanish.clone(),
+        };
+        if let Some(newest) = self
+            .messages
+            .iter()
+            .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
+        {
+            Self::apply_sidebar_presentation_message(&mut summary.presentation, newest);
+            if summary.preview.trim().is_empty() && !newest.text.trim().is_empty() {
+                summary.preview =
+                    resolve_thread_preview_source(&newest.text, Some(newest)).replace('\n', " ");
+            }
+            if summary.time.trim().is_empty() && !newest.time.trim().is_empty() {
+                summary.time = newest.time.clone();
             }
         }
+        summary
+    }
+
+    /// Clone thread metadata with only a specific delta of messages attached.
+    pub fn delta_clone(&self, messages: Vec<ChatMessage>) -> Self {
+        let mut delta = self.summary_clone();
+        delta.messages = messages;
+        delta
     }
 
     pub fn sidebar_preview(&self) -> String {
@@ -2325,8 +2430,9 @@ pub(crate) fn apply_recall_merge(existing: &mut ChatMessage, incoming_text: &str
     }
 }
 
-/// Merge a local send acknowledgement without replacing an existing server clock.
-pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) {
+/// Merge a local send acknowledgement without replacing an existing server clock,
+/// returning the merged message stored in `thread.messages`.
+pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) -> ChatMessage {
     if message.is_outgoing
         && matches!(
             message.delivery,
@@ -2349,6 +2455,7 @@ pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) 
         message.ts = 0;
         message.time.clear();
     }
+    let probe = message.clone();
     merge_thread_into(
         thread,
         Thread {
@@ -2357,6 +2464,15 @@ pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) 
         },
         false,
     );
+    let mut after = MessageIdentityIndex::default();
+    for (row, existing) in thread.messages.iter().enumerate() {
+        after.insert(existing, row);
+    }
+    after
+        .find(&thread.messages, &probe)
+        .and_then(|row| thread.messages.get(row))
+        .cloned()
+        .unwrap_or(probe)
 }
 
 /// Update `target.name` from an incoming thread/friend entry, giving precedence to
@@ -2393,6 +2509,16 @@ pub fn merge_thread_into(
     let same_thread = !target.id.is_empty() && target.id == incoming.id;
     if incoming.presentation.posting_restricted.is_some() {
         target.presentation.posting_restricted = incoming.presentation.posting_restricted;
+    }
+    if incoming.presentation.group_membership_active {
+        target.presentation.group_exit_reason = None;
+    } else if let Some(next_reason) = incoming.presentation.group_exit_reason {
+        let keep_disbanded = target.presentation.group_exit_reason
+            == Some(GroupExitReason::Disbanded)
+            && next_reason == GroupExitReason::Left;
+        if !keep_disbanded {
+            target.presentation.group_exit_reason = Some(next_reason);
+        }
     }
     if incoming_id_is_authoritative && !incoming.id.is_empty() && incoming.id != "0" {
         target.id = incoming.id;
@@ -2432,12 +2558,30 @@ pub fn merge_thread_into(
     }
 
     for msg in incoming.messages {
-        if msg.text == "sendBubbleMessage" {
+        if msg.text == "sendBubbleMessage" || is_hidden_deleted_or_empty_message(&msg) {
             continue;
         }
-        let found = identities.find_in_thread(&target.messages, &msg, same_thread);
+        let found = identities.find_in_thread(&target.messages, &msg, same_thread).or_else(|| {
+            if !msg.id.starts_with("call_") && is_call_log_message(&msg) {
+                let incoming_s = timestamp_as_secs(msg.ts);
+                target.messages.iter().rposition(|existing| {
+                    existing.id.starts_with("call_")
+                        && (incoming_s == 0
+                            || existing.ts == 0
+                            || (incoming_s - timestamp_as_secs(existing.ts)).abs() <= 120)
+                })
+            } else {
+                None
+            }
+        });
         if let Some(idx) = found {
             let existing_msg = &mut target.messages[idx];
+            if existing_msg.id.starts_with("call_") && !msg.id.starts_with("call_") {
+                identities.remove(existing_msg, idx);
+                *existing_msg = msg;
+                identities.insert(existing_msg, idx);
+                continue;
+            }
             identities.remove(existing_msg, idx);
             existing_msg.merge_reaction_metadata(&msg);
             merge_delivery_state(&mut existing_msg.delivery, msg.delivery);
@@ -2553,7 +2697,10 @@ pub fn merge_thread_into(
 
     let mut latest_incoming_ts = 0i64;
     for m in target.messages.iter() {
-        if !m.is_outgoing && m.ts > latest_incoming_ts {
+        if !m.is_outgoing
+            && m.kind != crate::message_model::MessageKind::System
+            && m.ts > latest_incoming_ts
+        {
             latest_incoming_ts = m.ts;
         }
     }
@@ -2894,25 +3041,7 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
     let slim: Vec<Thread> = threads
         .iter()
         .filter(|t| !t.id.trim().is_empty() && t.id.trim() != "0")
-        .map(|t| {
-            let mut summary = t.clone();
-            summary.refresh_sidebar_presentation();
-            if let Some(newest) = summary
-                .messages
-                .iter()
-                .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
-            {
-                if summary.preview.trim().is_empty() && !newest.text.trim().is_empty() {
-                    summary.preview =
-                        resolve_thread_preview_source(&newest.text, Some(newest)).replace('\n', " ");
-                }
-                if summary.time.trim().is_empty() && !newest.time.trim().is_empty() {
-                    summary.time = newest.time.clone();
-                }
-            }
-            summary.messages.clear();
-            summary
-        })
+        .map(Thread::summary_clone)
         .collect();
     with_account_storage_lock(|| {
         if let Ok(text) = serde_json::to_string(&slim) {
@@ -2923,8 +3052,8 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
     });
 }
 
-/// Atomically persist account threads and messages to SQLite, then write the summary-only JSON cache.
-pub fn persist_account_threads_and_summary(
+/// Persist a delta of threads/messages to SQLite without rewriting the sidebar JSON cache.
+pub fn persist_account_threads_to_db(
     uin: &str,
     threads: &[Thread],
     with_user_state: bool,
@@ -2936,13 +3065,59 @@ pub fn persist_account_threads_and_summary(
         let db_path = crate::store::db_path_for_account(uin);
         let mut store = crate::store::MessageStore::open(&db_path)?;
         store.ensure_storage_owner(uin)?;
-        let written = if with_user_state {
-            crate::store::persist_threads(&mut store, threads)?
+        if with_user_state {
+            crate::store::persist_threads(&mut store, threads)
         } else {
-            crate::store::persist_received_messages(&mut store, threads)?
-        };
-        save_threads_cache_for(uin, threads);
-        Ok(written)
+            crate::store::persist_received_messages(&mut store, threads)
+        }
+    })
+}
+
+/// Persist GUI-authored message deltas where local flags (`is_starred`, `is_pinned`, reactions)
+/// are authoritative.
+pub fn persist_account_user_deltas_to_db(
+    uin: &str,
+    threads: &[Thread],
+) -> anyhow::Result<usize> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        anyhow::bail!("từ chối lưu dữ liệu khi thiếu UIN hợp lệ");
+    }
+    with_account_storage_lock(|| {
+        let db_path = crate::store::db_path_for_account(uin);
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        store.ensure_storage_owner(uin)?;
+        crate::store::persist_user_message_deltas(&mut store, threads)
+    })
+}
+
+/// Delete a single message in SQLite under the account storage lock.
+pub fn delete_account_message_in_db(
+    uin: &str,
+    thread_id: &str,
+    msg_id: &str,
+    ts: i64,
+) -> anyhow::Result<()> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        anyhow::bail!("từ chối xoá tin khi thiếu UIN hợp lệ");
+    }
+    with_account_storage_lock(|| {
+        let db_path = crate::store::db_path_for_account(uin);
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        store.ensure_storage_owner(uin)?;
+        store.delete_message(thread_id, msg_id, ts)
+    })
+}
+
+/// Delete a thread and its messages in SQLite under the account storage lock.
+pub fn delete_account_thread_in_db(uin: &str, thread_id: &str) -> anyhow::Result<()> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        anyhow::bail!("từ chối xoá hội thoại khi thiếu UIN hợp lệ");
+    }
+    with_account_storage_lock(|| {
+        let db_path = crate::store::db_path_for_account(uin);
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        store.ensure_storage_owner(uin)?;
+        store.delete_thread(thread_id)
     })
 }
 
@@ -3447,9 +3622,674 @@ pub(crate) async fn send_message_with_client_id_and_effect(
     Ok(resp)
 }
 
+/// Special Zalo wire UID used for `@All` group mentions.
+pub const MENTION_ALL_UID: &str = "-1";
+
+/// One outgoing group `@mention` token in Zalo wire format (`mentionInfo` entry).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutgoingMention {
+    pub pos: usize,
+    pub uid: String,
+    pub len: usize,
+    #[serde(rename = "type")]
+    pub mention_type: u8,
+}
+
+/// Pending mention recorded in the composer before final UTF-16 offset resolution.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ComposerMention {
+    pub uid: String,
+    pub display_name: String,
+    /// Optional 0-based char offset of `@display_name` inside the raw composer text so
+    /// edits can shift surviving mentions and drop deleted duplicate-name tags accurately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub char_start: Option<usize>,
+}
+
+fn mention_span_at_char_start(
+    text: &str,
+    char_start: usize,
+    tag_text: &str,
+) -> Option<(usize, usize)> {
+    if tag_text.len() < 2 {
+        return None;
+    }
+    let byte_start = text.char_indices().nth(char_start).map(|(b, _)| b)?;
+    if !text[byte_start..].starts_with(tag_text) {
+        return None;
+    }
+    let byte_end = byte_start + tag_text.len();
+    if is_mention_start_boundary(text, byte_start) && is_mention_end_boundary(text, byte_end) {
+        Some((byte_start, byte_end))
+    } else {
+        None
+    }
+}
+
+fn count_exact_mention_spans(text: &str, name: &str) -> usize {
+    let clean = name.trim().trim_start_matches('@').trim();
+    if clean.is_empty() {
+        return 0;
+    }
+    let tag = format!("@{clean}");
+    let mut occupied = Vec::new();
+    while let Some(span) = find_unoccupied_mention_span(text, &tag, &occupied) {
+        occupied.push(span);
+    }
+    occupied.len()
+}
+
+/// Update tracked composer mention char offsets after a text edit (`prev_text` -> `new_text`).
+/// Entries whose `@display_name` span was modified or deleted are dropped; entries after the
+/// edited region shift by the character delta so deleting the first duplicate-name tag keeps
+/// the remaining member's UID intact.
+pub fn adjust_composer_mentions_for_text_edit(
+    mentions: &mut Vec<ComposerMention>,
+    prev_text: &str,
+    new_text: &str,
+) {
+    adjust_composer_mentions_for_text_edit_with_cursor(mentions, prev_text, new_text, None);
+}
+
+/// Update tracked composer mention char offsets using the post-edit cursor
+/// character index when available to disambiguate edits on adjacent identical tags.
+pub fn adjust_composer_mentions_for_text_edit_with_cursor(
+    mentions: &mut Vec<ComposerMention>,
+    prev_text: &str,
+    new_text: &str,
+    cursor_after: Option<usize>,
+) {
+    if mentions.is_empty() || prev_text == new_text {
+        return;
+    }
+    if new_text.is_empty() {
+        mentions.clear();
+        return;
+    }
+    let old_chars: Vec<char> = prev_text.chars().collect();
+    let new_chars: Vec<char> = new_text.chars().collect();
+    let old_len = old_chars.len();
+    let new_len = new_chars.len();
+    let mut prefix = 0usize;
+    while prefix < old_len && prefix < new_len && old_chars[prefix] == new_chars[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (old_len - prefix)
+        && suffix < (new_len - prefix)
+        && old_chars[old_len - 1 - suffix] == new_chars[new_len - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let mut old_end = old_len - suffix;
+    let mut new_end = new_len - suffix;
+    if let Some(c) = cursor_after {
+        if new_len < old_len {
+            let del = old_len - new_len;
+            if c < prefix
+                && c <= new_len
+                && old_chars[..c] == new_chars[..c]
+                && old_chars[c + del..] == new_chars[c..]
+            {
+                prefix = c;
+                old_end = c + del;
+                new_end = c;
+            }
+        } else if new_len > old_len {
+            let ins = new_len - old_len;
+            if c >= ins && c <= new_len {
+                let s = c - ins;
+                if s < prefix
+                    && old_chars[..s] == new_chars[..s]
+                    && old_chars[s..] == new_chars[c..]
+                {
+                    prefix = s;
+                    old_end = s;
+                    new_end = c;
+                }
+            }
+        }
+    }
+    let delta = new_end as isize - old_end as isize;
+
+    let mut unanchored_kept: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    mentions.retain_mut(|entry| {
+        let name = entry.display_name.trim().trim_start_matches('@').trim();
+        if entry.uid.trim().is_empty() || name.is_empty() {
+            return false;
+        }
+        let tag = format!("@{name}");
+        if let Some(start) = entry.char_start {
+            let span_len = 1 + name.chars().count();
+            let end = start.saturating_add(span_len);
+            let shifted = if end <= prefix {
+                Some(start)
+            } else if start >= old_end {
+                start.checked_add_signed(delta)
+            } else {
+                None
+            };
+            match shifted {
+                Some(new_start)
+                    if mention_span_at_char_start(new_text, new_start, &tag).is_some() =>
+                {
+                    entry.char_start = Some(new_start);
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            let max_occ = count_exact_mention_spans(new_text, name);
+            let seen = unanchored_kept.entry(name.to_string()).or_insert(0);
+            if *seen < max_occ {
+                *seen += 1;
+                true
+            } else {
+                false
+            }
+        }
+    });
+}
+
+fn is_mention_start_boundary(text: &str, at_byte: usize) -> bool {
+    if at_byte == 0 {
+        return true;
+    }
+    text[..at_byte].chars().next_back().is_some_and(|ch| {
+        ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '"' | '\'' | '<' | '`')
+    })
+}
+
+fn is_mention_end_boundary(text: &str, end_byte: usize) -> bool {
+    if end_byte >= text.len() {
+        return true;
+    }
+    text[end_byte..]
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_alphanumeric() && ch != '_')
+}
+
+fn find_unoccupied_mention_span(
+    text: &str,
+    tag_text: &str,
+    occupied: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    if tag_text.len() < 2 {
+        return None;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find(tag_text) {
+        let start = search_from + rel;
+        let end = start + tag_text.len();
+        let overlaps = occupied.iter().any(|&(s, e)| start < e && end > s);
+        if !overlaps && is_mention_start_boundary(text, start) && is_mention_end_boundary(text, end)
+        {
+            return Some((start, end));
+        }
+        search_from = start + 1;
+    }
+    None
+}
+
+fn find_all_unoccupied_at_all_spans(text: &str, occupied: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i] == b'@' && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"all") {
+            let start = i;
+            let end = i + 4;
+            let overlaps = occupied.iter().any(|&(s, e)| start < e && end > s)
+                || out.iter().any(|&(s, e)| start < e && end > s);
+            if !overlaps
+                && is_mention_start_boundary(text, start)
+                && is_mention_end_boundary(text, end)
+            {
+                out.push((start, end));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn filter_valid_outgoing_mentions(
+    clean_text: &str,
+    mentions: &[OutgoingMention],
+) -> Vec<OutgoingMention> {
+    let total_utf16 = clean_text.encode_utf16().count();
+    let mut sorted: Vec<OutgoingMention> = mentions
+        .iter()
+        .filter(|m| {
+            !m.uid.trim().is_empty()
+                && m.len > 0
+                && m.pos.checked_add(m.len).is_some_and(|end| end <= total_utf16)
+        })
+        .cloned()
+        .collect();
+    sorted.sort_by_key(|m| (m.pos, std::cmp::Reverse(m.len)));
+    let mut valid = Vec::with_capacity(sorted.len());
+    let mut last_end = 0usize;
+    let mut total_len = 0usize;
+    for mut m in sorted {
+        if m.pos < last_end {
+            continue;
+        }
+        if total_len.saturating_add(m.len) > total_utf16 {
+            break;
+        }
+        m.mention_type = if m.uid == MENTION_ALL_UID { 1 } else { 0 };
+        last_end = m.pos + m.len;
+        total_len += m.len;
+        valid.push(m);
+    }
+    valid
+}
+
+/// Resolve composer-selected and manually typed `@All` / `@MemberName` tokens into Zalo UTF-16 mentions.
+pub fn resolve_outgoing_mentions(
+    clean_text: &str,
+    selected: &[ComposerMention],
+    members: &[SidebarMember],
+) -> Vec<OutgoingMention> {
+    if clean_text.is_empty() || !clean_text.contains('@') {
+        return Vec::new();
+    }
+    let mut occupied: Vec<(usize, usize)> = Vec::new();
+    let mut raw: Vec<OutgoingMention> = Vec::new();
+
+    let mut ordered_selected: Vec<(usize, &ComposerMention)> = selected.iter().enumerate().collect();
+    ordered_selected.sort_by_key(|(idx, e)| {
+        (
+            std::cmp::Reverse(e.display_name.trim().trim_start_matches('@').trim().len()),
+            *idx,
+        )
+    });
+    let mut deferred_selected: Vec<&ComposerMention> = Vec::new();
+    for (_, entry) in ordered_selected {
+        let uid = entry.uid.trim();
+        let name = entry.display_name.trim().trim_start_matches('@').trim();
+        if uid.is_empty() || name.is_empty() {
+            continue;
+        }
+        if let Some(char_start) = entry.char_start {
+            let tag = format!("@{name}");
+            if let Some((start, end)) = mention_span_at_char_start(clean_text, char_start, &tag) {
+                let overlaps = occupied.iter().any(|&(s, e)| start < e && end > s);
+                if !overlaps {
+                    occupied.push((start, end));
+                    let pos = clean_text[..start].encode_utf16().count();
+                    let len = clean_text[start..end].encode_utf16().count();
+                    raw.push(OutgoingMention {
+                        pos,
+                        uid: uid.to_string(),
+                        len,
+                        mention_type: if uid == MENTION_ALL_UID { 1 } else { 0 },
+                    });
+                    continue;
+                }
+            }
+        }
+        deferred_selected.push(entry);
+    }
+    for entry in deferred_selected {
+        let uid = entry.uid.trim();
+        let name = entry.display_name.trim().trim_start_matches('@').trim();
+        if uid.is_empty() || name.is_empty() {
+            continue;
+        }
+        let tag = format!("@{name}");
+        if let Some((start, end)) = find_unoccupied_mention_span(clean_text, &tag, &occupied) {
+            occupied.push((start, end));
+            let pos = clean_text[..start].encode_utf16().count();
+            let len = clean_text[start..end].encode_utf16().count();
+            raw.push(OutgoingMention {
+                pos,
+                uid: uid.to_string(),
+                len,
+                mention_type: if uid == MENTION_ALL_UID { 1 } else { 0 },
+            });
+        }
+    }
+
+    for (start, end) in find_all_unoccupied_at_all_spans(clean_text, &occupied) {
+        occupied.push((start, end));
+        let pos = clean_text[..start].encode_utf16().count();
+        let len = clean_text[start..end].encode_utf16().count();
+        raw.push(OutgoingMention {
+            pos,
+            uid: MENTION_ALL_UID.to_string(),
+            len,
+            mention_type: 1,
+        });
+    }
+
+    let mut sorted_members: Vec<&SidebarMember> = members
+        .iter()
+        .filter(|m| !m.id.trim().is_empty() && !m.name.trim().is_empty())
+        .collect();
+    sorted_members.sort_by_key(|m| std::cmp::Reverse(m.name.trim().len()));
+    for member in sorted_members {
+        let name = member.name.trim().trim_start_matches('@').trim();
+        if name.is_empty() {
+            continue;
+        }
+        let tag = format!("@{name}");
+        while let Some((start, end)) = find_unoccupied_mention_span(clean_text, &tag, &occupied) {
+            occupied.push((start, end));
+            let pos = clean_text[..start].encode_utf16().count();
+            let len = clean_text[start..end].encode_utf16().count();
+            let uid = member.id.trim().to_string();
+            let mention_type = if uid == MENTION_ALL_UID { 1 } else { 0 };
+            raw.push(OutgoingMention {
+                pos,
+                uid,
+                len,
+                mention_type,
+            });
+        }
+    }
+
+    filter_valid_outgoing_mentions(clean_text, &raw)
+}
+
+/// Return `true` when `text` already contains an exact boundary-delimited `@name` mention.
+pub fn has_exact_mention_tag(text: &str, name: &str) -> bool {
+    let clean = name.trim().trim_start_matches('@').trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let tag = format!("@{clean}");
+    find_unoccupied_mention_span(text, &tag, &[]).is_some()
+}
+
+fn mentions_slice_at_tokens(text: &str, mentions: &[OutgoingMention]) -> bool {
+    let valid = filter_valid_outgoing_mentions(text, mentions);
+    if valid.len() != mentions.len() || valid.is_empty() {
+        return false;
+    }
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    valid.iter().all(|m| {
+        utf16
+            .get(m.pos..m.pos + m.len)
+            .and_then(|slice| String::from_utf16(slice).ok())
+            .is_some_and(|tok| tok.starts_with('@') && tok.len() >= 2)
+    })
+}
+
+fn realign_outgoing_mentions(
+    src_text: &str,
+    dst_text: &str,
+    mentions: &[OutgoingMention],
+) -> Vec<OutgoingMention> {
+    if mentions.is_empty() || dst_text.is_empty() {
+        return Vec::new();
+    }
+    if src_text == dst_text {
+        return filter_valid_outgoing_mentions(dst_text, mentions);
+    }
+    let src_valid = filter_valid_outgoing_mentions(src_text, mentions);
+    if src_valid.is_empty() {
+        return if mentions_slice_at_tokens(dst_text, mentions) {
+            filter_valid_outgoing_mentions(dst_text, mentions)
+        } else {
+            Vec::new()
+        };
+    }
+    let src_utf16: Vec<u16> = src_text.encode_utf16().collect();
+    let mut occupied: Vec<(usize, usize)> = Vec::new();
+    let mut aligned: Vec<OutgoingMention> = Vec::with_capacity(src_valid.len());
+    for m in &src_valid {
+        let Some(slice) = src_utf16.get(m.pos..m.pos + m.len) else {
+            continue;
+        };
+        let Ok(tag_text) = String::from_utf16(slice) else {
+            continue;
+        };
+        if !tag_text.starts_with('@') {
+            continue;
+        }
+        if let Some((start, end)) = find_unoccupied_mention_span(dst_text, &tag_text, &occupied) {
+            occupied.push((start, end));
+            let pos = dst_text[..start].encode_utf16().count();
+            let len = dst_text[start..end].encode_utf16().count();
+            aligned.push(OutgoingMention {
+                pos,
+                uid: m.uid.clone(),
+                len,
+                mention_type: if m.uid == MENTION_ALL_UID { 1 } else { 0 },
+            });
+        }
+    }
+    filter_valid_outgoing_mentions(dst_text, &aligned)
+}
+
+/// Strip markdown RTF markers first so mention UTF-16 offsets align with the wire `message` body.
+pub fn resolve_outgoing_mentions_for_raw_text(
+    raw_text: &str,
+    selected: &[ComposerMention],
+    members: &[SidebarMember],
+) -> Vec<OutgoingMention> {
+    resolve_outgoing_mentions_for_raw_text_with_effect(raw_text, None, selected, members)
+}
+
+/// Strip markdown RTF markers using the same optional [`TextEffect`] as the wire sender so
+/// styled messages never drop valid mentions when formatting markers change text length.
+pub fn resolve_outgoing_mentions_for_raw_text_with_effect(
+    raw_text: &str,
+    text_effect: Option<&TextEffect>,
+    selected: &[ComposerMention],
+    members: &[SidebarMember],
+) -> Vec<OutgoingMention> {
+    let (clean_text, _) = extract_zalo_rtf_text_properties_with_effect(raw_text, text_effect);
+    resolve_outgoing_mentions(&clean_text, selected, members)
+}
+
+/// Reconstruct [`ComposerMention`] identities from an outgoing mention list so failed sends
+/// can restore selected UIDs (including duplicate display names) for retry.
+pub fn composer_mentions_from_outgoing(
+    raw_text: &str,
+    text_effect: Option<&TextEffect>,
+    mentions: &[OutgoingMention],
+) -> Vec<ComposerMention> {
+    if mentions.is_empty() {
+        return Vec::new();
+    }
+    let (clean_text, _) = extract_zalo_rtf_text_properties_with_effect(raw_text, text_effect);
+    let source_text = if mentions_slice_at_tokens(&clean_text, mentions) {
+        clean_text.as_str()
+    } else if mentions_slice_at_tokens(raw_text, mentions) {
+        raw_text
+    } else {
+        clean_text.as_str()
+    };
+    let valid = filter_valid_outgoing_mentions(source_text, mentions);
+    let raw_aligned = if source_text != raw_text && mentions_slice_at_tokens(source_text, &valid) {
+        realign_outgoing_mentions(source_text, raw_text, &valid)
+    } else {
+        valid
+    };
+    let utf16: Vec<u16> = raw_text.encode_utf16().collect();
+    let mut out = Vec::with_capacity(raw_aligned.len());
+    for m in raw_aligned {
+        let Some(slice) = utf16.get(m.pos..m.pos + m.len) else {
+            continue;
+        };
+        let Ok(raw_tag) = String::from_utf16(slice) else {
+            continue;
+        };
+        let name = raw_tag.trim().trim_start_matches('@').trim();
+        if !name.is_empty() {
+            let char_start = utf16
+                .get(..m.pos)
+                .and_then(|prefix| String::from_utf16(prefix).ok())
+                .map(|prefix_str| prefix_str.chars().count());
+            out.push(ComposerMention {
+                uid: m.uid,
+                display_name: name.to_string(),
+                char_start,
+            });
+        }
+    }
+    out
+}
+
+/// Serialize valid outgoing mentions to the JSON string expected by Zalo's `mentionInfo` field.
+pub fn outgoing_mentions_to_wire_json(
+    clean_text: &str,
+    mentions: &[OutgoingMention],
+) -> Option<String> {
+    let valid = filter_valid_outgoing_mentions(clean_text, mentions);
+    if valid.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&valid).ok()
+}
+
+/// Align outgoing mentions onto the unstripped group-link `msg` caption and serialize `mentionInfo`.
+pub fn build_group_link_mention_info(msg_str: &str, mentions: &[OutgoingMention]) -> String {
+    if mentions.is_empty() {
+        return "[]".to_string();
+    }
+    let (rtf_clean, _) = extract_zalo_rtf_text_properties(msg_str);
+    let aligned = if rtf_clean != msg_str && mentions_slice_at_tokens(&rtf_clean, mentions) {
+        realign_outgoing_mentions(&rtf_clean, msg_str, mentions)
+    } else {
+        filter_valid_outgoing_mentions(msg_str, mentions)
+    };
+    outgoing_mentions_to_wire_json(msg_str, &aligned).unwrap_or_else(|| "[]".to_string())
+}
+
+/// Attach outgoing mention metadata to an optimistic local `ChatMessage` for immediate highlight/profile lookup.
+pub fn apply_outgoing_mentions_to_message(
+    msg: &mut ChatMessage,
+    raw_text: &str,
+    mentions: &[OutgoingMention],
+) {
+    if mentions.is_empty() {
+        return;
+    }
+    let (wire_clean, _) =
+        extract_zalo_rtf_text_properties_with_effect(raw_text, msg.text_effect.as_ref());
+    let display_mentions = if wire_clean != msg.text && mentions_slice_at_tokens(&wire_clean, mentions)
+    {
+        realign_outgoing_mentions(&wire_clean, &msg.text, mentions)
+    } else {
+        filter_valid_outgoing_mentions(&msg.text, mentions)
+    };
+    if display_mentions.is_empty() {
+        return;
+    }
+    if let Ok(val) = serde_json::to_value(&display_mentions) {
+        msg.wire_ref.fields.insert("mentions".into(), val);
+    }
+    let utf16: Vec<u16> = msg.text.encode_utf16().collect();
+    for m in &display_mentions {
+        if m.uid == MENTION_ALL_UID {
+            continue;
+        }
+        if let Some(slice) = utf16.get(m.pos..m.pos + m.len) {
+            if let Ok(raw_tag) = String::from_utf16(slice) {
+                let name = raw_tag.trim().trim_start_matches('@').trim();
+                if !name.is_empty() {
+                    msg.resolved_mention_uids
+                        .insert(name.to_string(), m.uid.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Build the group endpoint path (`/api/group/mention` vs `/api/group/sendmsg`) and plaintext params body.
+pub fn build_group_text_payload(
+    grid: &str,
+    text: &str,
+    now: u64,
+    imei: &str,
+    mentions: &[OutgoingMention],
+) -> (&'static str, Value) {
+    build_group_text_payload_with_effect(grid, text, now, imei, mentions, None)
+}
+
+/// Build the group endpoint path and body with optional [`TextEffect`] and `@mention` metadata.
+pub fn build_group_text_payload_with_effect(
+    grid: &str,
+    text: &str,
+    now: u64,
+    imei: &str,
+    mentions: &[OutgoingMention],
+    text_effect: Option<&TextEffect>,
+) -> (&'static str, Value) {
+    let clean_grid = canonical_group_id(grid);
+    let (clean_text, text_props_opt) =
+        extract_zalo_rtf_text_properties_with_effect(text, text_effect);
+    let aligned_mentions = if text_effect.is_some()
+        && !mentions.is_empty()
+        && !mentions_slice_at_tokens(&clean_text, mentions)
+    {
+        let (plain_clean, _) = extract_zalo_rtf_text_properties(text);
+        if plain_clean != clean_text && mentions_slice_at_tokens(&plain_clean, mentions) {
+            realign_outgoing_mentions(&plain_clean, &clean_text, mentions)
+        } else {
+            mentions.to_vec()
+        }
+    } else {
+        mentions.to_vec()
+    };
+    let mention_info = outgoing_mentions_to_wire_json(&clean_text, &aligned_mentions);
+    let mut body = obj(&[
+        ("grid", json!(clean_grid)),
+        ("message", json!(clean_text)),
+        ("clientId", json!(now)),
+        ("imei", json!(imei)),
+        ("visibility", json!(0)),
+    ]);
+    let endpoint = if let Some(mi) = mention_info {
+        if let Some(map) = body.as_object_mut() {
+            map.insert("mentionInfo".into(), json!(mi));
+            map.insert("ttl".into(), json!(0));
+        }
+        "/api/group/mention"
+    } else {
+        "/api/group/sendmsg"
+    };
+    if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
+        map.insert("textProperties".into(), json!(tp));
+    }
+    (endpoint, body)
+}
+
 /// Send a group text message: `POST {domains.group}/api/group/sendmsg?{common}`
 pub async fn send_group_message(s: &Session, grid: &str, text: &str) -> Result<Value> {
-    send_group_message_with_client_id(s, grid, text, next_client_message_id()).await
+    send_group_message_with_mentions_and_client_id(
+        s,
+        grid,
+        text,
+        &[],
+        next_client_message_id(),
+    )
+    .await
+}
+
+/// Send a group text message with structured `@mention` metadata (`POST /api/group/mention`).
+pub async fn send_group_message_with_mentions(
+    s: &Session,
+    grid: &str,
+    text: &str,
+    mentions: &[OutgoingMention],
+) -> Result<Value> {
+    send_group_message_with_mentions_and_client_id(
+        s,
+        grid,
+        text,
+        mentions,
+        next_client_message_id(),
+    )
+    .await
 }
 
 /// Preserve the request client ID for reconciliation with a later server echo.
@@ -3459,41 +4299,36 @@ pub(crate) async fn send_group_message_with_client_id(
     text: &str,
     now: u64,
 ) -> Result<Value> {
-    send_group_message_with_client_id_and_effect(s, grid, text, now, None).await
+    send_group_message_with_mentions_client_id_and_effect(s, grid, text, &[], now, None).await
 }
 
-/// Send a group text message with an explicit client ID and optional [`TextEffect`].
-pub(crate) async fn send_group_message_with_client_id_and_effect(
+/// Send a group text message with optional `@mention` metadata while preserving `clientId`.
+pub(crate) async fn send_group_message_with_mentions_and_client_id(
     s: &Session,
     grid: &str,
     text: &str,
+    mentions: &[OutgoingMention],
+    now: u64,
+) -> Result<Value> {
+    send_group_message_with_mentions_client_id_and_effect(s, grid, text, mentions, now, None).await
+}
+
+/// Send a group text message with optional `@mention` metadata and [`TextEffect`] while preserving `clientId`.
+pub(crate) async fn send_group_message_with_mentions_client_id_and_effect(
+    s: &Session,
+    grid: &str,
+    text: &str,
+    mentions: &[OutgoingMention],
     now: u64,
     text_effect: Option<&TextEffect>,
 ) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let clean_grid = grid
-        .trim_start_matches("group_")
-        .trim_start_matches('g')
-        .trim_start_matches('G');
-    let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties_with_effect(text, text_effect);
-    let mut body = obj(&[
-        ("grid", json!(clean_grid)),
-        ("message", json!(clean_text)),
-        ("clientId", json!(now)),
-        ("imei", json!(s.imei)),
-        ("visibility", json!(0)),
-    ]);
-    if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
-        map.insert("textProperties".into(), json!(tp));
-    }
+    let (endpoint, body) =
+        build_group_text_payload_with_effect(grid, text, now, &s.imei, mentions, text_effect);
     let params = s.encoded_params(&body)?;
-    let url = format!(
-        "{}/api/group/sendmsg?{}",
-        s.domains.group,
-        s.common_params()
-    );
+    let url = format!("{}{}?{}", s.domains.group, endpoint, s.common_params());
     let form = format!("params={params}");
     let resp = s.post_form(&url, form).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -3507,6 +4342,16 @@ pub(crate) async fn send_group_message_with_client_id_and_effect(
         }
     }
     Ok(resp)
+}
+
+/// Return `true` when `s` is a bare formatted byte size such as `"12.1 KB"` or `"1.4 MB"`.
+fn is_formatted_file_size_label(s: &str) -> bool {
+    let Some((num, unit)) = s.trim().split_once(' ') else {
+        return false;
+    };
+    matches!(unit, "B" | "KB" | "MB" | "GB" | "TB" | "KiB" | "MiB" | "GiB")
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
 /// Format a byte count into a human-readable size string (e.g. `"1.4 MB"`, `"320 KB"`).
@@ -3567,6 +4412,133 @@ pub fn read_file_chunk(
     }
     buf.truncate(total);
     Ok(total)
+}
+
+/// Maximum parallel chunk uploads for multi-chunk Zalo photo/file uploads.
+/// Chunks `1..total_chunks` upload concurrently; the final chunk `total_chunks`
+/// runs last so the server assembles the complete file deterministically.
+pub const UPLOAD_CHUNK_CONCURRENCY: usize = 4;
+
+fn read_file_chunk_at(
+    path: &std::path::Path,
+    offset: u64,
+    max_len: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Seek;
+    let mut file = std::fs::File::open(path)?;
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    let _ = read_file_chunk(&mut file, &mut buf, max_len)?;
+    Ok(buf)
+}
+
+#[derive(Clone)]
+struct ChunkUploadSpec {
+    file_host: String,
+    upload_ep: String,
+    target_type: u8,
+    clean_target: String,
+    is_group: bool,
+    file_path: std::path::PathBuf,
+    file_name: String,
+    mime: String,
+    client_id: u64,
+    total_size: u64,
+    chunk_size: usize,
+    total_chunks: u64,
+    check_error_code: bool,
+}
+
+async fn upload_single_chunk(
+    s: &Session,
+    spec: &ChunkUploadSpec,
+    chunk_id: u64,
+) -> Result<Value> {
+    let offset = (chunk_id.saturating_sub(1)) * spec.chunk_size as u64;
+    let path_owned = spec.file_path.clone();
+    let chunk_size = spec.chunk_size;
+    let total_chunks = spec.total_chunks;
+    let chunk_buf = tokio::task::spawn_blocking(move || {
+        read_file_chunk_at(&path_owned, offset, chunk_size)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("đọc phần {chunk_id}/{total_chunks} thất bại: {e}"))??;
+    if chunk_buf.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("totalChunk".into(), json!(spec.total_chunks));
+    m.insert("fileName".into(), json!(&spec.file_name));
+    m.insert("clientId".into(), json!(spec.client_id));
+    m.insert("totalSize".into(), json!(spec.total_size));
+    m.insert("imei".into(), json!(s.imei));
+    m.insert("isE2EE".into(), json!(0));
+    m.insert("jxl".into(), json!(0));
+    m.insert("chunkId".into(), json!(chunk_id));
+    if spec.is_group {
+        m.insert("grid".into(), json!(&spec.clean_target));
+    } else {
+        m.insert("toid".into(), json!(&spec.clean_target));
+    }
+    let params = s.encoded_params(&Value::Object(m))?;
+    let url = format!(
+        "{}{}?{}&params={params}&type={}",
+        spec.file_host,
+        spec.upload_ep,
+        s.common_params(),
+        spec.target_type
+    );
+    let up_raw = s
+        .post_multipart(&url, "chunkContent", &spec.file_name, &spec.mime, &chunk_buf)
+        .await
+        .map_err(|e| anyhow::anyhow!("tải lên phần {chunk_id}/{total_chunks} thất bại: {e}"))?;
+    let dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
+    if spec.check_error_code {
+        if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = dec
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                return Err(crate::session::SessionError::new(code, msg).into());
+            }
+        }
+    }
+    Ok(dec)
+}
+
+async fn upload_chunks_concurrently(s: &Session, spec: &ChunkUploadSpec) -> Result<Value> {
+    if spec.total_chunks > 1 {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(UPLOAD_CHUNK_CONCURRENCY));
+        let mut set = tokio::task::JoinSet::new();
+        for chunk_id in 1..spec.total_chunks {
+            let permit = sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow::anyhow!("upload semaphore closed"))?;
+            let s_cl = s.clone();
+            let spec_cl = spec.clone();
+            set.spawn(async move {
+                let _permit = permit;
+                upload_single_chunk(&s_cl, &spec_cl, chunk_id).await
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    set.abort_all();
+                    return Err(e);
+                }
+                Err(e) => {
+                    set.abort_all();
+                    return Err(anyhow::anyhow!("upload task failed: {e}"));
+                }
+            }
+        }
+    }
+    upload_single_chunk(s, spec, spec.total_chunks).await
 }
 
 /// How long `send_attachment` waits for the `file_done` control event of an async file upload.
@@ -4224,8 +5196,7 @@ pub async fn send_attachment_in_layout(
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let mut upload_file = std::fs::File::open(file_path)?;
-    let total_size = upload_file.metadata()?.len();
+    let total_size = std::fs::metadata(file_path)?.len();
     if total_size == 0 {
         anyhow::bail!("Tập tin rỗng (0 byte)");
     }
@@ -4279,37 +5250,22 @@ pub async fn send_attachment_in_layout(
             "/api/message/photo_original/upload"
         };
 
-        let mut last_up_dec = Value::Null;
-        let mut chunk_buf = Vec::new();
-        for chunk_id in 1..=total_chunks {
-            let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
-            if read_len == 0 {
-                break;
-            }
-            let mut m = serde_json::Map::new();
-            m.insert("totalChunk".into(), json!(total_chunks));
-            m.insert("fileName".into(), json!(file_name));
-            m.insert("clientId".into(), json!(client_id));
-            m.insert("totalSize".into(), json!(total_size));
-            m.insert("imei".into(), json!(s.imei));
-            m.insert("isE2EE".into(), json!(0));
-            m.insert("jxl".into(), json!(0));
-            m.insert("chunkId".into(), json!(chunk_id));
-            if is_group {
-                m.insert("grid".into(), json!(clean_target));
-            } else {
-                m.insert("toid".into(), json!(clean_target));
-            }
-            let params = s.encoded_params(&Value::Object(m))?;
-            let url = format!(
-                "{file_host}{upload_ep}?{}&params={params}&type={target_type}",
-                s.common_params()
-            );
-            let up_raw = s
-                .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
-                .await?;
-            last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
-        }
+        let photo_spec = ChunkUploadSpec {
+            file_host: file_host.to_string(),
+            upload_ep: upload_ep.to_string(),
+            target_type,
+            clean_target: clean_target.to_string(),
+            is_group,
+            file_path: file_path.to_path_buf(),
+            file_name: file_name.clone(),
+            mime: mime.to_string(),
+            client_id,
+            total_size,
+            chunk_size,
+            total_chunks,
+            check_error_code: false,
+        };
+        let last_up_dec = upload_chunks_concurrently(s, &photo_spec).await?;
 
         let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
         let photo_id = pick_str(data_node, &["photoId", "clientFileId"]);
@@ -4509,53 +5465,33 @@ pub async fn send_attachment_in_layout(
         "txt" | "md" | "log" => "text/plain",
         _ => "application/octet-stream",
     };
-    let checksum = md5_hex_file(file_path)?;
+    let md5_path = file_path.to_path_buf();
+    let md5_task = tokio::task::spawn_blocking(move || md5_hex_file(&md5_path));
     let upload_ep = if is_group {
         "/api/group/asyncfile/upload"
     } else {
         "/api/message/asyncfile/upload"
     };
 
-    let mut last_up_dec = Value::Null;
-    let mut chunk_buf = Vec::new();
-    for chunk_id in 1..=total_chunks {
-        let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
-        if read_len == 0 {
-            break;
-        }
-        let mut m = serde_json::Map::new();
-        m.insert("totalChunk".into(), json!(total_chunks));
-        m.insert("fileName".into(), json!(file_name));
-        m.insert("clientId".into(), json!(client_id));
-        m.insert("totalSize".into(), json!(total_size));
-        m.insert("imei".into(), json!(s.imei));
-        m.insert("isE2EE".into(), json!(0));
-        m.insert("chunkId".into(), json!(chunk_id));
-        if is_group {
-            m.insert("grid".into(), json!(clean_target));
-        } else {
-            m.insert("toid".into(), json!(clean_target));
-        }
-        let params = s.encoded_params(&Value::Object(m))?;
-        let url = format!(
-            "{file_host}{upload_ep}?{}&params={params}&type={target_type}",
-            s.common_params()
-        );
-        let up_raw = s
-            .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
-            .await
-            .map_err(|e| anyhow::anyhow!("tải lên phần {chunk_id}/{total_chunks} thất bại: {e}"))?;
-        last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
-        if let Some(code) = last_up_dec.get("error_code").and_then(Value::as_i64) {
-            if code != 0 {
-                let msg = last_up_dec
-                    .get("error_message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                return Err(crate::session::SessionError::new(code, msg).into());
-            }
-        }
-    }
+    let file_spec = ChunkUploadSpec {
+        file_host: file_host.to_string(),
+        upload_ep: upload_ep.to_string(),
+        target_type,
+        clean_target: clean_target.to_string(),
+        is_group,
+        file_path: file_path.to_path_buf(),
+        file_name: file_name.clone(),
+        mime: mime.to_string(),
+        client_id,
+        total_size,
+        chunk_size,
+        total_chunks,
+        check_error_code: true,
+    };
+    let last_up_dec = upload_chunks_concurrently(s, &file_spec).await?;
+    let checksum = md5_task
+        .await
+        .map_err(|e| anyhow::anyhow!("tính MD5 tập tin thất bại: {e}"))??;
 
     let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
     let file_id = pick_str(data_node, &["fileId", "clientFileId"]).filter(|id| id != "-1");
@@ -5350,12 +6286,28 @@ fn extract_meta_attr(tag: &str, attr_name: &str) -> Option<String> {
 
 /// Scrape OpenGraph / Twitter Card / HTML `<meta>` tags directly from a webpage URL.
 pub async fn scrape_opengraph_metadata(url: &str, proxy_url: Option<&str>) -> Option<LinkMetadata> {
-    let client = crate::session::proxied_client_builder(proxy_url)
-        .ok()?
-        .timeout(std::time::Duration::from_millis(3800))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .ok()?;
+    static OG_CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    let owned_client;
+    let client = if proxy_url.is_none() {
+        OG_CLIENT
+            .get_or_init(|| {
+                crate::session::proxied_client_builder(None)
+                    .ok()?
+                    .timeout(std::time::Duration::from_millis(3800))
+                    .redirect(reqwest::redirect::Policy::limited(5))
+                    .build()
+                    .ok()
+            })
+            .as_ref()?
+    } else {
+        owned_client = crate::session::proxied_client_builder(proxy_url)
+            .ok()?
+            .timeout(std::time::Duration::from_millis(3800))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .ok()?;
+        &owned_client
+    };
     let resp = client
         .get(url)
         .header(
@@ -5560,6 +6512,19 @@ pub async fn send_link_message_with_client_id(
     is_group: bool,
     now: u64,
 ) -> Result<Value> {
+    send_link_message_with_mentions_and_client_id(s, to_id, text, meta, is_group, &[], now).await
+}
+
+/// Send a rich link message with optional group `@mention` metadata while preserving `clientId`.
+pub(crate) async fn send_link_message_with_mentions_and_client_id(
+    s: &Session,
+    to_id: &str,
+    text: &str,
+    meta: &LinkMetadata,
+    is_group: bool,
+    mentions: &[OutgoingMention],
+    now: u64,
+) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -5585,10 +6550,8 @@ pub async fn send_link_message_with_client_id(
 
     let res: Result<Value> = async {
         if is_group {
-            let clean_grid = to_id
-                .trim_start_matches("group_")
-                .trim_start_matches('g')
-                .trim_start_matches('G');
+            let clean_grid = canonical_group_id(to_id);
+            let mention_info = build_group_link_mention_info(msg_str, mentions);
             let body = obj(&[
                 ("grid", json!(clean_grid)),
                 ("msg", json!(msg_str)),
@@ -5600,7 +6563,7 @@ pub async fn send_link_message_with_client_id(
                 ("type", json!(0)),
                 ("media", json!(media_json)),
                 ("clientId", json!(now)),
-                ("mentionInfo", json!("[]")),
+                ("mentionInfo", json!(mention_info)),
                 ("language", json!("vi")),
                 ("ttl", json!(0)),
                 ("imei", json!(s.imei)),
@@ -5673,7 +6636,14 @@ pub async fn send_link_message_with_client_id(
                 format!("{msg_str}\n{}", meta.url)
             };
             if is_group {
-                send_group_message_with_client_id(s, to_id, &fallback_text, now).await
+                send_group_message_with_mentions_and_client_id(
+                    s,
+                    to_id,
+                    &fallback_text,
+                    mentions,
+                    now,
+                )
+                .await
             } else {
                 send_message_with_client_id(s, to_id, &fallback_text, now).await
             }
@@ -7226,6 +8196,20 @@ pub(crate) async fn send_quote_message_with_client_id(
     is_group: bool,
     now: u64,
 ) -> Result<Value> {
+    send_quote_message_with_mentions_and_client_id(s, to_id, text, quoted, is_group, &[], now)
+        .await
+}
+
+/// Send a quote reply with optional group `@mention` metadata while preserving `clientId`.
+pub(crate) async fn send_quote_message_with_mentions_and_client_id(
+    s: &Session,
+    to_id: &str,
+    text: &str,
+    quoted: &ChatMessage,
+    is_group: bool,
+    mentions: &[OutgoingMention],
+    now: u64,
+) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -7261,10 +8245,7 @@ pub(crate) async fn send_quote_message_with_client_id(
             anyhow::bail!("quoted message has no server id");
         }
         if is_group {
-            let clean_grid = to_id
-                .trim_start_matches("group_")
-                .trim_start_matches('g')
-                .trim_start_matches('G');
+            let clean_grid = canonical_group_id(to_id);
             let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties(text);
             let mut body = obj(&[
                 ("grid", json!(clean_grid)),
@@ -7282,6 +8263,12 @@ pub(crate) async fn send_quote_message_with_client_id(
                 ("imei", json!(s.imei)),
                 ("zsource", json!(101)),
             ]);
+            if let (Some(mi), Some(map)) = (
+                outgoing_mentions_to_wire_json(&clean_text, mentions),
+                body.as_object_mut(),
+            ) {
+                map.insert("mentionInfo".into(), json!(mi));
+            }
             if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
                 map.insert("textProperties".into(), json!(tp));
             }
@@ -7355,7 +8342,7 @@ pub(crate) async fn send_quote_message_with_client_id(
                 &format!("quote failed, sending without reply link: {err}"),
             );
             if is_group {
-                send_group_message_with_client_id(s, to_id, text, now).await
+                send_group_message_with_mentions_and_client_id(s, to_id, text, mentions, now).await
             } else {
                 send_message_with_client_id(s, to_id, text, now).await
             }
@@ -7558,23 +8545,102 @@ pub fn icon_to_emoji(icon: &str) -> &'static str {
     }
 }
 
-/// Replace Zalo `/-code` emoticon tokens in message text with emoji for display
-/// (e.g. the quick "like" button sends the text `/-strong`). Only whole whitespace-separated
-/// tokens with a known code are replaced; unknown codes and all other text stay as typed.
+/// Replace Zalo classic emoticon tokens (`/-strong`, `:B`, `:D`, `:)`, etc.) in message text
+/// with Unicode emoji for display. Only whole whitespace-separated tokens with a known code are
+/// replaced; URLs, timestamps, code blocks, and unknown codes stay verbatim.
+///
+/// Each emoji follows the meaning of Zalo's own icon for the code. Codes whose icon has no
+/// Unicode equivalent (`:v`, `:3`, `:+`, `;-/`, `:-dig`) are left out so they stay as text.
 pub fn text_emoticons_to_emoji(text: &str) -> std::borrow::Cow<'_, str> {
     fn emoji_for(token: &str) -> Option<&'static str> {
-        Some(match token {
+        if token.len() < 2 || token.len() > 12 || !token.is_ascii() {
+            return None;
+        }
+        let lower = token.to_ascii_lowercase();
+        Some(match lower.as_str() {
             "/-strong" => "👍",
-            "/-weak" => "👎",
+            "/-weak" | "/-bad" => "👎",
             "/-heart" => "❤️",
             "/-break" => "💔",
             "/-ok" => "👌",
-            "/-v" => "✌️",
+            "/-v" | "/-jj" => "✌️",
             "/-rose" => "🌹",
+            "/-fade" => "🥀",
+            "/-showlove" => "🥰",
+            "/-beer" => "🍺",
+            "/-coffee" => "☕",
+            "/-bd" => "🔪",
+            "/-cake" => "🎂",
+            "/-bome" => "💣",
+            "/-shit" => "💩",
+            "/-li" => "⚡",
+            "/-thanks" | "_()_" => "🙏",
+            "/-punch" => "👊",
+            "/-share" => "🤝",
+            "/-no" => "🙅",
+            "/-loveu" => "🤟",
+            "/-flag" => "🇻🇳",
+            ":)" => "🙂",
+            ":))" | ":')" => "😂",
+            ":d" => "😀",
+            ":>" => "😆",
+            ":-*" => "😘",
+            ":*" => "😙",
+            ":b" => "😍",
+            ";d" | ";?" => "🤔",
+            ";-d" => "😊",
+            ";-)" => "😉",
+            ":p" => "😛",
+            ";p" => "🤭",
+            ":$" => "😳",
+            ":~" => "😟",
+            ":o" => "😮",
+            ":-o" => "🥱",
+            ":(" => "🙁",
+            ":((" => "😭",
+            ":-((" => "😢",
+            ":-h" => "😠",
+            "--b" => "😓",
+            "x-)" => "😏",
+            "8-)" => "😎",
+            "b-)" => "😁",
+            ":q" | ";8" => "😫",
+            ";o" => "🙄",
+            ":|" => "😐",
+            ":-|" => "😰",
+            ";xx" => "😵",
+            ":--|" => "😔",
+            ";g" => "😋",
+            ":;" => "😎🚬",
+            ":z" => "😴",
+            ":l" => "😒",
+            "p-(" | "8*" => "🥺",
+            ":-bye" => "👋",
+            ":x" => "🤐",
+            "|-)" => "😪",
+            ":wipe" | "&-(" => "😅",
+            ":!" => "😱",
+            "8*)" => "🤩",
+            ":t" => "🤮",
+            ":handclap" => "👏",
+            ">-|" | ":-l" => "😤",
+            ":-f" => "😵‍💫",
+            ":-r" => "😖",
+            ";-x" => "🤫",
+            ";-s" => "😡",
+            ";!" => "😨",
+            ";-!" => "💀",
+            ";f" => "💪",
+            ";-a" => "😲",
+            ":-<" => "😞",
+            "$-)" => "🤑",
             _ => return None,
         })
     }
-    if !text.contains("/-") {
+    if !text
+        .bytes()
+        .any(|b| matches!(b, b':' | b';' | b'/' | b'-' | b'_' | b'8'))
+    {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
@@ -8580,12 +9646,15 @@ pub async fn get_groups(s: &Session) -> Result<Vec<Thread>> {
     if let Some(map) = data_node.get("gridVerMap").and_then(Value::as_object) {
         for (grid, _ver) in map {
             groups.push(Thread {
-                presentation: Default::default(),
+                presentation: SidebarPresentation {
+                    group_membership_active: true,
+                    ..Default::default()
+                },
                 unread: Default::default(),
                 id: grid.clone(),
                 name: format!("Nhóm {}", grid),
                 preview: String::new(),
-                time: crate::ui::clock(),
+                time: String::new(),
                 avatar: None,
                 is_group: true,
                 messages: Vec::new(),
@@ -9179,7 +10248,7 @@ pub async fn poll_new_messages(
     state: &mut PollState,
     threads: &mut Vec<Thread>,
 ) -> Result<()> {
-    poll_messages_and_previews(s, state, threads, true).await
+    poll_messages_and_previews(s, state, threads, true, true).await
 }
 
 pub(crate) async fn poll_gui_messages(
@@ -9187,7 +10256,15 @@ pub(crate) async fn poll_gui_messages(
     state: &mut PollState,
     threads: &mut Vec<Thread>,
 ) -> Result<()> {
-    poll_messages_and_previews(s, state, threads, false).await
+    poll_messages_and_previews(s, state, threads, false, false).await
+}
+
+pub(crate) async fn poll_gui_login_messages(
+    s: &Session,
+    state: &mut PollState,
+    threads: &mut Vec<Thread>,
+) -> Result<()> {
+    poll_messages_and_previews(s, state, threads, true, false).await
 }
 
 async fn poll_messages_and_previews(
@@ -9195,6 +10272,7 @@ async fn poll_messages_and_previews(
     state: &mut PollState,
     threads: &mut Vec<Thread>,
     preload_group_history: bool,
+    persist_local: bool,
 ) -> Result<()> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
@@ -9270,8 +10348,11 @@ async fn poll_messages_and_previews(
     resolve_thread_names(s, threads).await;
     threads.retain(|t| !t.messages.is_empty() || !t.name.starts_with("Người dùng "));
     deduplicate_threads(threads, None);
-    if let Some(uin) = self_uin.as_deref() {
-        let _ = persist_account_threads_and_summary(uin, threads, false);
+    if persist_local {
+        if let Some(uin) = self_uin.as_deref() {
+            let _ = persist_account_threads_to_db(uin, threads, false);
+            save_threads_cache_for(uin, threads);
+        }
     }
     Ok(())
 }
@@ -10980,7 +12061,7 @@ pub(crate) fn parse_chat_message_for_account(
             let clean_cap = explicit_cap
                 .as_deref()
                 .map(str::trim)
-                .filter(|d| !d.is_empty() && !d.starts_with("http://") && !d.starts_with("https://"));
+                .filter(|d| !d.is_empty() && !d.starts_with("http://") && !d.starts_with("https://") && !is_formatted_file_size_label(d));
             if let Some(cap) = clean_cap {
                 content = format!("[Hình ảnh] {cap}");
             } else {
@@ -11393,7 +12474,14 @@ pub(crate) fn parse_chat_message_for_account(
         }
     }
 
-    let msg_kind = if is_poll_event {
+    let is_delete_event = crate::message_model::MessageKind::from_wire_name(&msg_type)
+        == crate::message_model::MessageKind::Delete;
+    let msg_kind = if is_delete_event {
+        crate::message_model::MessageKind::Delete
+    } else if is_poll_event
+        || msg_type == "chat.system"
+        || msg_type == "group.event"
+    {
         crate::message_model::MessageKind::System
     } else if sticker_meta.is_some() {
         crate::message_model::MessageKind::Sticker
@@ -11769,6 +12857,10 @@ pub fn merge_previews_for_account(
             let Some(parsed) = parse_chat_message_for_account(m_val, self_uin) else {
                 continue;
             };
+            // A delete event refers to other messages; it is not a message of the conversation.
+            if parsed.kind == crate::message_model::MessageKind::Delete {
+                continue;
+            }
 
             let Some((tid, thread_is_group)) = (if is_page {
                 pick_str(m_val, &["uidFrom", "fromUid", "fromId", "senderId"])
@@ -12378,6 +13470,22 @@ pub async fn get_user_online_status(s: &Session, uid: &str) -> Result<(bool, Str
     Ok((false, format!("Truy cập {days} ngày trước")))
 }
 
+/// Report active presence via HTTP `/api/social/profile/ping` (`cmd 11142`, `Zalo-26.11.12` `active(status)`).
+pub async fn send_profile_active_ping(s: &Session, status: u8) -> Result<Value> {
+    if s.login.is_none() || s.domains.profile.is_empty() {
+        return Ok(json!({}));
+    }
+    let body = obj(&[("status", json!(status)), ("imei", json!(s.imei))]);
+    let enc = s.encoded_params(&body)?;
+    let url = format!(
+        "{}/api/social/profile/ping?{}&params={enc}",
+        s.domains.profile.trim_end_matches('/'),
+        s.common_params()
+    );
+    let resp = s.get(&url).await?;
+    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+}
+
 /// Send a friend request to a target user (`/api/friend/sendreq`, cmd `11424`).
 pub async fn send_friend_request(s: &Session, to_id: &str, msg: &str) -> Result<Value> {
     if s.login.is_none() {
@@ -12637,6 +13745,111 @@ pub async fn vote_poll(
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
     let data = crate::poll::poll_response_data(&resp)?;
     Ok(crate::poll::parse_options(&data).unwrap_or_default())
+}
+
+/// Create a new group poll (`POST group_poll /api/poll/create`, cmd `12080`).
+pub async fn create_poll(
+    s: &Session,
+    group_id: &str,
+    input: &crate::poll::CreatePollInput,
+) -> Result<crate::poll::PollDetail> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    if input.question.trim().is_empty() {
+        anyhow::bail!("câu hỏi bình chọn không được để trống");
+    }
+    let non_empty_opts = input
+        .options
+        .iter()
+        .filter(|o| !o.trim().is_empty())
+        .count();
+    if non_empty_opts < 2 {
+        anyhow::bail!("cần ít nhất 2 phương án bình chọn");
+    }
+    let grid = board_grid(group_id, true);
+    let body = crate::poll::create_poll_params(&grid, input, &s.imei);
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/poll/create?{}", s.common_params());
+    let resp = s
+        .post_endpoint_form("group_poll", &path, format!("params={params}"))
+        .await?;
+    let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    crate::poll::parse_poll_detail(&resp)
+}
+
+/// Add a new option to an existing group poll and optionally vote for it
+/// (`GET group_poll /api/poll/option/add`, cmd `12083`).
+pub async fn add_poll_options(
+    s: &Session,
+    poll_id: &str,
+    content: &str,
+    voted_option_ids: &[i64],
+) -> Result<Vec<crate::poll::PollOption>> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("nội dung phương án không được để trống");
+    }
+    let body = crate::poll::add_poll_options_params(
+        poll_id,
+        &[(trimmed, true)],
+        voted_option_ids,
+        &s.imei,
+    );
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/poll/option/add?{}&params={params}", s.common_params());
+    let resp = s.get_endpoint("group_poll", &path).await?;
+    let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    let data = crate::poll::poll_response_data(&resp)?;
+    Ok(crate::poll::parse_options(&data).unwrap_or_default())
+}
+
+/// Lock (close) a group poll (`POST group_poll /api/poll/end`, cmd `12089`).
+pub async fn lock_poll(s: &Session, poll_id: &str) -> Result<()> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let body = crate::poll::lock_poll_params(poll_id, &s.imei);
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/poll/end?{}", s.common_params());
+    let resp = s
+        .post_endpoint_form("group_poll", &path, format!("params={params}"))
+        .await?;
+    let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    let code = resp.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+    if code != 0 {
+        let msg = resp
+            .get("error_message")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("không thể khóa bình chọn");
+        anyhow::bail!("mã lỗi {code}: {msg}");
+    }
+    Ok(())
+}
+
+/// List polls from a group's board (`GET groupboard-wpa /api/board/list`).
+pub async fn list_group_board_polls(
+    s: &Session,
+    group_id: &str,
+) -> Result<Vec<crate::poll::PollDetail>> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let grid = board_grid(group_id, true);
+    let body = crate::poll::list_group_board_polls_params(&grid, 20, &s.imei);
+    let params = s.encoded_params(&body)?;
+    let url = format!(
+        "{}/api/board/list?{}&params={params}",
+        crate::endpoints::GROUP_BOARD,
+        s.common_params()
+    );
+    let resp = s.get(&url).await?;
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    crate::poll::parse_board_polls(&dec)
 }
 
 /// Board topic type for a pinned chat message (`MSG_TOPIC` = 2 in Zalo's topic enum:
@@ -16416,6 +17629,640 @@ pub fn extract_archived_chat_status_controls(data_node: &Value) -> Vec<ArchivedC
         }
     }
     out
+}
+
+/// Member descriptor inside a Zalo `act_type == "group"` control event payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupEventMember {
+    pub id: String,
+    pub d_name: String,
+    pub avatar: String,
+}
+
+/// Real-time or polled group membership/metadata control event (`act_type == "group"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupControlEvent {
+    /// Canonical bare numeric group ID (normalized via [`canonical_group_id`]).
+    pub group_id: String,
+    /// Normalized lowercase action name (e.g. `"join"`, `"leave"`, `"remove_member"`, `"block_member"`, `"add_admin"`, `"remove_admin"`, `"update"`, `"update_avatar"`, `"new_link"`).
+    pub act: String,
+    pub sub_type: i64,
+    /// Actor user ID when reported by Zalo (`sourceId`); empty when absent or `"0"`.
+    pub source_id: String,
+    pub group_name: String,
+    pub update_members: Vec<GroupEventMember>,
+    /// Event timestamp in epoch milliseconds (`0` when absent).
+    pub ts_ms: i64,
+    /// Whether `extraData` carried a `featureId` key (self-initiated leave).
+    pub extra_has_feature_id: bool,
+    /// Whether `extraData` carried a `prjName` key (group disband when `featureId` is absent).
+    pub extra_has_prj_name: bool,
+}
+
+fn json_id_string(val: Option<&Value>) -> String {
+    let raw = match val {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    if raw == "0" {
+        String::new()
+    } else {
+        raw
+    }
+}
+
+/// Extract `act_type == "group"` control events from WebSocket (`cmd 601`/`602`/`603`)
+/// or `lp_control` payloads.
+pub fn extract_group_control_events(data_node: &Value) -> Vec<GroupControlEvent> {
+    let mut out = Vec::new();
+    for item in collect_control_items(data_node) {
+        let Some(c) = unwrap_control_content(item) else {
+            continue;
+        };
+        if c.get("act_type").and_then(Value::as_str) != Some("group") {
+            continue;
+        }
+        let act = c
+            .get("act")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if act.is_empty() || act == "join_reject" {
+            continue;
+        }
+        let d = match c.get("data") {
+            Some(raw) => {
+                let Some(parsed) = parse_json_object_or_str(raw) else {
+                    continue;
+                };
+                parsed
+            }
+            None => std::borrow::Cow::Borrowed(c.as_ref()),
+        };
+        let raw_gid = json_id_string(
+            d.get("groupId")
+                .or_else(|| d.get("group_id"))
+                .or_else(|| d.get("grid")),
+        );
+        let group_id = canonical_group_id(&raw_gid);
+        if group_id.is_empty() || group_id == "0" {
+            continue;
+        }
+        let sub_type = parse_json_i64(d.get("subType").or_else(|| d.get("sub_type"))).unwrap_or(0);
+        let source_id = json_id_string(d.get("sourceId").or_else(|| d.get("source_id")));
+        let group_name = d
+            .get("groupName")
+            .or_else(|| d.get("group_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let raw_ts = parse_json_i64(
+            d.get("time")
+                .or_else(|| d.get("ts"))
+                .or_else(|| d.get("createdTime")),
+        )
+        .or_else(|| {
+            parse_json_i64(
+                c.get("time")
+                    .or_else(|| item.get("time"))
+                    .or_else(|| item.get("ts")),
+            )
+        })
+        .unwrap_or(0);
+        let ts_ms = if raw_ts > 0 {
+            crate::clock::normalize_ts_ms(raw_ts)
+        } else {
+            0
+        };
+        let mut update_members = Vec::new();
+        if let Some(arr) = d
+            .get("updateMembers")
+            .or_else(|| d.get("update_members"))
+            .and_then(Value::as_array)
+        {
+            for m in arr {
+                let id = json_id_string(m.get("id").or_else(|| m.get("uid")));
+                let d_name = m
+                    .get("dName")
+                    .or_else(|| m.get("displayName"))
+                    .or_else(|| m.get("zaloName"))
+                    .or_else(|| m.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                let avatar = m
+                    .get("avatar")
+                    .or_else(|| m.get("avt"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                if !id.is_empty() || !d_name.is_empty() {
+                    update_members.push(GroupEventMember { id, d_name, avatar });
+                }
+            }
+        }
+        let extra = d
+            .get("extraData")
+            .or_else(|| d.get("extra_data"))
+            .or_else(|| c.get("extraData"))
+            .or_else(|| c.get("extra_data"))
+            .and_then(parse_json_object_or_str);
+        let extra_has_feature_id = extra
+            .as_ref()
+            .and_then(|e| e.get("featureId").or_else(|| e.get("feature_id")))
+            .is_some_and(|v| !v.is_null());
+        let extra_has_prj_name = extra
+            .as_ref()
+            .and_then(|e| e.get("prjName").or_else(|| e.get("prj_name")))
+            .is_some_and(|v| !v.is_null());
+        out.push(GroupControlEvent {
+            group_id,
+            act,
+            sub_type,
+            source_id,
+            group_name,
+            update_members,
+            ts_ms,
+            extra_has_feature_id,
+            extra_has_prj_name,
+        });
+    }
+    out
+}
+
+/// Returns `true` when `ev` represents a group disband event (`prjName` without `featureId`,
+/// or explicit `destroy`/`disband` action).
+pub fn is_group_disband_event(ev: &GroupControlEvent) -> bool {
+    matches!(ev.act.as_str(), "destroy" | "disband")
+        || (ev.act == "leave" && ev.extra_has_prj_name && !ev.extra_has_feature_id)
+}
+
+/// Classify whether `ev` causes the current user (`my_uid`) to exit the group and why (#422).
+pub fn classify_self_group_exit_reason(
+    ev: &GroupControlEvent,
+    my_uid: &str,
+) -> Option<GroupExitReason> {
+    if is_group_disband_event(ev) {
+        return Some(GroupExitReason::Disbanded);
+    }
+    if my_uid.is_empty() {
+        return None;
+    }
+    let targets_self = ev.update_members.iter().any(|m| m.id == my_uid)
+        || (ev.update_members.is_empty() && (ev.source_id == my_uid || ev.source_id.is_empty()));
+    if !targets_self {
+        return None;
+    }
+    match ev.act.as_str() {
+        "remove_member" => Some(GroupExitReason::Removed),
+        "block_member" => Some(GroupExitReason::Blocked),
+        "leave" => {
+            if ev.extra_has_feature_id {
+                Some(GroupExitReason::Left)
+            } else if !ev.source_id.is_empty() && ev.source_id != my_uid {
+                Some(GroupExitReason::Removed)
+            } else {
+                Some(GroupExitReason::Left)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Update `presentation.group_exit_reason` from a [`GroupControlEvent`] for `my_uid` (#422).
+///
+/// Clears `group_exit_reason` on self `join`, sets it on self exit, and prevents a replayed
+/// `Left` event from overwriting an active `Disbanded` state. Returns `true` if changed.
+pub fn apply_group_exit_reason_for_event(
+    presentation: &mut SidebarPresentation,
+    ev: &GroupControlEvent,
+    my_uid: &str,
+) -> bool {
+    if ev.act == "join" && !my_uid.is_empty() {
+        let self_joined = ev.update_members.iter().any(|m| m.id == my_uid)
+            || (ev.update_members.is_empty() && ev.source_id == my_uid);
+        if self_joined && presentation.group_exit_reason.is_some() {
+            presentation.group_exit_reason = None;
+            return true;
+        }
+        return false;
+    }
+    let Some(reason) = classify_self_group_exit_reason(ev, my_uid) else {
+        return false;
+    };
+    if presentation.group_exit_reason == Some(GroupExitReason::Disbanded)
+        && reason != GroupExitReason::Disbanded
+    {
+        return false;
+    }
+    if presentation.group_exit_reason == Some(reason) {
+        return false;
+    }
+    presentation.group_exit_reason = Some(reason);
+    true
+}
+
+/// Deterministic message ID for a [`GroupControlEvent`] so duplicate deliveries
+/// across WebSocket and `lp_control` collapse into one stored system notice.
+///
+/// Disband events hash only `group_id` + `"disband"` + timestamp (ignoring `source_id`
+/// and member list) so replayed disband notifications with a different `sourceId` still
+/// deduplicate to a single notice (#422).
+pub fn group_control_event_msg_id(ev: &GroupControlEvent) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    let mut feed = |s: &str| {
+        for &b in s.as_bytes() {
+            hash ^= u32::from(b);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0193);
+    };
+    let ts_part = if ev.ts_ms > 0 { ev.ts_ms } else { 0 };
+    if is_group_disband_event(ev) {
+        feed(&ev.group_id);
+        feed("disband");
+        return format!("sys_grp_disband_{ts_part}_{hash:08x}");
+    }
+    let mut member_keys: Vec<&str> = ev
+        .update_members
+        .iter()
+        .map(|m| {
+            if !m.id.is_empty() {
+                m.id.as_str()
+            } else {
+                m.d_name.as_str()
+            }
+        })
+        .collect();
+    member_keys.sort_unstable();
+    feed(&ev.group_id);
+    feed(&ev.act);
+    feed(&ev.source_id);
+    feed(&ev.group_name);
+    for key in member_keys {
+        feed(key);
+    }
+    format!("sys_grp_{}_{}_{:08x}", ev.act, ts_part, hash)
+}
+
+fn resolve_group_event_name(
+    uid: &str,
+    inline_name: &str,
+    my_uid: &str,
+    subject_case: bool,
+    member_names: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    if !my_uid.is_empty() && !uid.is_empty() && uid == my_uid {
+        return Some(if subject_case { "Bạn" } else { "bạn" }.to_string());
+    }
+    let trimmed_inline = inline_name.trim();
+    if !trimmed_inline.is_empty() && trimmed_inline != uid {
+        return Some(trimmed_inline.to_string());
+    }
+    if !uid.is_empty() {
+        if let Some(mapped) = member_names.get(uid) {
+            let trimmed = mapped.trim();
+            if !trimmed.is_empty() && trimmed != uid {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if !trimmed_inline.is_empty() && !trimmed_inline.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(trimmed_inline.to_string());
+    }
+    None
+}
+
+fn collect_unique_member_names(
+    members: &[GroupEventMember],
+    exclude_uid: Option<&str>,
+    my_uid: &str,
+    subject_case: bool,
+    member_names: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    let fallback = if subject_case {
+        "Một thành viên"
+    } else {
+        "một thành viên"
+    };
+    for m in members {
+        if exclude_uid.is_some_and(|ex| !ex.is_empty() && m.id == ex) {
+            continue;
+        }
+        let resolved =
+            resolve_group_event_name(&m.id, &m.d_name, my_uid, subject_case, member_names)
+                .unwrap_or_else(|| fallback.to_string());
+        if !names.contains(&resolved) {
+            names.push(resolved);
+        }
+    }
+    names
+}
+
+/// Format a [`GroupControlEvent`] into a localized Vietnamese system notice for the chat timeline.
+///
+/// Returns `None` for non-timeline control events (such as settings/board/join-request updates).
+pub fn format_group_control_event_notice(
+    ev: &GroupControlEvent,
+    my_uid: &str,
+    member_names: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let actor_inline = ev
+        .update_members
+        .iter()
+        .find(|m| !ev.source_id.is_empty() && m.id == ev.source_id)
+        .map(|m| m.d_name.as_str())
+        .unwrap_or("");
+    let actor = if ev.source_id.is_empty() {
+        None
+    } else {
+        resolve_group_event_name(&ev.source_id, actor_inline, my_uid, true, member_names)
+    };
+
+    match ev.act.as_str() {
+        "join" => {
+            let is_self_join = ev.source_id.is_empty()
+                || ev.update_members.is_empty()
+                || (ev.update_members.len() == 1 && ev.update_members[0].id == ev.source_id);
+            if is_self_join {
+                let mut names = collect_unique_member_names(
+                    &ev.update_members,
+                    None,
+                    my_uid,
+                    true,
+                    member_names,
+                );
+                if names.is_empty() {
+                    if let Some(a) = actor {
+                        names.push(a);
+                    }
+                }
+                if names.is_empty() {
+                    return None;
+                }
+                return Some(format!("{} đã tham gia nhóm.", names.join(", ")));
+            }
+            let mut obj_targets = collect_unique_member_names(
+                &ev.update_members,
+                Some(&ev.source_id),
+                my_uid,
+                false,
+                member_names,
+            );
+            if obj_targets.is_empty() {
+                obj_targets = collect_unique_member_names(
+                    &ev.update_members,
+                    None,
+                    my_uid,
+                    false,
+                    member_names,
+                );
+            }
+            if obj_targets.is_empty() {
+                return None;
+            }
+            if let Some(actor_name) = actor {
+                Some(format!(
+                    "{actor_name} đã thêm {} vào nhóm.",
+                    obj_targets.join(", ")
+                ))
+            } else {
+                let mut subj_targets = collect_unique_member_names(
+                    &ev.update_members,
+                    Some(&ev.source_id),
+                    my_uid,
+                    true,
+                    member_names,
+                );
+                if subj_targets.is_empty() {
+                    subj_targets = collect_unique_member_names(
+                        &ev.update_members,
+                        None,
+                        my_uid,
+                        true,
+                        member_names,
+                    );
+                }
+                Some(format!("{} đã được thêm vào nhóm.", subj_targets.join(", ")))
+            }
+        }
+        "leave" => {
+            if let Some(reason) = classify_self_group_exit_reason(ev, my_uid) {
+                return match reason {
+                    GroupExitReason::Disbanded => Some("Nhóm đã được giải tán.".to_string()),
+                    GroupExitReason::Left => Some("Bạn đã rời khỏi nhóm.".to_string()),
+                    GroupExitReason::Removed => {
+                        if let Some(actor_name) = actor {
+                            Some(format!("{actor_name} đã xóa bạn khỏi nhóm."))
+                        } else {
+                            Some("Bạn đã bị xóa khỏi nhóm.".to_string())
+                        }
+                    }
+                    GroupExitReason::Blocked => {
+                        if let Some(actor_name) = actor {
+                            Some(format!("{actor_name} đã chặn bạn khỏi nhóm."))
+                        } else {
+                            Some("Bạn đã bị chặn khỏi nhóm.".to_string())
+                        }
+                    }
+                };
+            }
+            let mut names = collect_unique_member_names(
+                &ev.update_members,
+                None,
+                my_uid,
+                true,
+                member_names,
+            );
+            if names.is_empty() {
+                if let Some(a) = actor {
+                    names.push(a);
+                }
+            }
+            if names.is_empty() {
+                return None;
+            }
+            Some(format!("{} đã rời khỏi nhóm.", names.join(", ")))
+        }
+        "destroy" | "disband" => Some("Nhóm đã được giải tán.".to_string()),
+        "remove_member" => {
+            let obj_targets = collect_unique_member_names(
+                &ev.update_members,
+                None,
+                my_uid,
+                false,
+                member_names,
+            );
+            if obj_targets.is_empty() {
+                return None;
+            }
+            if let Some(actor_name) = actor {
+                Some(format!(
+                    "{actor_name} đã xóa {} khỏi nhóm.",
+                    obj_targets.join(", ")
+                ))
+            } else {
+                let subj_targets = collect_unique_member_names(
+                    &ev.update_members,
+                    None,
+                    my_uid,
+                    true,
+                    member_names,
+                );
+                Some(format!("{} đã bị xóa khỏi nhóm.", subj_targets.join(", ")))
+            }
+        }
+        "block_member" => {
+            let obj_targets = collect_unique_member_names(
+                &ev.update_members,
+                None,
+                my_uid,
+                false,
+                member_names,
+            );
+            if obj_targets.is_empty() {
+                return None;
+            }
+            if let Some(actor_name) = actor {
+                Some(format!(
+                    "{actor_name} đã chặn {} khỏi nhóm.",
+                    obj_targets.join(", ")
+                ))
+            } else {
+                let subj_targets = collect_unique_member_names(
+                    &ev.update_members,
+                    None,
+                    my_uid,
+                    true,
+                    member_names,
+                );
+                Some(format!("{} đã bị chặn khỏi nhóm.", subj_targets.join(", ")))
+            }
+        }
+        "add_admin" => {
+            let obj_targets = collect_unique_member_names(
+                &ev.update_members,
+                None,
+                my_uid,
+                false,
+                member_names,
+            );
+            if obj_targets.is_empty() {
+                return None;
+            }
+            if let Some(actor_name) = actor {
+                Some(format!(
+                    "{actor_name} đã bổ nhiệm {} làm phó nhóm.",
+                    obj_targets.join(", ")
+                ))
+            } else {
+                let subj_targets = collect_unique_member_names(
+                    &ev.update_members,
+                    None,
+                    my_uid,
+                    true,
+                    member_names,
+                );
+                Some(format!("{} đã trở thành phó nhóm.", subj_targets.join(", ")))
+            }
+        }
+        "remove_admin" => {
+            let obj_targets = collect_unique_member_names(
+                &ev.update_members,
+                None,
+                my_uid,
+                false,
+                member_names,
+            );
+            if obj_targets.is_empty() {
+                return None;
+            }
+            if let Some(actor_name) = actor {
+                Some(format!(
+                    "{actor_name} đã gỡ quyền phó nhóm của {}.",
+                    obj_targets.join(", ")
+                ))
+            } else {
+                let subj_targets = collect_unique_member_names(
+                    &ev.update_members,
+                    None,
+                    my_uid,
+                    true,
+                    member_names,
+                );
+                Some(format!(
+                    "{} không còn là phó nhóm.",
+                    subj_targets.join(", ")
+                ))
+            }
+        }
+        "update" => {
+            if ev.group_name.is_empty() {
+                return None;
+            }
+            if let Some(actor_name) = actor {
+                Some(format!(
+                    "{actor_name} đã đổi tên nhóm thành \"{}\".",
+                    ev.group_name
+                ))
+            } else {
+                Some(format!(
+                    "Tên nhóm đã được đổi thành \"{}\".",
+                    ev.group_name
+                ))
+            }
+        }
+        "update_avatar" => {
+            if let Some(actor_name) = actor {
+                Some(format!("{actor_name} đã đổi ảnh đại diện nhóm."))
+            } else {
+                Some("Ảnh đại diện nhóm đã được thay đổi.".to_string())
+            }
+        }
+        "new_link" => {
+            if let Some(actor_name) = actor {
+                Some(format!("{actor_name} đã đổi liên kết tham gia nhóm."))
+            } else {
+                Some("Liên kết tham gia nhóm đã được thay đổi.".to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Detect whether plain message text matches a Vietnamese Zalo group membership/metadata
+/// system notice (including legacy phone-synced notices stored as `chat.text`).
+pub fn is_group_system_notice_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.contains('\n') || t.len() > 280 || t.starts_with('@') {
+        return false;
+    }
+    let core = t.strip_suffix('.').map(str::trim_end).unwrap_or(t);
+    core == "Nhóm đã được giải tán"
+        || core.ends_with(" đã rời khỏi nhóm")
+        || core.ends_with(" rời khỏi nhóm")
+        || core.ends_with(" đã tham gia nhóm")
+        || core.ends_with(" tham gia nhóm")
+        || (core.contains(" được ") && core.ends_with(" thêm vào nhóm"))
+        || (core.contains(" đã thêm ") && core.ends_with(" vào nhóm"))
+        || ((core.contains(" đã xóa ") || core.contains(" đã xoá ") || core.contains(" bị "))
+            && core.ends_with(" khỏi nhóm"))
+        || ((core.contains(" đã chặn ") || core.contains(" bị chặn "))
+            && core.ends_with(" khỏi nhóm"))
+        || core.ends_with(" làm phó nhóm")
+        || core.contains(" quyền phó nhóm")
+        || core.contains(" không còn là phó nhóm")
+        || core.contains(" đã đổi tên nhóm")
+        || core.contains(" đổi tên nhóm từ ")
+        || core.contains(" đổi ảnh đại diện nhóm")
+        || core.contains(" cập nhật ảnh đại diện nhóm")
+        || core.contains(" đổi liên kết tham gia nhóm")
 }
 
 /// Fetch the archived conversation list via `GET {label}/api/archivedchat/list` (`commandId 12076`).

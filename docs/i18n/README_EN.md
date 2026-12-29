@@ -84,7 +84,32 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 
 ---
 
-## 🏆 Key Contributors
+## 🏆 Contributors
+
+### 💻 PR & Code Contributors
+
+Thanks to **35 contributors** who contributed **147 merged Pull Requests** to `ctdozlite`:
+
+<a href="https://ctdozlite.ctdo.net/contributors.html#prs">
+  <img src="../assets/pr-contributors.png" width="860" alt="ctdozlite PR and code contributors avatar wall">
+</a>
+
+### 🐛 Issue & Bug Report Contributors
+
+Thanks to **94 contributors** who filed **205 Issues** to make `ctdozlite` more reliable:
+
+<a href="https://ctdozlite.ctdo.net/contributors.html#issues">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/issue-leaderboard-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="../assets/issue-leaderboard-light.png">
+    <img src="../assets/issue-leaderboard-light.png" width="860" alt="ctdozlite issue contributors leaderboard">
+  </picture>
+</a>
+
+👉 Full searchable directory & live stats: **[Contributors Wall](https://ctdozlite.ctdo.net/contributors.html)**.
+
+<details>
+<summary><b>Key Contributors Details</b></summary>
 
 | Contributor | GitHub | Key Contributions |
 | :--- | :--- | :--- |
@@ -93,7 +118,7 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 | **Thuong Tin** | [@thuongtin](https://github.com/thuongtin) | 10 PRs: `--data-dir`, macOS helpers, atomic session, media cache, updater, message identity & quote jump |
 | **Community Core** | [@cuongdm75](https://github.com/cuongdm75) · [@Fin12n](https://github.com/Fin12n) · [@hoanglong149](https://github.com/hoanglong149) · [@ngxccc](https://github.com/ngxccc) · [@TraiNguyenVan](https://github.com/TraiNguyenVan) · [@ducseul](https://github.com/ducseul) · [@gr219](https://github.com/gr219) · [@GrootTheDeveloper](https://github.com/GrootTheDeveloper) · [@minhngoc2512](https://github.com/minhngoc2512) · [@Leoaxo098](https://github.com/Leoaxo098) · [@ziq3](https://github.com/ziq3) · [@NamGTitm](https://github.com/NamGTitm) · [@Keinamvy](https://github.com/Keinamvy) · [@NguyenThoaizippro](https://github.com/NguyenThoaizippro) · [@thanhtrieunguyen](https://github.com/thanhtrieunguyen) · [@teexiii](https://github.com/teexiii) · [@Trinity030-dev](https://github.com/Trinity030-dev) · [@bangpham9706](https://github.com/bangpham9706) · [@khonloi](https://github.com/khonloi) | Pure-Rust Sync V2 (`#274`), macOS `Cmd+V`/`NSImage` (`#273`), mute sync & `download_dir` (`#269`, `#275`), 25%-notch image zoom (`#282`), Sync V2 / TUI LLM Agent / Telegram bridge (`@hoanglong149`), quote/forward/file cards, Linux IME, multi-account, Tray, Twemoji & Polls |
 
-👉 Full hall of fame (**124+ contributors**): **[Contributors Wall](https://ctdozlite.ctdo.net/contributors.html)**.
+</details>
 
 ---
 

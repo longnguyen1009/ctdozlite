@@ -252,6 +252,30 @@ pub fn merge_into_queue(
     (added, rejected)
 }
 
+/// Maximum longest-edge dimension used when decoding a pending image preview for zoom inspection.
+pub const MAX_PREVIEW_EDGE: u32 = 2560;
+
+/// Decode a full-resolution preview image (aspect-ratio-preserving, capped at
+/// [`MAX_PREVIEW_EDGE`] px on the longest edge) for zooming a pending composer attachment
+/// in [`super::ImageViewerModal`].
+pub fn decode_full_preview_image(path: &Path) -> Option<egui::ColorImage> {
+    if !is_image_path(path) {
+        return None;
+    }
+    let img = image::open(path).ok()?;
+    let scaled = if img.width() > MAX_PREVIEW_EDGE || img.height() > MAX_PREVIEW_EDGE {
+        img.thumbnail(MAX_PREVIEW_EDGE, MAX_PREVIEW_EDGE)
+    } else {
+        img
+    };
+    let rgba = scaled.to_rgba8();
+    let (fw, fh) = rgba.dimensions();
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [fw as usize, fh as usize],
+        rgba.as_raw(),
+    ))
+}
+
 /// Decode a small preview for image files; other files return `None`.
 pub fn prepare_one(path: PathBuf) -> PreparedAttachment {
     let preview = if is_image_path(&path) {
@@ -369,16 +393,44 @@ pub fn read_clipboard_file_list() -> Vec<PathBuf> {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        for (prog, args) in [
-            ("wl-paste", &["--no-newline", "--type", "text/uri-list"][..]),
-            (
-                "xclip",
-                &["-selection", "clipboard", "-t", "text/uri-list", "-o"][..],
-            ),
-        ] {
-            if let Ok(out) = std::process::Command::new(prog).args(args).output() {
-                if out.status.success() {
-                    let paths: Vec<PathBuf> = parse_uri_list(&String::from_utf8_lossy(&out.stdout))
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland {
+            let mut cmd = std::process::Command::new("wl-paste");
+            cmd.args(["--no-newline", "--type", "text/uri-list"]);
+            if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                &mut cmd,
+                None,
+                crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                2 * 1024 * 1024,
+            ) {
+                let paths: Vec<PathBuf> = parse_uri_list(&String::from_utf8_lossy(&out))
+                    .into_iter()
+                    .filter(|p| p.is_file())
+                    .collect();
+                if !paths.is_empty() {
+                    return paths;
+                }
+            }
+        }
+        let mut targets_cmd = std::process::Command::new("xclip");
+        targets_cmd.args(["-selection", "clipboard", "-o", "-t", "TARGETS"]);
+        if let Ok(targets_bytes) = crate::clipboard_dib::run_clipboard_command_bounded(
+            &mut targets_cmd,
+            None,
+            crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+            64 * 1024,
+        ) {
+            let targets = String::from_utf8_lossy(&targets_bytes);
+            if crate::clipboard_dib::x11_targets_advertise_uri_list(&targets) {
+                let mut uri_cmd = std::process::Command::new("xclip");
+                uri_cmd.args(["-selection", "clipboard", "-t", "text/uri-list", "-o"]);
+                if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                    &mut uri_cmd,
+                    None,
+                    crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                    2 * 1024 * 1024,
+                ) {
+                    let paths: Vec<PathBuf> = parse_uri_list(&String::from_utf8_lossy(&out))
                         .into_iter()
                         .filter(|p| p.is_file())
                         .collect();
@@ -463,26 +515,58 @@ fn write_macos_clipboard_png(png_bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn write_png_via_stdin(prog: &str, args: &[&str], png_bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args);
+    crate::clipboard_dib::run_clipboard_command_bounded(
+        &mut cmd,
+        Some(png_bytes),
+        crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+        0,
+    )
+    .map(|_| ())
+    .map_err(|e| format!("{prog}: {e}"))
+}
 
-    let mut child = Command::new(prog)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{prog}: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(png_bytes)
-            .and_then(|()| stdin.flush())
-            .map_err(|e| format!("{prog} stdin: {e}"))?;
+#[cfg(target_os = "linux")]
+fn write_x11_clipboard_png_arboard(png_bytes: &[u8]) -> Result<(), String> {
+    static LINUX_X11_CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> =
+        std::sync::Mutex::new(None);
+    let rgba = image::load_from_memory(png_bytes)
+        .map_err(|e| format!("arboard decode png: {e}"))?
+        .into_rgba8();
+    let width = rgba.width() as usize;
+    let height = rgba.height() as usize;
+    let raw = rgba.into_raw();
+    let mut guard = LINUX_X11_CLIPBOARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(
+            arboard::Clipboard::new().map_err(|e| format!("arboard init: {e}"))?,
+        );
     }
-    let status = child.wait().map_err(|e| format!("{prog} wait: {e}"))?;
-    if !status.success() {
-        return Err(format!("{prog} trả về mã {status}"));
+    if let Some(cb) = guard.as_mut() {
+        let img = arboard::ImageData {
+            width,
+            height,
+            bytes: std::borrow::Cow::Borrowed(&raw),
+        };
+        if cb.set_image(img).is_ok() {
+            return Ok(());
+        }
     }
+    *guard = None;
+    let mut fresh =
+        arboard::Clipboard::new().map_err(|e| format!("arboard reinit: {e}"))?;
+    let img = arboard::ImageData {
+        width,
+        height,
+        bytes: std::borrow::Cow::Owned(raw),
+    };
+    fresh
+        .set_image(img)
+        .map_err(|e| format!("arboard set_image: {e}"))?;
+    *guard = Some(fresh);
     Ok(())
 }
 
@@ -493,6 +577,10 @@ fn write_linux_clipboard_png(png_bytes: &[u8]) -> Result<(), String> {
         match write_png_via_stdin("wl-copy", &["--type", "image/png"], png_bytes) {
             Ok(()) => return Ok(()),
             Err(wayland_err) => {
+                #[cfg(target_os = "linux")]
+                if write_x11_clipboard_png_arboard(png_bytes).is_ok() {
+                    return Ok(());
+                }
                 return write_png_via_stdin(
                     "xclip",
                     &["-selection", "clipboard", "-t", "image/png", "-i"],
@@ -505,6 +593,10 @@ fn write_linux_clipboard_png(png_bytes: &[u8]) -> Result<(), String> {
                 });
             }
         }
+    }
+    #[cfg(target_os = "linux")]
+    if write_x11_clipboard_png_arboard(png_bytes).is_ok() {
+        return Ok(());
     }
     write_png_via_stdin(
         "xclip",

@@ -841,8 +841,8 @@ pub fn notify_os_new_update(latest_version: &str, current_version: &str, release
 
     #[cfg(target_os = "macos")]
     {
-        let esc_title = title.replace('\\', "\\\\").replace('"', "\\\"");
-        let esc_body = body.replace('\\', "\\\\").replace('"', "\\\"");
+        let esc_title = crate::os_notify::escape_osascript(&title);
+        let esc_body = crate::os_notify::escape_osascript(&body);
         let script = format!(
             "display notification \"{esc_body}\" with title \"{esc_title}\" sound name \"Glass\""
         );

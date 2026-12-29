@@ -768,6 +768,11 @@ fn validate_community_manifest(
 impl ThemeRegistry {
     /// Load built-in themes plus any valid community manifests under `themes_dir`.
     pub fn load(themes_dir: &Path) -> Self {
+        Self::load_from_dirs(&[themes_dir])
+    }
+
+    /// Load built-in themes plus community manifests from multiple directories in priority order.
+    pub fn load_from_dirs(dirs: &[&Path]) -> Self {
         let mut reg = Self::default();
         for manifest in builtin_manifests() {
             reg.plugins.push(ThemePluginEntry {
@@ -777,32 +782,35 @@ impl ThemeRegistry {
             });
         }
 
-        let Ok(entries) = std::fs::read_dir(themes_dir) else {
-            return reg;
-        };
         let mut candidates: Vec<PathBuf> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                if meta.file_type().is_symlink() {
-                    reg.warnings.push(format!(
-                        "Bỏ qua symlink trong themes/: {}",
-                        path.display()
-                    ));
-                    continue;
-                }
-                if meta.is_dir() {
-                    let manifest_path = path.join("theme.json");
-                    if manifest_path.is_file() {
-                        candidates.push(manifest_path);
+        for themes_dir in dirs {
+            let Ok(entries) = std::fs::read_dir(themes_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if meta.file_type().is_symlink() {
+                        reg.warnings.push(format!(
+                            "Bỏ qua symlink trong {}: {}",
+                            themes_dir.display(),
+                            path.display()
+                        ));
+                        continue;
                     }
-                } else if meta.is_file()
-                    && path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-                {
-                    candidates.push(path);
+                    if meta.is_dir() {
+                        let manifest_path = path.join("theme.json");
+                        if manifest_path.is_file() {
+                            candidates.push(manifest_path);
+                        }
+                    } else if meta.is_file()
+                        && path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                    {
+                        candidates.push(path);
+                    }
                 }
             }
         }

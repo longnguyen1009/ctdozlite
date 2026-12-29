@@ -48,7 +48,7 @@ jobs:
         run: mdbook build
 
       - name: Upload site
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: docs-site
           path: book/

@@ -17,7 +17,7 @@ const PACK: &[u8] = include_bytes!("../assets/emoji/twemoji72.pack");
 const PACK_MAGIC: &[u8] = b"TWEMOJI1";
 const VS16: char = '\u{fe0f}';
 /// Image side relative to the font row height; about 1.15 em for the bundled fonts.
-const IMAGE_SCALE: f32 = 0.92;
+pub(super) const IMAGE_SCALE: f32 = 0.92;
 const MAX_EMOJI_TEXTURES: usize = 192;
 
 struct EmojiIndex {
@@ -179,14 +179,23 @@ struct TextHit {
     placements: Vec<Placement>,
 }
 
+/// Read from the text: every glyph of a cluster ("❤" + U+FE0F) reports the first char.
 fn galley_placements(index: &EmojiIndex, galley: &Galley) -> Vec<Placement> {
     let text = galley.job.text.as_str();
-    if !text.chars().any(|c| index.starts.contains(&c)) {
+    if text.is_ascii() || !text.chars().any(|c| index.starts.contains(&c)) {
         return Vec::new();
     }
     let mut out = Vec::new();
+    let mut rest = text.chars();
     for (row_idx, row) in galley.rows.iter().enumerate() {
-        let chars: Vec<char> = row.glyphs.iter().map(|g| g.chr).collect();
+        let chars: Vec<char> = row
+            .glyphs
+            .iter()
+            .map(|g| rest.next().unwrap_or(g.chr))
+            .collect();
+        if row.ends_with_newline {
+            rest.next();
+        }
         for span in find_emoji(index, &chars) {
             out.push(Placement {
                 row: row_idx,
@@ -223,6 +232,7 @@ fn hide_glyphs(galley: &mut Galley, row: usize, glyphs: std::ops::Range<usize>) 
     }
 }
 
+/// Where to paint the image on screen; glyph positions are relative to their row.
 fn image_rect(galley: &Galley, origin: Pos2, placement: &Placement) -> Option<Rect> {
     let row = galley.rows.get(placement.row)?;
     let glyphs = row.glyphs.get(placement.glyphs.clone())?;
@@ -232,7 +242,8 @@ fn image_rect(galley: &Galley, origin: Pos2, placement: &Placement) -> Option<Re
         .map(|g| g.logical_rect())
         .reduce(|a, b| a.union(b))?;
     let side = first.font_height * IMAGE_SCALE;
-    Some(Rect::from_center_size(span.center(), egui::vec2(side, side)).translate(origin.to_vec2()))
+    let offset = origin.to_vec2() + row.pos.to_vec2();
+    Some(Rect::from_center_size(span.center(), egui::vec2(side, side)).translate(offset))
 }
 
 #[derive(Default)]

@@ -26,7 +26,7 @@ pub fn message_time(ts: i64) -> String {
     message_time_in(ts, &Local)
 }
 
-fn message_time_in<T: TimeZone>(ts: i64, timezone: &T) -> String
+pub fn message_time_in<T: TimeZone>(ts: i64, timezone: &T) -> String
 where
     T::Offset: std::fmt::Display,
 {

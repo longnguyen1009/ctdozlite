@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Vinh danh Đóng góp — ctdozlite v0.1.9</title>
+<title>Vinh danh Đóng góp — ctdozlite v0.2.1</title>
 <meta name="description" content="Bảng vinh danh toàn bộ tác giả Pull Request, người báo lỗi và thành viên cộng đồng đã đóng góp xây dựng ctdozlite.">
 <meta name="robots" content="index, follow">
 <link rel="canonical" href="https://ctdozlite.ctdo.net/contributors.html">
@@ -11,7 +11,7 @@
 
 <meta property="og:type" content="article">
 <meta property="og:url" content="https://ctdozlite.ctdo.net/contributors.html">
-<meta property="og:title" content="Vinh danh Đóng góp — ctdozlite v0.1.9">
+<meta property="og:title" content="Vinh danh Đóng góp — ctdozlite v0.2.1">
 <meta property="og:description" content="Ghi nhận minh bạch toàn bộ tác giả Pull Requests, người báo lỗi và đề xuất tính năng cho ctdozlite.">
 <meta property="og:image" content="https://ctdozlite.ctdo.net/assets/og-banner.png">
 
@@ -226,6 +226,259 @@ code, .mono { font-family: var(--font-mono); }
   letter-spacing: -0.028em;
 }
 .sec-head p { margin: 6px 0 0; font-size: 14.5px; color: var(--text-2); max-width: 58ch; }
+
+/* PR & Code Contributors Rounded-Square Avatar Wall */
+.pr-wall {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.pr-ava-link {
+  position: relative;
+  display: block;
+  width: 60px;
+  height: 60px;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--bg-3);
+  transition: transform 160ms var(--ease-out), border-color 160ms var(--ease-out), box-shadow 160ms var(--ease-out);
+}
+.pr-ava-link:hover {
+  transform: translateY(-3px) scale(1.06);
+  border-color: var(--border-strong);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.32);
+  z-index: 2;
+}
+.pr-ava-link img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* Issue Contributors Top 3 Podium + Ranked Card */
+.podium {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: end;
+  gap: 20px;
+  max-width: 820px;
+  margin: 0 auto 36px;
+  padding-top: 28px;
+}
+.podium-slot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  text-decoration: none;
+  color: inherit;
+  transition: transform 180ms var(--ease-out);
+}
+.podium-slot:hover { transform: translateY(-4px); }
+.podium-slot.rank-2 { order: 1; }
+.podium-slot.rank-1 { order: 2; margin-bottom: 18px; }
+.podium-slot.rank-3 { order: 3; }
+.podium-ava-wrap {
+  position: relative;
+  padding: 5px;
+  border-radius: 26px;
+  background: linear-gradient(180deg, #CBD5E1, #64748B);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.28);
+}
+[data-theme="light"] .podium-ava-wrap { box-shadow: 0 12px 26px rgba(15, 23, 42, 0.12); }
+.podium-slot.rank-1 .podium-ava-wrap {
+  border-radius: 28px;
+  background: linear-gradient(180deg, #FDE047, #D97706);
+}
+.podium-slot.rank-3 .podium-ava-wrap {
+  background: linear-gradient(180deg, #EA9A56, #A15824);
+}
+.podium-crown {
+  position: absolute;
+  top: -28px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 34px;
+  height: 24px;
+  color: #F59E0B;
+  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.32));
+}
+.podium-ava {
+  width: 96px;
+  height: 96px;
+  border-radius: 21px;
+  object-fit: cover;
+  display: block;
+  border: 2px solid var(--surface);
+  background: var(--bg-3);
+}
+.podium-slot.rank-1 .podium-ava {
+  width: 108px;
+  height: 108px;
+  border-radius: 23px;
+}
+.podium-badge {
+  position: absolute;
+  right: -6px;
+  bottom: -6px;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-size: 14px;
+  background: #F8FAFC;
+  color: #0F172A;
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25);
+}
+.podium-login {
+  margin-top: 8px;
+  font-weight: 700;
+  font-size: 15.5px;
+  color: var(--text);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.podium-sub {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.podium-pill {
+  margin-top: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  background: #0F172A;
+  color: #F8FAFC;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+[data-theme="dark"] .podium-pill {
+  background: #21262D;
+  border-color: #30363D;
+}
+.podium-pill svg { width: 14px; height: 14px; color: #FB3768; flex-shrink: 0; }
+
+.lb-card {
+  max-width: 820px;
+  margin: 0 auto;
+  border-radius: 20px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+}
+[data-theme="light"] .lb-card { box-shadow: 0 12px 32px rgba(15, 23, 42, 0.06); }
+.lb-row {
+  display: grid;
+  grid-template-columns: 38px 44px 1fr auto 36px;
+  gap: 14px;
+  align-items: center;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--border);
+  text-decoration: none;
+  color: inherit;
+  transition: background 150ms var(--ease-out);
+}
+.lb-row:last-child { border-bottom: 0; }
+.lb-row:hover { background: var(--surface-hover); }
+.lb-rank {
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text-3);
+}
+.lb-ava {
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
+  object-fit: cover;
+  background: var(--bg-3);
+  border: 1px solid var(--border);
+}
+.lb-main { min-width: 0; }
+.lb-login {
+  display: block;
+  font-weight: 700;
+  font-size: 14.5px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lb-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-3);
+}
+.lb-metric { text-align: right; line-height: 1.15; }
+.lb-metric span {
+  display: block;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.lb-metric strong {
+  font-family: var(--font-mono);
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.lb-chev {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: #0F172A;
+  color: #F8FAFC;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+[data-theme="dark"] .lb-chev {
+  background: #21262D;
+  border: 1px solid #30363D;
+}
+.lb-chev svg { width: 15px; height: 15px; }
+.lb-more-wrap {
+  padding: 14px 20px;
+  text-align: center;
+  background: var(--bg-2);
+  border-top: 1px solid var(--border);
+}
+.lb-more-btn {
+  padding: 8px 18px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+  transition: background 150ms var(--ease-out), color 150ms var(--ease-out);
+}
+.lb-more-btn:hover { background: var(--surface-hover); color: var(--text); }
 
 /* GitHub Code & PR Contributors Grid */
 .gh-tabs {
@@ -475,6 +728,16 @@ footer {
   .contrib-row { grid-template-columns: 1fr; gap: 10px; }
   .c-meta { align-items: flex-start; flex-direction: row; }
 }
+@media (max-width: 720px) {
+  .pr-ava-link { width: 52px; height: 52px; border-radius: 12px; }
+  .podium { grid-template-columns: 1fr; gap: 28px; padding-top: 32px; }
+  .podium-slot.rank-1 { order: 1; margin-bottom: 0; }
+  .podium-slot.rank-2 { order: 2; }
+  .podium-slot.rank-3 { order: 3; }
+  .lb-row { grid-template-columns: 28px 38px 1fr auto 32px; gap: 10px; padding: 12px 14px; }
+  .lb-ava { width: 38px; height: 38px; }
+  .lb-chev { width: 30px; height: 30px; }
+}
 </style>
 </head>
 <body>
@@ -484,7 +747,7 @@ footer {
     <a class="brand" href="index.html">
       <img src="assets/app_icon.png" width="26" height="26" alt="ctdozlite">
       <span>ctdozlite</span>
-      <span class="ver-pill">v0.1.9</span>
+      <span class="ver-pill">v0.2.1</span>
     </a>
     <nav class="nav-links" aria-label="Điều hướng chính">
       <a href="index.html">Trang chủ</a>
@@ -517,6 +780,38 @@ footer {
     </div>
   </section>
 
+  <!-- Section: PR & Code Contributors Rounded-Square Avatar Wall -->
+  <section class="section" id="prs">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <h2>Người đóng góp PR &amp; Mã nguồn</h2>
+          <p id="prWallSub">Cảm ơn các thành viên đã gửi Pull Request và commit xây dựng <code>ctdozlite</code> — bấm avatar để xem PR trên GitHub.</p>
+        </div>
+      </div>
+      <div class="pr-wall" id="prWall"></div>
+    </div>
+  </section>
+
+  <!-- Section: Issue Contributors Top 3 Podium + Ranked Leaderboard -->
+  <section class="section" id="issues">
+    <div class="wrap">
+      <div class="sec-head">
+        <div>
+          <h2>Bảng xếp hạng Đóng góp Issue &amp; Báo lỗi</h2>
+          <p id="issueLbSub">Vinh danh những thành viên tích cực báo lỗi và đề xuất tính năng cho <code>ctdozlite</code>.</p>
+        </div>
+      </div>
+      <div class="podium" id="issuePodium"></div>
+      <div class="lb-card" id="issueLbCard">
+        <div id="issueLbRows"></div>
+        <div class="lb-more-wrap" id="issueLbMoreWrap" hidden>
+          <button class="lb-more-btn" id="issueLbMoreBtn" type="button"></button>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- Hall of Honor: GitHub PR & Issue Authors -->
   <section class="section">
     <div class="wrap">
@@ -542,7 +837,7 @@ footer {
       <div class="sec-head">
         <div>
           <h2>Danh bạ đóng góp cộng đồng</h2>
-          <p>Ghi nhận đầy đủ các thành viên thử nghiệm, báo lỗi và góp ý từ Facebook &amp; GitHub từ những bản đầu tiên tới v0.1.9.</p>
+          <p>Ghi nhận đầy đủ các thành viên thử nghiệm, báo lỗi và góp ý từ Facebook &amp; GitHub từ những bản đầu tiên tới v0.2.1.</p>
         </div>
       </div>
 
@@ -578,7 +873,7 @@ footer {
 
 <footer>
   <div class="wrap foot-row">
-    <div>CTDOTEAM · ctdozlite v0.1.9 · Mã nguồn mở</div>
+    <div>CTDOTEAM · ctdozlite v0.2.1 · Mã nguồn mở</div>
     <div class="foot-links">
       <a href="index.html">Trang chủ</a>
       <a href="issues.html">Issues &amp; PRs</a>
@@ -590,8 +885,8 @@ footer {
   </div>
 </footer>
 
-<script src="assets/github_issues.js?v=20261221-019"></script>
-<script src="assets/contributors.js?v=20261221-019"></script>
+<script src="assets/github_issues.js?v=20261229-021"></script>
+<script src="assets/contributors.js?v=20261229-021"></script>
 <script>
 (function () {
   const root = document.documentElement;
@@ -611,18 +906,22 @@ footer {
   // 1. Build GitHub PR & Issue Authors Hall of Honor
   const GH = window.CTD_GITHUB_ISSUES || { issues: [], prs: [] };
   const byLogin = new Map();
-  const isBot = (l) => !l || /\[bot\]$|^dependabot|^github-actions/i.test(l);
+  const isBot = (l, flag) => !l || Boolean(flag) || /\[bot\]$|^dependabot|^github-actions|^claude$/i.test(l);
 
   function touch(author) {
     const login = author && author.login ? author.login : '';
-    if (isBot(login)) return null;
+    if (isBot(login, author && author.is_bot)) return null;
     if (!byLogin.has(login)) {
       byLogin.set(login, {
         login,
         name: (author && author.name && author.name !== login) ? author.name : '',
         prs: 0,
         mergedPrs: 0,
+        commits: 0,
         issues: 0,
+        closedIssues: 0,
+        bugCount: 0,
+        featCount: 0,
         latestPr: null,
         latestIssue: null
       });
@@ -641,13 +940,205 @@ footer {
     const u = touch(iss.author);
     if (!u) return;
     u.issues += 1;
+    if (iss.state === 'CLOSED') u.closedIssues += 1;
+    const labelStr = (iss.labels || []).map((lb) => (lb && lb.name ? lb.name : '').toLowerCase()).join(' ');
+    const tLow = (iss.title || '').toLowerCase();
+    if (labelStr.includes('bug') || tLow.startsWith('bug') || tLow.startsWith('fix')) u.bugCount += 1;
+    if (labelStr.includes('enhancement') || labelStr.includes('feature') || labelStr.includes('feat') || tLow.startsWith('feat')) u.featCount += 1;
     if (!u.latestIssue || iss.number > u.latestIssue.number) u.latestIssue = iss;
+  });
+  (GH.codeContributors || []).forEach((cc) => {
+    if (!cc || isBot(cc.login, false)) return;
+    const u = touch({ login: cc.login, is_bot: false });
+    if (!u) return;
+    u.commits = Math.max(u.commits, Number(cc.commits) || 0);
+    if ((Number(cc.mergedPrs) || 0) > u.mergedPrs) u.mergedPrs = Number(cc.mergedPrs) || 0;
   });
 
   const allAuthors = Array.from(byLogin.values());
   document.getElementById('statGhAuthors').textContent = nf.format(allAuthors.length);
   document.getElementById('statPrTotal').textContent = nf.format(GH.totalPrs || (GH.prs || []).length);
   document.getElementById('statIssueTotal').textContent = nf.format(GH.totalIssues || (GH.issues || []).length);
+
+  // 1a. PR & Code Contributors Rounded-Square Avatar Wall
+  const prWallList = allAuthors
+    .filter((u) => u.mergedPrs > 0 || u.commits > 0)
+    .sort((a, b) => (b.mergedPrs - a.mergedPrs) || (b.commits - a.commits) || a.login.toLowerCase().localeCompare(b.login.toLowerCase()));
+  const mergedPrSum = prWallList.reduce((acc, u) => acc + u.mergedPrs, 0);
+  const prWallSub = document.getElementById('prWallSub');
+  if (prWallSub) {
+    prWallSub.textContent = 'Cảm ơn ' + nf.format(prWallList.length) + ' thành viên đã đóng góp ' + nf.format(mergedPrSum) + ' Pull Requests đã merge xây dựng ctdozlite — bấm avatar để xem PR trên GitHub.';
+  }
+  const prWallEl = document.getElementById('prWall');
+  if (prWallEl) {
+    const frag = document.createDocumentFragment();
+    prWallList.forEach((u) => {
+      const a = document.createElement('a');
+      a.className = 'pr-ava-link';
+      a.href = 'https://github.com/ctdoteam1110/ctdozlite/pulls?q=author%3A' + encodeURIComponent(u.login);
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      const detail = u.mergedPrs > 0 ? (u.mergedPrs + ' PR merged') : (u.commits + ' commits');
+      a.title = '@' + u.login + ' · ' + detail;
+      a.setAttribute('aria-label', '@' + u.login + ' — ' + detail);
+      const img = document.createElement('img');
+      img.src = 'https://github.com/' + encodeURIComponent(u.login) + '.png?size=120';
+      img.alt = '@' + u.login;
+      img.loading = 'lazy';
+      img.width = 60;
+      img.height = 60;
+      a.appendChild(img);
+      frag.appendChild(a);
+    });
+    prWallEl.appendChild(frag);
+  }
+
+  // 1b. Issue Contributors Top 3 Podium + Ranked Leaderboard
+  const issueRole = (u) => {
+    if (u.bugCount > 0 && u.featCount > 0) return 'Báo lỗi & đề xuất';
+    if (u.featCount > u.bugCount) return 'Đề xuất tính năng';
+    if (u.bugCount > 0) return 'Báo lỗi';
+    return 'Đóng góp Issue';
+  };
+  const issueLbList = allAuthors
+    .filter((u) => u.issues > 0)
+    .sort((a, b) => (b.issues - a.issues) || (b.closedIssues - a.closedIssues) || a.login.toLowerCase().localeCompare(b.login.toLowerCase()));
+  const issueLbSub = document.getElementById('issueLbSub');
+  if (issueLbSub) {
+    issueLbSub.textContent = 'Cảm ơn ' + nf.format(issueLbList.length) + ' thành viên đã báo lỗi và đề xuất ' + nf.format(GH.totalIssues || (GH.issues || []).length) + ' Issues giúp ctdozlite ngày càng ổn định.';
+  }
+
+  const HEART_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>';
+  const CROWN_SVG = '<svg class="podium-crown" viewBox="0 0 24 18" fill="currentColor" aria-hidden="true"><path d="M2.5 14L1 5l6 4.5L12 2l5 7.5L23 5l-1.5 9H2.5zm0 2h19v1.5h-19V16z"/></svg>';
+  const CHEV_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>';
+
+  const podiumEl = document.getElementById('issuePodium');
+  if (podiumEl) {
+    const frag = document.createDocumentFragment();
+    issueLbList.slice(0, 3).forEach((u, idx) => {
+      const rank = idx + 1;
+      const a = document.createElement('a');
+      a.className = 'podium-slot rank-' + rank;
+      a.href = 'https://github.com/ctdoteam1110/ctdozlite/issues?q=author%3A' + encodeURIComponent(u.login);
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+
+      const wrap = document.createElement('div');
+      wrap.className = 'podium-ava-wrap';
+      if (rank === 1) wrap.insertAdjacentHTML('beforeend', CROWN_SVG);
+      const img = document.createElement('img');
+      img.className = 'podium-ava';
+      img.src = 'https://github.com/' + encodeURIComponent(u.login) + '.png?size=220';
+      img.alt = '@' + u.login;
+      img.loading = 'lazy';
+      wrap.appendChild(img);
+      const badge = document.createElement('span');
+      badge.className = 'podium-badge';
+      badge.textContent = String(rank);
+      wrap.appendChild(badge);
+
+      const loginEl = document.createElement('div');
+      loginEl.className = 'podium-login';
+      loginEl.textContent = '@' + u.login;
+
+      const subEl = document.createElement('div');
+      subEl.className = 'podium-sub';
+      subEl.textContent = 'Đã đóng ' + u.closedIssues + '/' + u.issues;
+
+      const pillEl = document.createElement('div');
+      pillEl.className = 'podium-pill';
+      pillEl.innerHTML = HEART_SVG;
+      pillEl.appendChild(document.createTextNode(u.issues + ' issues'));
+
+      a.appendChild(wrap);
+      a.appendChild(loginEl);
+      a.appendChild(subEl);
+      a.appendChild(pillEl);
+      frag.appendChild(a);
+    });
+    podiumEl.appendChild(frag);
+  }
+
+  const lbRowsEl = document.getElementById('issueLbRows');
+  const lbMoreWrap = document.getElementById('issueLbMoreWrap');
+  const lbMoreBtn = document.getElementById('issueLbMoreBtn');
+  const lbRest = issueLbList.slice(3);
+  let lbExpanded = false;
+  function renderIssueLbRows() {
+    if (!lbRowsEl) return;
+    lbRowsEl.innerHTML = '';
+    const visible = lbExpanded ? lbRest : lbRest.slice(0, 12);
+    const frag = document.createDocumentFragment();
+    visible.forEach((u, i) => {
+      const rank = i + 4;
+      const a = document.createElement('a');
+      a.className = 'lb-row';
+      a.href = 'https://github.com/ctdoteam1110/ctdozlite/issues?q=author%3A' + encodeURIComponent(u.login);
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+
+      const rk = document.createElement('span');
+      rk.className = 'lb-rank';
+      rk.textContent = String(rank);
+
+      const img = document.createElement('img');
+      img.className = 'lb-ava';
+      img.src = 'https://github.com/' + encodeURIComponent(u.login) + '.png?size=96';
+      img.alt = '@' + u.login;
+      img.loading = 'lazy';
+      img.width = 42;
+      img.height = 42;
+
+      const main = document.createElement('div');
+      main.className = 'lb-main';
+      const lg = document.createElement('span');
+      lg.className = 'lb-login';
+      lg.textContent = '@' + u.login;
+      const sub = document.createElement('span');
+      sub.className = 'lb-sub';
+      sub.textContent = u.closedIssues + ' đã đóng · ' + issueRole(u);
+      main.appendChild(lg);
+      main.appendChild(sub);
+
+      const metric = document.createElement('div');
+      metric.className = 'lb-metric';
+      const ml = document.createElement('span');
+      ml.textContent = 'Issues';
+      const mv = document.createElement('strong');
+      mv.textContent = String(u.issues);
+      metric.appendChild(ml);
+      metric.appendChild(mv);
+
+      const chev = document.createElement('span');
+      chev.className = 'lb-chev';
+      chev.innerHTML = CHEV_SVG;
+
+      a.appendChild(rk);
+      a.appendChild(img);
+      a.appendChild(main);
+      a.appendChild(metric);
+      a.appendChild(chev);
+      frag.appendChild(a);
+    });
+    lbRowsEl.appendChild(frag);
+    if (lbMoreWrap && lbMoreBtn) {
+      if (lbRest.length > 12) {
+        lbMoreWrap.hidden = false;
+        lbMoreBtn.textContent = lbExpanded
+          ? 'Thu gọn về Top 15'
+          : ('Xem thêm tất cả (' + nf.format(issueLbList.length) + ' thành viên)');
+      } else {
+        lbMoreWrap.hidden = true;
+      }
+    }
+  }
+  if (lbMoreBtn) {
+    lbMoreBtn.addEventListener('click', () => {
+      lbExpanded = !lbExpanded;
+      renderIssueLbRows();
+    });
+  }
+  renderIssueLbRows();
 
   const honorGrid = document.getElementById('honorGrid');
   let ghFilter = 'prs';

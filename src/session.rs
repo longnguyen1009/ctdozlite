@@ -967,7 +967,7 @@ impl Session {
         let download_http = build_http_client_with_redirect(
             &jar,
             env_proxy.as_deref(),
-            crate::endpoints::trusted_zalo_redirect_policy(),
+            crate::endpoints::download_redirect_policy(),
         )?;
         Ok(Self {
             http,
@@ -999,7 +999,7 @@ impl Session {
         self.download_http = build_http_client_with_redirect(
             &self.jar,
             norm.as_deref(),
-            crate::endpoints::trusted_zalo_redirect_policy(),
+            crate::endpoints::download_redirect_policy(),
         )?;
         self.proxy_url = norm.clone();
         if let Some(sek) = self.effective_zpw_sek() {
@@ -1023,7 +1023,7 @@ impl Session {
         self.download_http = build_http_client_with_redirect(
             &self.jar,
             Some(&raw),
-            crate::endpoints::trusted_zalo_redirect_policy(),
+            crate::endpoints::download_redirect_policy(),
         )?;
         self.proxy_url = Some(raw);
         if let Some(sek) = self.effective_zpw_sek() {
@@ -1329,7 +1329,7 @@ impl Session {
         if let Ok(c) = build_http_client_with_redirect(
             &self.jar,
             self.proxy_url.as_deref(),
-            crate::endpoints::trusted_zalo_redirect_policy(),
+            crate::endpoints::download_redirect_policy(),
         ) {
             self.download_http = c;
         }
@@ -1655,20 +1655,21 @@ impl Session {
         self.domains.candidates(endpoint)
     }
 
-    /// Shared HTTP client configured with [`crate::endpoints::trusted_zalo_redirect_policy`]
-    /// so 30x redirects cannot leak `zpw_sek` / `zpw_uin` cookies to non-Zalo hosts.
+    /// Shared HTTP client configured with [`crate::endpoints::download_redirect_policy`]:
+    /// redirect hops are validated by host form (the initial URL was allowlist-checked),
+    /// and the cookie jar's domain matching keeps `zpw_sek` / `zpw_uin` off non-API hosts (#436).
     pub fn trusted_download_client(&self) -> &Client {
         &self.download_http
     }
 
     /// Client for attachment downloads: the session's cookies and proxy, a connect timeout,
-    /// redirect-safe Zalo host policy, and no total deadline, so a large file on a slow line
-    /// is not cut off after 35 s.
+    /// the form-validated redirect policy, and no total deadline, so a large file on a slow
+    /// line is not cut off after 35 s.
     pub fn download_client(&self) -> Result<Client> {
         build_http_client_inner(
             &self.jar,
             self.proxy_url.as_deref(),
-            crate::endpoints::trusted_zalo_redirect_policy(),
+            crate::endpoints::download_redirect_policy(),
             None,
         )
     }
@@ -1684,7 +1685,9 @@ impl Session {
         timeout: std::time::Duration,
     ) -> Result<reqwest::RequestBuilder> {
         if !crate::endpoints::is_trusted_zalo_download_url(url) {
-            bail!("untrusted download URL rejected by Zalo host allowlist");
+            let diagnostic =
+                crate::endpoints::trusted_download_rejection_diagnostic(url).unwrap_or_default();
+            bail!("untrusted download URL rejected by Zalo host allowlist ({diagnostic})");
         }
         Ok(self.download_http.get(url).timeout(timeout))
     }

@@ -555,7 +555,7 @@ pub(super) fn render_extensions_manager_section(
         if ui
             .add(
                 egui::Button::new(
-                    RichText::new(format!("{}  Mở thư mục extensions/", lucide::FOLDER_OPEN))
+                    RichText::new(format!("{}  Mở thư mục plugin/extension/", lucide::FOLDER_OPEN))
                         .size(12.0)
                         .color(pal.text_primary),
                 )
@@ -598,8 +598,8 @@ pub(super) fn render_extensions_manager_section(
     if registry.extensions.is_empty() {
         ui.label(
             RichText::new(
-                "Chưa cài tiện ích mở rộng nào trong extensions/. Bấm \"Khám phá kho cộng đồng\" \
-                 hoặc thả thư mục chứa manifest.json vào extensions/.",
+                "Chưa cài tiện ích mở rộng nào trong plugin/extension/. Bấm \"Khám phá kho cộng đồng\" \
+                 hoặc thả thư mục chứa manifest.json vào plugin/extension/.",
             )
             .size(12.0)
             .color(pal.text_secondary),

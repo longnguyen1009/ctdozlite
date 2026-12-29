@@ -1433,13 +1433,17 @@ pub fn format_sync_v2_call_text(
         });
 
     let colon_secs = parse_colon_duration_secs(content);
-    let dur_secs = param_u64(&["duration", "dur"]).or(colon_secs);
+    let dur_secs = param_u64(&["duration", "dur", "callTime", "call_time", "calltime"]).or(colon_secs);
     let action_missed = action.is_some_and(|a| a.contains("misscall"));
+    let action_calltime = matches!(
+        action,
+        Some("recommened.calltime" | "recommended.calltime")
+    );
     let reason_code = param_u64(&["reason"]);
 
     let is_missed = action_missed
         || matches!(dur_secs, Some(0))
-        || (dur_secs.is_none() && content.trim().is_empty());
+        || (!action_calltime && dur_secs.is_none() && content.trim().is_empty());
 
     let icon = if is_video { "📹" } else { "📞" };
     let kind_lbl = if is_video {

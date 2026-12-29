@@ -1245,20 +1245,33 @@ fn desktop_media_role(
 /// # Errors
 /// Rejects malformed, unsupported, or oversized images.
 pub fn decode_backup_image(bytes: &[u8]) -> Result<image::RgbaImage> {
-    const MAX_PIXELS: u64 = 16_000_000;
+    decode_image_with_alloc_limit(bytes, 16_000_000, 128 * 1024 * 1024)
+}
+
+/// Decode with a caller-chosen JPEG XL allocation budget, keeping the shared
+/// 16-megapixel cap. Backup previews keep the tighter default budget above.
+pub fn decode_jxl_with_alloc_limit(bytes: &[u8], alloc_limit: usize) -> Result<image::RgbaImage> {
+    decode_image_with_alloc_limit(bytes, 16_000_000, alloc_limit)
+}
+
+fn decode_image_with_alloc_limit(
+    bytes: &[u8],
+    max_pixels: u64,
+    alloc_limit: usize,
+) -> Result<image::RgbaImage> {
     if bytes.len() as u64 > MAX_BACKUP_PREVIEW_BYTES {
         bail!("Hình ảnh quá lớn");
     }
     let jxl = bytes.starts_with(&[0xff, 0x0a])
         || bytes.starts_with(&[0, 0, 0, 12, b'J', b'X', b'L', b' ', 13, 10, 135, 10]);
     if jxl {
-        let tracker = jxl_oxide::AllocTracker::with_limit(128 * 1024 * 1024);
+        let tracker = jxl_oxide::AllocTracker::with_limit(alloc_limit);
         let decoder = jxl_oxide::JxlImage::builder()
             .alloc_tracker(tracker)
             .read(std::io::Cursor::new(bytes))
             .map_err(|_| anyhow::anyhow!("Không thể đọc hình ảnh JXL"))?;
         let (width, height) = (decoder.width(), decoder.height());
-        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
+        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > max_pixels {
             bail!("Kích thước hình ảnh không được hỗ trợ");
         }
         let render = decoder
@@ -1267,7 +1280,7 @@ pub fn decode_backup_image(bytes: &[u8]) -> Result<image::RgbaImage> {
         let mut stream = render.stream();
         let (width, height, channels) =
             (stream.width(), stream.height(), stream.channels() as usize);
-        if !(1..=4).contains(&channels) || u64::from(width) * u64::from(height) > MAX_PIXELS {
+        if !(1..=4).contains(&channels) || u64::from(width) * u64::from(height) > max_pixels {
             bail!("Số kênh hoặc kích thước hình ảnh không được hỗ trợ");
         }
         let mut pixels = vec![0u8; width as usize * height as usize * channels];
@@ -1291,12 +1304,12 @@ pub fn decode_backup_image(bytes: &[u8]) -> Result<image::RgbaImage> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(10000);
     limits.max_image_height = Some(10000);
-    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_alloc = Some(u64::try_from(alloc_limit).unwrap_or(u64::MAX));
     reader.limits(limits);
     let img = reader
         .decode()
         .map_err(|_| anyhow::anyhow!("Không thể giải mã hình ảnh"))?;
-    if u64::from(img.width()) * u64::from(img.height()) > MAX_PIXELS {
+    if u64::from(img.width()) * u64::from(img.height()) > max_pixels {
         bail!("Kích thước hình ảnh không được hỗ trợ");
     }
     Ok(img.to_rgba8())

@@ -65,6 +65,33 @@ impl Drop for InstanceGuard {
     }
 }
 
+/// Set for the process an update starts: the old version still holds the lock while it closes.
+pub const AFTER_UPDATE_ENV: &str = "CTDOZLITE_AFTER_UPDATE";
+
+/// How long this process waits for the lock: only when an update started it. Clears the marker,
+/// so processes started from here do not wait. Call before any thread is started.
+pub fn take_update_wait() -> std::time::Duration {
+    let after_update = std::env::var_os(AFTER_UPDATE_ENV).is_some();
+    std::env::remove_var(AFTER_UPDATE_ENV);
+    std::time::Duration::from_secs(if after_update { 20 } else { 0 })
+}
+
+/// Like [`acquire`], but give a holder that is closing up to `wait` to release the lock.
+///
+/// # Errors
+/// Same as [`acquire`].
+pub fn acquire_within(dir: &Path, wait: std::time::Duration) -> std::io::Result<Acquired> {
+    let start = std::time::Instant::now();
+    loop {
+        match acquire(dir)? {
+            Acquired::AlreadyRunning if start.elapsed() < wait => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            acquired => return Ok(acquired),
+        }
+    }
+}
+
 /// Try to become the only GUI process for `dir`. Never blocks.
 ///
 /// # Errors

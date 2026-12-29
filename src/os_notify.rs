@@ -337,7 +337,17 @@ pub(crate) fn compact_text(raw: &str, max_chars: usize) -> String {
 /// Escape for embedding inside a double-quoted AppleScript string literal.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn escape_osascript(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Legacy single-quote escaper, kept for unit-test compatibility.
@@ -1158,9 +1168,290 @@ pub fn set_macos_dock_badge(unread_count: usize) {
     }
 }
 
+/// Side length in pixels of the generated Windows Taskbar overlay badge icon.
+pub const TASKBAR_BADGE_SIZE: usize = 32;
+
+/// Compact 5x7 monochrome bitmap font for unread badge digits (`0`-`9`) and `+`.
+fn badge_glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        '+' => [
+            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
+        ],
+        _ => [0; 7],
+    }
+}
+
+/// Render a 32x32 top-down premultiplied BGRA unread badge icon (red circle + white count).
+///
+/// Returns `None` when `unread_count == 0`. Cross-platform so unit tests verify rendering on all OSes.
+#[must_use]
+pub fn render_taskbar_badge_bgra(unread_count: usize) -> Option<Vec<u8>> {
+    let label = format_dock_badge_label(unread_count)?;
+    let size = TASKBAR_BADGE_SIZE;
+    let mut buf = vec![0u8; size * size * 4];
+    let center = (size as f32) * 0.5;
+    let radius = center - 1.0;
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (x as f32 + 0.5) - center;
+            let dy = (y as f32 + 0.5) - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = (radius + 0.6 - dist).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let a = (cov * 255.0).round() as u8;
+            let (r, g, b) = if dist >= radius - 1.25 {
+                (255.0_f32, 92.0_f32, 92.0_f32)
+            } else {
+                (229.0_f32, 37.0_f32, 42.0_f32)
+            };
+            let idx = (y * size + x) * 4;
+            buf[idx] = (b * cov).round() as u8;
+            buf[idx + 1] = (g * cov).round() as u8;
+            buf[idx + 2] = (r * cov).round() as u8;
+            buf[idx + 3] = a;
+        }
+    }
+
+    let chars: Vec<char> = label.chars().collect();
+    let (scale_x, scale_y, gap) = match chars.len() {
+        1 => (3usize, 3usize, 0usize),
+        2 => (2usize, 2usize, 2usize),
+        _ => (1usize, 2usize, 1usize),
+    };
+    let glyph_w = 5 * scale_x;
+    let glyph_h = 7 * scale_y;
+    let total_w = chars.len() * glyph_w + chars.len().saturating_sub(1) * gap;
+    let start_x = size.saturating_sub(total_w) / 2;
+    let start_y = size.saturating_sub(glyph_h) / 2;
+
+    for (ci, ch) in chars.iter().enumerate() {
+        let rows = badge_glyph_5x7(*ch);
+        let ox = start_x + ci * (glyph_w + gap);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5usize {
+                if (bits >> (4 - rx)) & 1 == 0 {
+                    continue;
+                }
+                for sy in 0..scale_y {
+                    for sx in 0..scale_x {
+                        let px = ox + rx * scale_x + sx;
+                        let py = start_y + ry * scale_y + sy;
+                        if px < size && py < size {
+                            let idx = (py * size + px) * 4;
+                            buf[idx] = 255;
+                            buf[idx + 1] = 255;
+                            buf[idx + 2] = 255;
+                            buf[idx + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(buf)
+}
+
+#[cfg(target_os = "windows")]
+mod windows_taskbar_badge {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::{HWND, S_FALSE, S_OK};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS,
+    };
+    use windows_sys::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateIconIndirect, DestroyIcon, HICON, ICONINFO,
+    };
+
+    const RPC_E_CHANGED_MODE: i32 = -2147417850;
+    const CLSID_TASKBAR_LIST: GUID = GUID {
+        data1: 0x56FD_F344,
+        data2: 0xFD6D,
+        data3: 0x11D0,
+        data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+    };
+    const IID_ITASKBAR_LIST3: GUID = GUID {
+        data1: 0xEA1A_FB91,
+        data2: 0x9E28,
+        data3: 0x4B86,
+        data4: [0x90, 0xE9, 0x9E, 0x9F, 0x8A, 0x5E, 0xEF, 0xAF],
+    };
+
+    /// Slot indices in the frozen Win32 `ITaskbarList3` COM vtable.
+    const VTABLE_RELEASE: usize = 2;
+    const VTABLE_HR_INIT: usize = 3;
+    const VTABLE_SET_OVERLAY_ICON: usize = 18;
+
+    static LAST_BADGE: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static LAST_HWND: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn reset_cache() {
+        LAST_BADGE.store(usize::MAX, Ordering::Relaxed);
+        LAST_HWND.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) unsafe fn create_hicon_from_bgra(bgra: &[u8], size: i32) -> HICON {
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = size;
+        bmi.bmiHeader.biHeight = -size;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut bits: *mut c_void = null_mut();
+        let hbm_color = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if hbm_color.is_null() || bits.is_null() {
+            if !hbm_color.is_null() {
+                DeleteObject(hbm_color);
+            }
+            return null_mut();
+        }
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+
+        let mask_stride = ((size as usize + 31) / 32) * 4;
+        let mask_bytes = vec![0u8; mask_stride * (size as usize)];
+        let hbm_mask = CreateBitmap(size, size, 1, 1, mask_bytes.as_ptr() as *const c_void);
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let hicon = CreateIconIndirect(&info);
+        DeleteObject(hbm_color);
+        if !hbm_mask.is_null() {
+            DeleteObject(hbm_mask);
+        }
+        hicon
+    }
+
+    pub(super) fn set_badge(hwnd: usize, unread_count: usize) {
+        if hwnd == 0 {
+            return;
+        }
+        if LAST_HWND.load(Ordering::Relaxed) == hwnd
+            && LAST_BADGE.load(Ordering::Relaxed) == unread_count
+        {
+            return;
+        }
+
+        unsafe {
+            let hr_init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+            if hr_init != S_OK && hr_init != S_FALSE && hr_init != RPC_E_CHANGED_MODE {
+                return;
+            }
+            let mut tbl_ptr: *mut c_void = null_mut();
+            let hr_create = CoCreateInstance(
+                &CLSID_TASKBAR_LIST,
+                null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ITASKBAR_LIST3,
+                &mut tbl_ptr,
+            );
+            if hr_create < 0 || tbl_ptr.is_null() {
+                return;
+            }
+
+            let vtable = *(tbl_ptr as *const *const usize);
+            let hr_init_fn: unsafe extern "system" fn(*mut c_void) -> i32 =
+                std::mem::transmute(*vtable.add(VTABLE_HR_INIT));
+            let set_overlay_fn: unsafe extern "system" fn(
+                *mut c_void,
+                HWND,
+                HICON,
+                *const u16,
+            ) -> i32 = std::mem::transmute(*vtable.add(VTABLE_SET_OVERLAY_ICON));
+            let release_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtable.add(VTABLE_RELEASE));
+
+            if hr_init_fn(tbl_ptr) >= 0 {
+                let target_hwnd = hwnd as HWND;
+                let hr = if let Some(bgra) = super::render_taskbar_badge_bgra(unread_count) {
+                    let hicon = create_hicon_from_bgra(&bgra, super::TASKBAR_BADGE_SIZE as i32);
+                    if !hicon.is_null() {
+                        let desc: Vec<u16> = format!("{unread_count} tin nhắn chưa đọc\0")
+                            .encode_utf16()
+                            .collect();
+                        let res = set_overlay_fn(tbl_ptr, target_hwnd, hicon, desc.as_ptr());
+                        DestroyIcon(hicon);
+                        res
+                    } else {
+                        -1
+                    }
+                } else {
+                    set_overlay_fn(tbl_ptr, target_hwnd, null_mut(), null())
+                };
+                if hr >= 0 {
+                    LAST_HWND.store(hwnd, Ordering::Relaxed);
+                    LAST_BADGE.store(unread_count, Ordering::Relaxed);
+                }
+            }
+            release_fn(tbl_ptr);
+        }
+    }
+}
+
+/// Shared with the notification-area icon.
+#[cfg(target_os = "windows")]
+pub(crate) use windows_taskbar_badge::create_hicon_from_bgra;
+
+/// Sync the Windows Taskbar overlay badge icon with the current unread message count.
+#[cfg(target_os = "windows")]
+pub fn set_windows_taskbar_badge(hwnd: usize, unread_count: usize) {
+    windows_taskbar_badge::set_badge(hwnd, unread_count);
+}
+
+/// Reset the cached Windows Taskbar badge so the next frame re-applies it (e.g. after tray restore).
+#[cfg(target_os = "windows")]
+pub fn reset_windows_taskbar_badge_cache() {
+    windows_taskbar_badge::reset_cache();
+}
+
 #[cfg(test)]
 mod dock_badge_tests {
-    use super::format_dock_badge_label;
+    use super::{format_dock_badge_label, render_taskbar_badge_bgra, TASKBAR_BADGE_SIZE};
 
     #[test]
     fn dock_badge_label_formatting() {
@@ -1170,5 +1461,41 @@ mod dock_badge_tests {
         assert_eq!(format_dock_badge_label(99), Some("99".to_string()));
         assert_eq!(format_dock_badge_label(100), Some("99+".to_string()));
         assert_eq!(format_dock_badge_label(999), Some("99+".to_string()));
+    }
+
+    #[test]
+    fn taskbar_badge_bgra_renders_circle_and_digits() {
+        assert!(render_taskbar_badge_bgra(0).is_none());
+        for count in [1usize, 9, 42, 99, 150] {
+            let bgra = render_taskbar_badge_bgra(count).expect("non-zero unread renders badge");
+            assert_eq!(bgra.len(), TASKBAR_BADGE_SIZE * TASKBAR_BADGE_SIZE * 4);
+            assert_eq!(bgra[3], 0, "top-left corner must stay transparent");
+            let white_pixels = bgra
+                .chunks_exact(4)
+                .filter(|px| px[0] == 255 && px[1] == 255 && px[2] == 255 && px[3] == 255)
+                .count();
+            let red_pixels = bgra
+                .chunks_exact(4)
+                .filter(|px| px[2] > 180 && px[1] < 100 && px[3] > 200)
+                .count();
+            assert!(white_pixels > 10, "count {count} must draw white glyph pixels");
+            assert!(red_pixels > 200, "count {count} must draw red circle background");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_taskbar_badge_hicon_and_com_init() {
+        let bgra = render_taskbar_badge_bgra(7).expect("badge bgra");
+        let hicon = unsafe {
+            super::windows_taskbar_badge::create_hicon_from_bgra(
+                &bgra,
+                TASKBAR_BADGE_SIZE as i32,
+            )
+        };
+        assert!(!hicon.is_null(), "CreateIconIndirect must return a valid HICON");
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(hicon);
+        }
     }
 }

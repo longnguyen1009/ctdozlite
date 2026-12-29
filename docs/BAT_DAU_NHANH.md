@@ -59,7 +59,7 @@ Khi mới đăng nhập lần đầu, để kéo lịch sử tin nhắn cũ từ
 
 | Việc muốn làm | Cách thao tác nhanh |
 |---|---|
-| **Gửi ảnh chụp màn hình** | Chụp ảnh màn hình rồi nhấn **`Ctrl + V`** (Windows/Linux) hoặc **`Cmd + V`** (macOS) trực tiếp vào ô chat — hoặc kéo thả ảnh/tệp thẳng vào cửa sổ. |
+| **Gửi ảnh chụp màn hình** | Trên Windows: nhấn **`Ctrl + Alt + S`** (hoặc nút Camera trong khung chat), kéo chọn vùng trên màn hình, có thể vẽ khung đỏ/chèn chữ rồi chọn **Sao chép** để đưa ảnh vào clipboard (sau đó dán vào ô soạn tin nhắn bằng **`Ctrl + V`** nếu muốn), hoặc chọn **Vào chat** để chèn thẳng ảnh vào ô soạn tin nhắn hiện tại (chưa tự gửi). Cách khác: chụp ảnh màn hình rồi nhấn **`Ctrl + V`** (Windows/Linux) hoặc **`Cmd + V`** (macOS) trực tiếp vào ô chat — hoặc kéo thả ảnh/tệp thẳng vào cửa sổ. |
 | **Thả tim / Trả lời nhanh** | Rê chuột qua bong bóng tin nhắn để bấm **`❤️`**, **Trả lời**, **Chuyển tiếp** — hoặc nhấn **chuột phải** để hiện đủ menu (sao chép, ghim, thu hồi, xoá phía tôi). |
 | **Tìm bạn bè / tin nhắn cũ** | Gõ vào ô tìm kiếm phía trên danh sách chat — hỗ trợ **gõ không dấu** (ví dụ gõ `tuan anh` vẫn ra `Tuấn Anh`). |
 | **Xem tài liệu ngay trong app** | Bấm trực tiếp vào tệp **PDF, Word, Excel, PowerPoint, ảnh, tệp nén** để xem trước luôn mà không cần mở phần mềm ngoài. |

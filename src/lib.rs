@@ -45,6 +45,9 @@ pub mod session_vault;
 pub mod single_instance;
 /// Deferred raise/focus after tray or second-instance show (X11 YesWait + Wayland).
 pub mod window_activate;
+/// Updates for installations from a `.deb` or `.rpm`, through the system package manager.
+#[cfg(target_os = "linux")]
+pub mod linux_package;
 /// Exit with `_exit` when the X server connection is lost, instead of hanging in Xlib.
 #[cfg(target_os = "linux")]
 pub mod x11_io_error;
@@ -85,6 +88,10 @@ pub mod mem_compact;
 pub mod updater;
 /// Scheduled message queue backed by SQLite (#38, #24).
 pub mod scheduler;
+/// Global screenshot capture, annotation rasterization and clipboard export.
+pub mod screen_capture;
+/// Newline command and result framing for the on-demand screenshot helper process.
+pub mod screenshot_ipc;
 /// Local HTTP REST API, MCP JSON-RPC 2.0 server, and auto-reply rules (#35).
 pub mod agent;
 pub mod api_mcp;
@@ -94,6 +101,8 @@ pub mod llm;
 /// Shared backend for chat/message/reaction banners
 /// (DailyNotifier is intentionally NOT used: its payload is hardcoded generic).
 pub mod os_notify;
+/// Native Windows 11 WinRT Toast Notifications with rounded avatar and inline Quick Reply (#288).
+pub mod windows_toast;
 /// OS light/dark preference for the GUI "system" theme mode (Linux via gsettings).
 pub mod os_theme;
 pub mod thread_script;
@@ -107,3 +116,4 @@ pub mod startup_diagnostics;
 
 /// Clipboard DIB/PNG encoding & checked decoding across platforms.
 pub mod clipboard_dib;
+mod native_video_session;

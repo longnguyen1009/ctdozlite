@@ -300,3 +300,131 @@ pub fn encode_image_bytes_for_clipboard(raw_bytes: &[u8]) -> Result<(Vec<u8>, Ve
 
     Ok((png_bytes, dib_bytes))
 }
+
+/// Hard timeout for external clipboard helper processes (`xclip`, `wl-paste`, `wl-copy`) so an
+/// unresponsive X11/Wayland clipboard owner can never freeze the GUI or leak orphan children.
+pub const CLIPBOARD_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Returns `true` when an X11 `xclip -o -t TARGETS` listing advertises a plain-text target.
+///
+/// Prevents reading raw PNG bytes as text when the clipboard holds only an image (#420).
+pub fn x11_targets_advertise_text(targets_stdout: &str) -> bool {
+    targets_stdout.lines().any(|line| {
+        let atom = line.trim();
+        matches!(atom, "UTF8_STRING" | "STRING" | "TEXT" | "text/plain")
+            || atom.starts_with("text/plain;")
+    })
+}
+
+/// Returns `true` when an X11 `xclip -o -t TARGETS` listing advertises `text/uri-list`.
+pub fn x11_targets_advertise_uri_list(targets_stdout: &str) -> bool {
+    targets_stdout.lines().any(|line| {
+        let atom = line.trim();
+        atom == "text/uri-list" || atom.starts_with("text/uri-list;")
+    })
+}
+
+/// Returns `true` when an X11 `xclip -o -t TARGETS` listing advertises `image/png`.
+pub fn x11_targets_advertise_image(targets_stdout: &str) -> bool {
+    targets_stdout.lines().any(|line| {
+        let atom = line.trim();
+        atom == "image/png" || atom.starts_with("image/png;")
+    })
+}
+
+/// Execute a clipboard helper subprocess with optional bounded `stdin`, optional bounded `stdout`
+/// (`max_output_bytes == 0` redirects `stdout` to null for write-only helpers), and a hard
+/// `timeout` that kills and reaps the child process so it cannot hang or leak orphans (#420).
+pub fn run_clipboard_command_bounded(
+    cmd: &mut std::process::Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(if max_output_bytes > 0 {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stderr(Stdio::null());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn clipboard helper: {e}"))?;
+
+    let stdin_thread = stdin_bytes.and_then(|bytes| {
+        child.stdin.take().map(|mut stdin| {
+            let payload = bytes.to_vec();
+            std::thread::spawn(move || {
+                let res = stdin.write_all(&payload).and_then(|()| stdin.flush());
+                drop(stdin);
+                res
+            })
+        })
+    });
+
+    let stdout_thread = if max_output_bytes > 0 {
+        child.stdout.take().map(|stdout| {
+            std::thread::spawn(move || {
+                let cap = max_output_bytes.saturating_add(1) as u64;
+                let mut buf = Vec::new();
+                let _ = stdout.take(cap).read_to_end(&mut buf);
+                buf
+            })
+        })
+    } else {
+        None
+    };
+
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "clipboard helper timed out after {} ms",
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("clipboard helper wait failed: {e}"));
+            }
+        }
+    };
+
+    if let Some(handle) = stdin_thread {
+        if let Ok(Err(e)) = handle.join() {
+            return Err(format!("clipboard helper stdin failed: {e}"));
+        }
+    }
+
+    let output = stdout_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        return Err(format!("clipboard helper exited with {status}"));
+    }
+    if max_output_bytes > 0 && output.len() > max_output_bytes {
+        return Err(format!(
+            "clipboard helper output exceeded {} bytes",
+            max_output_bytes
+        ));
+    }
+    Ok(output)
+}

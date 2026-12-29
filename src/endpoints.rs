@@ -82,10 +82,24 @@ pub fn service(key: &str) -> Option<&'static str> {
         .map(|(_, v)| *v)
 }
 
-/// Trusted Zalo domain suffixes eligible for authenticated downloads and cookie attachment.
-const TRUSTED_ZALO_SUFFIXES: &[&str] = &["zalo.me", "zdn.vn", "zadn.vn", "zaloapp.com"];
+/// Trusted Zalo domain suffixes a download may *start* on and that may receive session
+/// cookies. This list gates the initial URL (chosen by the message/sender) and cookie
+/// attachment only; redirect hops are validated by form instead, because Zalo keeps
+/// moving storage between CDN domains (`dlfl.vn` -> `flchat.vn`, #436).
+/// `zdn.vn` serves the photo/file CDN (`photo-stal-*`, `f*-zfcloud-*`); its storage siblings
+/// `dlfl.vn`/`dlfl.me` (`file-stal-*`) and `dlmd.me` (`video-stal-*`) serve incoming
+/// file/video attachments and resolve into the same Zalo serving ranges (#363).
+const TRUSTED_ZALO_SUFFIXES: &[&str] = &[
+    "zalo.me",
+    "zdn.vn",
+    "zadn.vn",
+    "zaloapp.com",
+    "dlfl.vn",
+    "dlfl.me",
+    "dlmd.me",
+];
 
-/// Maximum number of validated HTTPS hops allowed for trusted Zalo downloads.
+/// Maximum number of validated HTTPS redirect hops allowed for one download.
 const MAX_TRUSTED_REDIRECTS: usize = 5;
 
 /// Return whether a normalized lowercase DNS hostname matches a trusted Zalo suffix
@@ -99,29 +113,35 @@ fn host_matches_trusted_zalo_suffix(host: &str) -> bool {
     })
 }
 
-/// Validate a parsed `reqwest::Url` against the trusted Zalo HTTPS domain allowlist:
-/// requires `https`, `Host::Domain(_)` (rejects IPv4/IPv6 literals), empty userinfo,
-/// default or explicit port 443, and a trusted Zalo host suffix.
-fn is_trusted_zalo_parsed_url(parsed: &reqwest::Url) -> bool {
+/// Return the normalized lowercase DNS host when `parsed` has the exact form a download
+/// may ever touch: `https`, `Host::Domain(_)` (rejects IPv4/IPv6 literals), empty
+/// userinfo, and default or explicit port 443. The host itself is not checked here.
+fn https_domain_host(parsed: &reqwest::Url) -> Option<String> {
     if parsed.scheme() != "https"
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || !matches!(parsed.port(), None | Some(443))
     {
-        return false;
+        return None;
     }
-    let Some(domain) = parsed.domain() else {
-        return false;
-    };
+    let domain = parsed.domain()?;
     let host = domain.to_ascii_lowercase();
     if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
-        return false;
+        return None;
     }
-    host_matches_trusted_zalo_suffix(&host)
+    Some(host)
+}
+
+/// Validate a parsed `reqwest::Url` against the trusted Zalo HTTPS domain allowlist:
+/// the strict host form above plus a trusted Zalo host suffix. Used for the initial,
+/// sender-chosen download URL and for deciding cookie eligibility.
+fn is_trusted_zalo_parsed_url(parsed: &reqwest::Url) -> bool {
+    https_domain_host(parsed).is_some_and(|host| host_matches_trusted_zalo_suffix(&host))
 }
 
 /// Return whether `url` is a trusted HTTPS Zalo download URL (`*.zalo.me`, `*.zdn.vn`,
-/// `*.zadn.vn`, `*.zaloapp.com`, exact or subdomain) safe for authenticated sync/backup downloads.
+/// `*.zadn.vn`, `*.zaloapp.com`, `*.dlfl.vn`, `*.dlfl.me`, `*.dlmd.me`, exact or subdomain)
+/// safe for authenticated sync/backup downloads.
 pub fn is_trusted_zalo_download_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -133,23 +153,104 @@ pub fn is_trusted_zalo_download_url(url: &str) -> bool {
     is_trusted_zalo_parsed_url(&parsed)
 }
 
+/// Describe why `url` fails the trusted-download allowlist as
+/// `host=<redacted-host> category=<scheme|userinfo|port|host|invalid>`, returning
+/// `None` when the URL is trusted. Only the parsed domain is included — never the
+/// path, query, userinfo values or any token — so the diagnostic is safe to surface
+/// in user-facing errors and logs (#363).
+pub fn trusted_download_rejection_diagnostic(url: &str) -> Option<String> {
+    if is_trusted_zalo_download_url(url) {
+        return None;
+    }
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Some("host=<invalid> category=invalid".to_string());
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return Some("host=<invalid> category=invalid".to_string());
+    };
+    let host = match parsed.domain() {
+        Some(domain) => domain.to_ascii_lowercase(),
+        None if parsed.host_str().is_some() => "<ip-literal>".to_string(),
+        None => "<no-host>".to_string(),
+    };
+    let category = if parsed.scheme() != "https" {
+        "scheme"
+    } else if !parsed.username().is_empty() || parsed.password().is_some() {
+        "userinfo"
+    } else if !matches!(parsed.port(), None | Some(443)) {
+        "port"
+    } else {
+        "host"
+    };
+    Some(format!("host={host} category={category}"))
+}
+
 /// Return whether `url` points to a trusted HTTPS Zalo host eligible to receive session cookies
 /// (`zpw_sek` / `zpw_uin`).
 pub fn is_trusted_zalo_cookie_host(url: &str) -> bool {
     is_trusted_zalo_download_url(url)
 }
 
-/// Build a `reqwest` redirect policy that only follows HTTPS redirects to trusted Zalo hosts
-/// (capped at `MAX_TRUSTED_REDIRECTS` hops) so 30x redirects cannot leak `zpw_sek` / `zpw_uin`
-/// cookies to non-Zalo hosts or downgrade to plain HTTP.
-pub fn trusted_zalo_redirect_policy() -> reqwest::redirect::Policy {
+/// What a redirect policy may do with one 30x hop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectDecision {
+    /// Follow the hop: it has the valid HTTPS host form and the hop budget remains.
+    Follow,
+    /// Refuse: following would exceed [`MAX_TRUSTED_REDIRECTS`] hops.
+    TooManyRedirects,
+    /// Refuse: the target downgrades to HTTP, carries userinfo, uses a non-443 port,
+    /// or is not a DNS host at all.
+    InvalidRedirect,
+}
+
+/// Decide one redirect hop by form only, never by domain suffix (#436). The initial URL
+/// has already passed [`is_trusted_zalo_download_url`]; from there the server picks the
+/// hops and Zalo rotates storage CDN domains (`dlfl.vn` -> `flchat.vn`) without notice.
+/// Session cookies stay protected by the cookie jar's domain matching: `zpw_sek` is only
+/// seeded for API/service domains, so it is never sent to a new CDN host.
+pub fn redirect_decision(url: &reqwest::Url, previous_count: usize) -> RedirectDecision {
+    if previous_count >= MAX_TRUSTED_REDIRECTS {
+        RedirectDecision::TooManyRedirects
+    } else if https_domain_host(url).is_some() {
+        RedirectDecision::Follow
+    } else {
+        RedirectDecision::InvalidRedirect
+    }
+}
+
+/// Diagnostic for a redirect hop that is followable by form but leaves the trusted
+/// suffix list, as `host=<domain> category=redirect-outside-allowlist`. Only the parsed
+/// domain is included — never path, query, userinfo or tokens — so it is safe to log;
+/// `None` for trusted suffixes and for hops [`redirect_decision`] would refuse anyway.
+pub fn redirect_outside_allowlist_diagnostic(url: &reqwest::Url) -> Option<String> {
+    let host = https_domain_host(url)?;
+    if host_matches_trusted_zalo_suffix(&host) {
+        return None;
+    }
+    Some(format!("host={host} category=redirect-outside-allowlist"))
+}
+
+/// Build a `reqwest` redirect policy for downloads whose initial URL already passed
+/// [`is_trusted_zalo_download_url`]. Hops are followed by form (see
+/// [`redirect_decision`]) instead of by suffix, capped at
+/// [`MAX_TRUSTED_REDIRECTS`] hops, so a Zalo CDN rename cannot break downloads;
+/// hops outside the trusted suffix list are logged host-only for audit (#436).
+pub fn download_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= MAX_TRUSTED_REDIRECTS {
-            attempt.error("too many redirects")
-        } else if is_trusted_zalo_parsed_url(attempt.url()) {
-            attempt.follow()
-        } else {
-            attempt.error("redirect to untrusted host blocked")
+        match redirect_decision(attempt.url(), attempt.previous().len()) {
+            RedirectDecision::Follow => {
+                if let Some(diagnostic) = redirect_outside_allowlist_diagnostic(attempt.url()) {
+                    crate::logger::log_sync(&format!(
+                        "download redirect outside trusted allowlist: {diagnostic}"
+                    ));
+                }
+                attempt.follow()
+            }
+            RedirectDecision::TooManyRedirects => attempt.error("too many redirects"),
+            RedirectDecision::InvalidRedirect => {
+                attempt.error("redirect to non-https or malformed host refused")
+            }
         }
     })
 }

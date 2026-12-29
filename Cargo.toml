@@ -1,6 +1,6 @@
 [package]
 name = "ctdozlite"
-version = "0.2.0-beta"
+version = "0.2.1"
 edition = "2021"
 authors = ["TIPC1110 <tienichpc1110@gmail.com>", "Đỗ Thành (thanhdo1110) <https://github.com/thanhdo1110>"]
 description = "Lightweight, high-performance native Zalo PC client written in Rust (zero Node.js, zero Electron)"
@@ -34,8 +34,10 @@ anyhow = "1"
 qrcode = { version = "0.14.1", default-features = false }
 # `wayland` / `x11` compile egui-winit's Linux window attributes. Without `wayland` the xdg_toplevel app_id is
 # never sent, so docks cannot match the window to ctdozlite.desktop (enforced by R13 in scripts/check_invariants.py).
-eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+# `clipboard` / `links` carry copied text to other apps and open web links (tests/egui_038_regressions.rs).
+eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm"] }
+ab_glyph = "0.2"
 ratatui = "0.30"
 crossterm = "0.29"
 rusqlite = { version = "0.44", features = ["bundled", "blob"] }
@@ -51,7 +53,7 @@ getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 zip = "9.4.2"
 quick-xml = "0.42.0"
 pdf-extract = "0.12.1"
-calamine = "0.38.0"
+calamine = "0.41.0"
 cfb = "0.16.0"
 rhai = "1"
 tar = "0.4"
@@ -62,8 +64,11 @@ resvg = { version = "0.51.0", default-features = false, features = ["svgz", "ras
 ctdozlite-native-video-codec = { path = "crates/native-video-codec" }
 ctdozlite-native-video-ingress = { path = "crates/native-video-ingress" }
 emojis = "0.9"
+ctdozlite-native-video-capture = { path = "crates/native-video-capture" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Direct X11 image clipboard ownership so large PNG copies stay alive without xclip INCR stalls (#420; already in the tree via egui-winit).
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
 ksni = "0.3"
 raw-window-handle = "0.6"
@@ -89,6 +94,14 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSS
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "Foundation_Collections",
+    "UI_Notifications",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+] }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -96,6 +109,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
+    "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
@@ -170,6 +184,7 @@ wasm-zproto = ["dep:wasmtime"]
 # Preserve PE debug/symbol metadata on Windows MSVC builds so unsigned binaries and
 # Inno Setup installers do not trigger Microsoft Defender's stripped-PE ML heuristics (#58).
 # Linux release jobs run `strip` explicitly in CI.
+lto = "thin"
 strip = "none"
 
 [profile.preprod]

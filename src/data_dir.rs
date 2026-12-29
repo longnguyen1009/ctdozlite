@@ -1,6 +1,7 @@
 //! Select writable storage before opening sessions, caches, logs, or databases.
 
 use anyhow::{bail, Context, Result};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -147,6 +148,24 @@ pub fn resolve(
     Ok((base, is_private))
 }
 
+/// Arguments that make a new process open the same storage as this one. [`initialize`] changed
+/// the working directory to `data_dir`, so a relative `--data-dir` would no longer lead there.
+pub fn relaunch_args(args: &[String], data_dir: &Path) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--data-dir" {
+            args.next();
+        } else if !arg.starts_with("--data-dir=") {
+            out.push(arg.into());
+            continue;
+        }
+        out.push("--data-dir".into());
+        out.push(data_dir.into());
+    }
+    out
+}
+
 /// Validate storage before any persistent state is opened.
 ///
 /// # Errors
@@ -247,15 +266,61 @@ fn legacy_candidates(target: &Path, cwd: &Path, home: Option<&Path>) -> Vec<Path
     out
 }
 
+/// Top-level directory containing user plugins (`plugin/extension` and `plugin/theme`).
+pub const PLUGIN_ROOT_DIR: &str = "plugin";
+
+/// Directory for installed extensions (`plugin/extension`).
+pub fn plugin_extension_dir() -> PathBuf {
+    Path::new(PLUGIN_ROOT_DIR).join("extension")
+}
+
+/// Directory for custom theme manifests (`plugin/theme`).
+pub fn plugin_theme_dir() -> PathBuf {
+    Path::new(PLUGIN_ROOT_DIR).join("theme")
+}
+
+/// Ensure `plugin/extension` and `plugin/theme` exist, migrating any non-empty legacy
+/// top-level `extensions/` or `themes/` entries into the unified layout without overwriting.
+pub fn ensure_plugin_dirs() {
+    let ext_dir = plugin_extension_dir();
+    let theme_dir = plugin_theme_dir();
+    let _ = std::fs::create_dir_all(&ext_dir);
+    let _ = std::fs::create_dir_all(&theme_dir);
+    migrate_dir_entries(Path::new("extensions"), &ext_dir);
+    migrate_dir_entries(Path::new("themes"), &theme_dir);
+}
+
+fn migrate_dir_entries(legacy_dir: &Path, dest_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(legacy_dir) else {
+        return;
+    };
+    let mut moved_all = true;
+    for entry in entries.flatten() {
+        let src = entry.path();
+        let dst = dest_dir.join(entry.file_name());
+        if dst.exists() {
+            moved_all = false;
+            continue;
+        }
+        if std::fs::rename(&src, &dst).is_err() {
+            moved_all = false;
+        }
+    }
+    if moved_all {
+        let _ = std::fs::remove_dir(legacy_dir);
+    }
+}
+
 /// Top-level entries that make up a data folder. Logs and crash dumps stay behind.
 fn is_data_entry(name: &str) -> bool {
-    const NAMES: [&str; 20] = [
+    const NAMES: [&str; 21] = [
         "zalo_history.db",
         "zalo_history.db-wal",
         "zalo_history.db-shm",
         "app_settings.json",
         "app_lock.json",
         "theme.json",
+        "plugin",
         "themes",
         "plugins",
         "extensions",

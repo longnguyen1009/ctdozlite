@@ -3,17 +3,17 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>ctdozlite v0.1.9 — Client Zalo Desktop thuần Rust (~97 MB RAM)</title>
-<meta name="description" content="ctdozlite v0.1.9: client Zalo Desktop mã nguồn mở viết bằng Rust (~97 MB RAM, 1 tiến trình). Voice native, gợi ý :emoji, copy ảnh clipboard, album mosaic, Win11 DWM và tối ưu Linux Wayland/X11.">
-<meta name="keywords" content="ctdozlite, rust native client, desktop chat client, multi-account, terminal tui, local sqlite, pure-rust sync v2, session_vault, openh264, open source rust">
+<title>ctdozlite v0.2.1 — Client Zalo Desktop thuần Rust (~12 MB RAM)</title>
+<meta name="description" content="ctdozlite v0.2.1: client Zalo Desktop mã nguồn mở viết bằng Rust (~12 MB RAM khi chờ, 1 tiến trình, egui 0.38.1). Upload song song 4 chunk, decode JXL thuần Rust, Theme Giáng sinh/Tết, Plugin & Extension, WinRT Toast và FTS5.">
+<meta name="keywords" content="ctdozlite, rust native client, desktop chat client, multi-account, terminal tui, local sqlite, fts5, theme plugin, extensions, winrt toast, open source rust">
 <meta name="author" content="CTDOTEAM">
 <meta name="robots" content="index, follow">
 <link rel="canonical" href="https://ctdozlite.ctdo.net/">
 
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://ctdozlite.ctdo.net/">
-<meta property="og:title" content="ctdozlite v0.1.9 — Client Zalo Desktop thuần Rust (~97 MB RAM)">
-<meta property="og:description" content="Từ 1.950 MB xuống ~97 MB RAM. 1 tiến trình Rust duy nhất: Voice native, :emoji, album mosaic, Win11 DWM và tối ưu Linux.">
+<meta property="og:title" content="ctdozlite v0.2.1 — Client Zalo Desktop thuần Rust (~12 MB RAM)">
+<meta property="og:description" content="Từ 1.950 MB xuống ~12 MB RAM khi chờ. 1 tiến trình Rust: Upload 4 chunk song song, decode JXL thuần Rust, Theme Giáng sinh/Tết, Plugin & Extension, WinRT Toast và FTS5.">
 <meta property="og:image" content="https://ctdozlite.ctdo.net/assets/og-banner.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
@@ -21,8 +21,8 @@
 <meta property="og:site_name" content="ctdozlite">
 
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="ctdozlite v0.1.9 — Client Zalo Desktop thuần Rust (~97 MB RAM)">
-<meta name="twitter:description" content="Từ 1.950 MB xuống ~97 MB RAM. 1 tiến trình Rust duy nhất cho Windows, macOS và Linux.">
+<meta name="twitter:title" content="ctdozlite v0.2.1 — Client Zalo Desktop thuần Rust (~12 MB RAM)">
+<meta name="twitter:description" content="Từ 1.950 MB xuống ~12 MB RAM khi chờ. Upload 4 chunk song song, decode JXL thuần Rust, Theme Giáng sinh/Tết, Plugin & Extension cho Windows, macOS và Linux.">
 <meta name="twitter:image" content="https://ctdozlite.ctdo.net/assets/og-banner.png">
 
 <script type="application/ld+json">
@@ -34,19 +34,22 @@
   "operatingSystem": "Windows, Linux, macOS",
   "applicationCategory": "CommunicationApplication",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
-  "description": "Client desktop mã nguồn mở viết bằng Rust (~97 MB RAM, 1 tiến trình): tin nhắn thoại native, gợi ý :emoji, copy ảnh clipboard, album mosaic, Win11 DWM và tối ưu Linux.",
-  "softwareVersion": "0.1.9",
+  "description": "Client desktop mã nguồn mở viết bằng Rust (~12 MB RAM khi chờ, 1 tiến trình, egui 0.38.1): Upload song song 4 chunk, decode JXL thuần Rust, Theme Engine Giáng sinh/Tết, Plugin & Extension, thanh RTF, Windows 11 WinRT Toast và FTS5.",
+  "softwareVersion": "0.2.1",
   "author": { "@type": "Organization", "name": "CTDOTEAM", "url": "https://github.com/ctdoteam1110" },
-  "downloadUrl": "https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.9",
+  "downloadUrl": "https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.1",
   "image": "https://ctdozlite.ctdo.net/assets/og-banner.png",
-  "screenshot": "https://ctdozlite.ctdo.net/assets/app-real.png"
+  "screenshot": "https://ctdozlite.ctdo.net/assets/app-real.webp"
 }
 </script>
 
 <link rel="icon" href="assets/app_icon.png">
 <link rel="apple-touch-icon" href="assets/app_icon.png">
+<link rel="preload" as="image" href="assets/app-real.webp" type="image/webp" fetchpriority="high">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://api.github.com">
 <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 
 <style>
@@ -100,6 +103,7 @@ html {
   color-scheme: dark;
   scrollbar-color: var(--border-strong) var(--bg);
 }
+
 [data-theme="light"] { color-scheme: light; }
 
 body {
@@ -111,6 +115,7 @@ body {
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
   caret-color: var(--accent);
+  transition: background-color 280ms var(--ease-out), color 280ms var(--ease-out);
 }
 
 ::selection { background: var(--accent); color: var(--accent-ink); }
@@ -236,20 +241,26 @@ code, .mono { font-family: var(--font-mono); }
 .nav-right { display: flex; align-items: center; gap: 10px; }
 
 .theme-btn {
-  width: 36px;
   height: 36px;
+  padding: 0 12px;
+  gap: 6px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border);
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
   color: var(--text-2);
-  transition: background 180ms var(--ease-out), color 180ms var(--ease-out);
+  transition: background 180ms var(--ease-out), color 180ms var(--ease-out), border-color 180ms var(--ease-out), transform 120ms var(--ease-out);
 }
-.theme-btn:hover { background: var(--surface-hover); color: var(--text); }
-.theme-btn svg { width: 16px; height: 16px; }
-[data-theme="dark"] .icon-moon { display: none; }
-[data-theme="light"] .icon-sun { display: none; }
+.theme-btn:hover { background: var(--surface-hover); color: var(--text); border-color: var(--border-strong); }
+.theme-btn:active { transform: scale(0.97); }
+.theme-btn svg { width: 15px; height: 15px; flex-shrink: 0; }
+.theme-btn .icon-sun, .theme-btn .icon-moon { display: none; }
+[data-theme="dark"] .theme-btn .icon-moon { display: block; }
+[data-theme="light"] .theme-btn .icon-sun { display: block; }
 
 .motion-btn {
   height: 36px;
@@ -288,6 +299,7 @@ code, .mono { font-family: var(--font-mono); }
   transition: background 180ms var(--ease-out), border-color 180ms var(--ease-out), filter 180ms var(--ease-out);
   will-change: transform;
 }
+.btn:active { transform: scale(0.97); }
 .btn-sm { height: 36px; padding: 0 16px; font-size: 13px; }
 .btn-primary { background: var(--accent); color: var(--accent-ink); }
 .btn-primary:hover { filter: brightness(1.08); }
@@ -845,6 +857,8 @@ footer {
 
 @media (prefers-reduced-motion: reduce) {
   html:not([data-motion="full"]) .ribbon-track { transform: none !important; }
+  html:not([data-motion="full"]) .stage-float,
+  html:not([data-motion="full"]) .term-cursor { animation: none !important; }
 }
 </style>
 </head>
@@ -857,14 +871,14 @@ footer {
 <header class="site-header">
   <div class="wrap nav-row">
     <a class="brand" href="#top">
-      <img src="assets/app_icon.png" width="26" height="26" alt="ctdozlite">
+      <img src="assets/app_icon-64.webp" width="26" height="26" decoding="async" alt="ctdozlite">
       <span>ctdozlite</span>
-      <span class="ver-pill">v0.1.9</span>
+      <span class="ver-pill">v0.2.1</span>
     </a>
 
     <nav class="nav-links" aria-label="Điều hướng chính">
       <a href="#ram">Hiệu năng</a>
-      <a href="#whats-new">v0.1.9</a>
+      <a href="#whats-new" class="js-ver-tag">v0.2.1</a>
       <a href="#download">Tải về</a>
     </nav>
 
@@ -873,11 +887,12 @@ footer {
         <i class="m-dot" aria-hidden="true"></i>
         <span id="motionLabel">Motion</span>
       </button>
-      <button class="theme-btn" id="themeToggle" type="button" aria-label="Đổi giao diện Sáng/Tối">
+      <button class="theme-btn" id="themeToggle" type="button" aria-label="Đổi chủ đề Tối / Sáng">
         <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
         <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        <span id="themeLabel">Tối</span>
       </button>
-      <a class="btn btn-primary btn-sm nav-cta-desktop magnetic" href="#download">Tải v0.1.9</a>
+      <a class="btn btn-primary btn-sm nav-cta-desktop magnetic js-ver-dl-short" href="#download">Tải v0.2.1</a>
       <button class="nav-toggle" id="navToggle" type="button" aria-label="Mở menu" aria-expanded="false" aria-controls="mobileMenu">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
       </button>
@@ -885,8 +900,8 @@ footer {
   </div>
   <div class="mobile-menu" id="mobileMenu">
     <a href="#ram">Hiệu năng</a>
-    <a href="#whats-new">v0.1.9</a>
-    <a href="#download">Tải về v0.1.9</a>
+    <a href="#whats-new" class="js-ver-tag">v0.2.1</a>
+    <a href="#download" class="js-ver-dl-long">Tải về v0.2.1</a>
   </div>
 </header>
 
@@ -896,17 +911,17 @@ footer {
       <div class="hero-top">
         <h1>
           <span class="hero-line"><span class="hero-line-inner">Nhắn tin máy tính.</span></span>
-          <span class="hero-line"><span class="hero-line-inner"><span class="accent-word">~97 MB RAM.</span> Không Electron.</span></span>
+          <span class="hero-line"><span class="hero-line-inner"><span class="accent-word">~12 MB RAM.</span> Không Electron.</span></span>
         </h1>
         <p class="hero-sub">
-          Client Zalo Desktop thuần Rust cho Windows, macOS và Linux. Một tiến trình duy nhất, mở dưới 0,15 giây, mã nguồn mở.
+          Client Zalo Desktop thuần Rust (<code>egui 0.38.1</code>) cho Windows, macOS và Linux. Theme Giáng sinh/Tết, nền tảng Plugin &amp; Extension, mở dưới 0,15 giây, mã nguồn mở.
         </p>
         <div class="hero-cta">
           <a class="btn btn-primary magnetic" href="#download">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
-            Tải về v0.1.9
+            <span class="js-ver-dl-long">Tải về v0.2.1</span>
           </a>
-          <a class="btn btn-ghost magnetic" href="#ram">Xem nén 1.950 → 97 MB</a>
+          <a class="btn btn-ghost magnetic" href="#ram">Xem nén 1.950 → 12 MB</a>
           <a class="btn btn-ghost magnetic" href="https://github.com/ctdoteam1110/ctdozlite" target="_blank" rel="noreferrer">GitHub</a>
         </div>
       </div>
@@ -915,25 +930,28 @@ footer {
         <div class="stage-window" id="heroStage">
           <div class="stage-bar">
             <div class="stage-dots" aria-hidden="true"><i></i><i></i><i></i></div>
-            <span style="display:inline-flex;align-items:center;gap:8px;"><i class="live-dot" aria-hidden="true"></i>ctdozlite v0.1.9 — Native Rust</span>
-            <span id="heroRamBadge" class="num">~97 MB · 1 process</span>
+            <span style="display:inline-flex;align-items:center;gap:8px;"><i class="live-dot" aria-hidden="true"></i>ctdozlite <span class="js-ver-tag">v0.2.1</span> — Native Rust (egui 0.38.1)</span>
+            <span id="heroRamBadge" class="num">~12 MB · 1 process</span>
           </div>
-          <img src="assets/app-real.png" width="1600" height="1098" decoding="async" alt="Giao diện thật của ctdozlite v0.1.9 trên Windows 11">
+          <picture>
+            <source srcset="assets/app-real.webp" type="image/webp">
+            <img src="assets/app-real.png" width="1600" height="1098" fetchpriority="high" decoding="async" alt="Giao diện thật của ctdozlite v0.2.1 trên Windows 11">
+          </picture>
         </div>
       </div>
     </div>
 
-    <div class="kinetic-ribbon" aria-label="Điểm nổi bật v0.1.9">
+    <div class="kinetic-ribbon" aria-label="Điểm nổi bật v0.2.1">
       <div class="ribbon-track" id="ribbonTrack">
-        <span>~97 MB RAM</span><i class="ribbon-dot"></i>
-        <span>1 TIẾN TRÌNH RUST</span><i class="ribbon-dot"></i>
-        <span>VOICE NATIVE 2X</span><i class="ribbon-dot"></i>
-        <span>GỢI Ý :EMOJI</span><i class="ribbon-dot"></i>
-        <span>COPY ẢNH &amp; ALBUM MOSAIC</span><i class="ribbon-dot"></i>
-        <span>WIN11 DWM SNAP</span><i class="ribbon-dot"></i>
-        <span>LINUX WAYLAND / X11</span><i class="ribbon-dot"></i>
-        <span>GỌI VIDEO OPENH264</span><i class="ribbon-dot"></i>
-        <span>PURE-RUST SYNC V2</span>
+        <span>~12 MB RAM KHI CHỜ</span><i class="ribbon-dot"></i>
+        <span>THEME GIÁNG SINH / TẾT</span><i class="ribbon-dot"></i>
+        <span>PLUGIN &amp; EXTENSIONS</span><i class="ribbon-dot"></i>
+        <span>RTF CTRL+SHIFT+X</span><i class="ribbon-dot"></i>
+        <span>WIN11 WINRT TOAST</span><i class="ribbon-dot"></i>
+        <span>TASKBAR &amp; DOCK BADGE</span><i class="ribbon-dot"></i>
+        <span>KHÔI PHỤC TIN 5S</span><i class="ribbon-dot"></i>
+        <span>TÌM KIẾM FTS5</span><i class="ribbon-dot"></i>
+        <span>WEBCAM NATIVE</span>
       </div>
     </div>
   </section>
@@ -943,14 +961,14 @@ footer {
     <div class="wrap">
       <div class="ram-cinema" id="ramCinema">
         <div class="ram-top">
-          <h2>Từ 1.950 MB xuống 97 MB.</h2>
-          <span class="ram-hint">Windows 11 · Working Set sau 15s ổn định</span>
+          <h2>Từ 1.950 MB xuống 12 MB.</h2>
+          <span class="ram-hint">Windows 11 · Private WS khi chờ (v0.2.1 · egui 0.38.1)</span>
         </div>
 
         <div class="ram-grid">
           <div>
             <div class="ram-readout">
-              <span class="ram-big num" id="ramValue">97</span>
+              <span class="ram-big num" id="ramValue">12</span>
               <span class="ram-unit">MB</span>
             </div>
             <div class="ram-label">Một tiến trình Rust duy nhất thay cho 7 tiến trình Chromium/Electron.</div>
@@ -966,8 +984,8 @@ footer {
             </div>
             <div class="ram-bar-row">
               <div class="ram-bar-meta">
-                <span>ctdozlite (Rust Native · <span id="procCount" class="num">1</span> tiến trình)</span>
-                <strong class="num" id="ramBarText">~97 MB</strong>
+                <span>ctdozlite v0.2.1 (Rust Native · <span id="procCount" class="num">1</span> tiến trình)</span>
+                <strong class="num" id="ramBarText">~12 MB</strong>
               </div>
               <div class="ram-track"><div class="ram-fill ram-fill-rust" id="ramFillRust"></div></div>
             </div>
@@ -975,9 +993,9 @@ footer {
         </div>
 
         <div class="ram-specs">
-          <div class="ram-spec"><strong class="num">&gt;94%</strong><span>RAM được giải phóng</span></div>
+          <div class="ram-spec"><strong class="num">&gt;95%</strong><span>RAM được giải phóng</span></div>
           <div class="ram-spec"><strong class="num">&lt; 0,15s</strong><span>Thời gian mở cửa sổ</span></div>
-          <div class="ram-spec"><strong class="num">45–65 MB</strong><span>Private Memory khi chờ</span></div>
+          <div class="ram-spec"><strong class="num">10,6–12,9 MB</strong><span>Private WS khi chờ</span></div>
           <div class="ram-spec"><strong class="num">~17,2 MB</strong><span>Binary sau khi strip</span></div>
         </div>
       </div>
@@ -988,8 +1006,8 @@ footer {
   <section class="ledger-section" id="whats-new">
     <div class="wrap">
       <div class="ledger-head">
-        <h2>Giao diện thật trên v0.1.9.</h2>
-        <a href="https://github.com/ctdoteam1110/ctdozlite/blob/main/CHANGELOG.md#019---2026-12-21" target="_blank" rel="noreferrer">Xem đầy đủ Changelog &rarr;</a>
+        <h2>Có gì mới trên <span class="js-ver-tag">v0.2.1</span>.</h2>
+        <a href="https://github.com/ctdoteam1110/ctdozlite/blob/main/CHANGELOG.md#020---2026-12-23" target="_blank" rel="noreferrer">Xem đầy đủ Changelog &rarr;</a>
       </div>
 
       <!-- Interactive Dark / Light Wipe Slider -->
@@ -1017,34 +1035,34 @@ footer {
         <div class="ledger-list" role="tablist" aria-label="Ảnh chụp tính năng nổi bật">
           <button class="ledger-row active" type="button" role="tab" aria-selected="true" data-shot="emoji">
             <div class="ledger-row-top">
-              <h3>Gợi ý :emoji shortcode</h3>
-              <span class="pill-link">PR #318</span>
+              <h3>Theme Giáng sinh / Tết &amp; Plugin</h3>
+              <span class="pill-link">plugin/</span>
             </div>
-            <p>Gõ <code>:shortcode</code> trong khung chat để chèn nhanh Twemoji bằng Tab/Enter mà không mất bản nháp.</p>
+            <p>Theme Plugin Engine (tuyết rơi, hoa mai, 0% CPU khi ẩn) + kho tiện ích mở rộng thuần Rust trong <code>plugin/extension/</code> &amp; <code>plugin/theme/</code>.</p>
           </button>
 
           <button class="ledger-row" type="button" role="tab" aria-selected="false" data-shot="stickers">
             <div class="ledger-row-top">
-              <h3>Nhãn dán &amp; Emoji nổi</h3>
-              <span class="pill-link">Kho 356+</span>
+              <h3>Định dạng RTF &amp; 85+ Emoji Zalo</h3>
+              <span class="pill-link">Ctrl+Shift+X</span>
             </div>
-            <p>Popover nổi tìm kiếm nhãn dán tiếng Việt, dock chuyển bộ nhanh, kèm tin nhắn thoại native tốc độ 1x–2x.</p>
+            <p>Thanh định dạng 1 hàng (Đậm, Nghiêng, Màu chữ, Danh sách) bôi đen tự do + hỗ trợ đầy đủ <code>:B</code>, <code>:D</code>, <code>/-beer</code> và gợi ý <code>:emoji</code>.</p>
           </button>
 
           <button class="ledger-row" type="button" role="tab" aria-selected="false" data-shot="print">
             <div class="ledger-row-top">
-              <h3>In ảnh trực tiếp &amp; Copy ảnh</h3>
-              <span class="pill-link">#277 · #306</span>
+              <h3>Windows 11 Toast, Taskbar &amp; Khôi phục 5s</h3>
+              <span class="pill-link">#288 · #354</span>
             </div>
-            <p>Cửa sổ in WYSIWYG (8 khổ giấy, lưới 1–9 ảnh, lưu PNG) kèm sao chép ảnh bitmap <code>Ctrl+C</code> và album mosaic.</p>
+            <p>Thông báo gốc Windows 11 kèm avatar tròn + Trả lời nhanh, badge chưa đọc trên Taskbar/Dock, popup Hồ sơ và thanh Khôi phục 5s khi xóa/thu hồi.</p>
           </button>
 
           <button class="ledger-row" type="button" role="tab" aria-selected="false" data-shot="call">
             <div class="ledger-row-top">
-              <h3>Gọi Video ZRTP &amp; Linux / Win11</h3>
-              <span class="pill-link">OpenH264</span>
+              <h3>Webcam Native, FTS5 &amp; Xem file 64 MB</h3>
+              <span class="pill-link">egui 0.38.1</span>
             </div>
-            <p>Gọi thoại/video thuần Rust mã hóa ZRTP, cửa sổ Win11 DWM (#293) và trọn bộ bản vá Linux Wayland/X11/D-Bus.</p>
+            <p>Gọi video ZRTP webcam native, tìm kiếm không dấu FTS5, mở file trực tiếp trong app kèm hộp thoại Lưu thành (Save As) và tiếp tục tải bị đứt.</p>
           </button>
         </div>
 
@@ -1070,7 +1088,10 @@ footer {
             <p>Chuyển ngay trong GUI hoặc chạy tách biệt bằng <code>--profile</code> / <code>--data-dir</code>.</p>
           </div>
           <div class="duo-shot">
-            <img src="assets/multi-account.png" width="1280" height="658" loading="lazy" decoding="async" alt="Ba cửa sổ ctdozlite chạy song song ba tài khoản riêng biệt">
+            <picture>
+              <source srcset="assets/multi-account.webp" type="image/webp">
+              <img src="assets/multi-account.png" width="1280" height="658" loading="lazy" decoding="async" alt="Ba cửa sổ ctdozlite chạy song song ba tài khoản riêng biệt">
+            </picture>
           </div>
         </div>
 
@@ -1081,11 +1102,11 @@ footer {
           </div>
           <div class="term-box" id="termBox">
             <div class="term-line term-cmd">$ <span id="termCmd">ctdozlite --tui --qr</span></div>
-            <div class="term-line term-dim">ctdozlite v0.1.9 · Pure-Rust Sync V2</div>
-            <div class="term-line"><span class="term-ok">OK</span> session_vault (DPAPI / machine AEAD)</div>
-            <div class="term-line"><span class="term-ok">OK</span> accounts/&lt;uin&gt;_history.db (SQLite WAL v8)</div>
-            <div class="term-line"><span class="term-ok">OK</span> Local REST / MCP ready · Telegram bridge idle</div>
-            <div class="term-line"><span class="term-ok">OK</span> WebSocket connected · 1 process · ~97 MB RAM<span class="term-cursor" aria-hidden="true"></span></div>
+            <div class="term-line term-dim">ctdozlite v0.2.1 · egui 0.38.1 · Pure-Rust Sync V2</div>
+            <div class="term-line"><span class="term-ok">OK</span> plugin/theme + plugin/extension (3 community packs)</div>
+            <div class="term-line"><span class="term-ok">OK</span> accounts/&lt;uin&gt;_history.db (SQLite WAL v10 · FTS5)</div>
+            <div class="term-line"><span class="term-ok">OK</span> Local REST / MCP ready · Win11 WinRT Toast wired</div>
+            <div class="term-line"><span class="term-ok">OK</span> WebSocket connected · 1 process · ~12 MB RAM<span class="term-cursor" aria-hidden="true"></span></div>
           </div>
         </div>
       </div>
@@ -1097,17 +1118,17 @@ footer {
     <div class="wrap">
       <div class="dl-head-row">
         <div class="sec-head">
-          <h2 id="dlTitle">Tải xuống v0.1.9 (Ổn định)</h2>
+          <h2 id="dlTitle">Tải xuống v0.2.1 (Chính thức)</h2>
           <p>Biên dịch tự động qua GitHub Actions kèm <code>SHA256SUMS.txt</code>.</p>
         </div>
         <div class="ch-switch" role="tablist" aria-label="Chọn kênh phát hành">
-          <button class="ch-btn active" type="button" role="tab" aria-selected="true" data-dl-channel="stable">Ổn định · v0.1.9</button>
-          <button class="ch-btn" type="button" role="tab" aria-selected="false" data-dl-channel="beta">Beta · v0.1.9-beta.4</button>
+          <button class="ch-btn active" type="button" role="tab" aria-selected="true" data-dl-channel="stable">Chính thức · v0.2.1</button>
+          <button class="ch-btn" type="button" role="tab" aria-selected="false" data-dl-channel="beta">Thử nghiệm · v0.2.1-beta3</button>
         </div>
       </div>
 
       <div class="dl-note" id="dlBetaNote" hidden>
-        Đang chọn <strong>v0.1.9-beta.4</strong> (Pre-release). Khuyến nghị tải bản ổn định <strong>v0.1.9</strong> cho sử dụng hàng ngày.
+        Đang chọn <strong id="dlBetaVer">v0.2.1-beta3</strong> (bản thử nghiệm Pre-release mới nhất). Nếu cần ổn định tuyệt đối, chọn bản chính thức.
       </div>
 
       <div class="dl-grid">
@@ -1118,10 +1139,10 @@ footer {
             <span class="dl-arch">x86_64</span>
           </div>
           <p>Bộ cài đặt chuẩn hoặc bản Portable chạy ngay trên Windows 10/11.</p>
-          <a class="btn btn-primary magnetic" data-asset-key="win_setup" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/ctdozlite-0.1.9-setup-windows-x86_64.exe" target="_blank" rel="noreferrer">Tải bộ cài (.exe)</a>
+          <a class="btn btn-primary magnetic" data-asset-key="win_setup" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/ctdozlite-0.2.1-setup-windows-x86_64.exe" target="_blank" rel="noreferrer">Tải bộ cài (.exe)</a>
           <div class="dl-alts">
-            <a class="dl-alt" data-asset-key="win_portable_exe" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/ctdozlite-0.1.9-portable-windows-x86_64.exe" target="_blank" rel="noreferrer">Portable .exe</a>
-            <a class="dl-alt" data-asset-key="win_portable_zip" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/ctdozlite-0.1.9-portable-windows-x86_64.zip" target="_blank" rel="noreferrer">Portable .zip</a>
+            <a class="dl-alt" data-asset-key="win_portable_exe" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/ctdozlite-0.2.1-portable-windows-x86_64.exe" target="_blank" rel="noreferrer">Portable .exe</a>
+            <a class="dl-alt" data-asset-key="win_portable_zip" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/ctdozlite-0.2.1-portable-windows-x86_64.zip" target="_blank" rel="noreferrer">Portable .zip</a>
           </div>
         </div>
 
@@ -1132,10 +1153,10 @@ footer {
             <span class="dl-arch">arm64 · x86_64</span>
           </div>
           <p>Gói .dmg riêng cho Apple Silicon (M1–M4), Intel và bản Universal.</p>
-          <a class="btn btn-primary magnetic" data-asset-key="mac_arm64" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/ctdozlite-0.1.9-macos-arm64.dmg" target="_blank" rel="noreferrer">Apple Silicon (.dmg)</a>
+          <a class="btn btn-primary magnetic" data-asset-key="mac_arm64" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/ctdozlite-0.2.1-macos-arm64.dmg" target="_blank" rel="noreferrer">Apple Silicon (.dmg)</a>
           <div class="dl-alts">
-            <a class="dl-alt" data-asset-key="mac_x64" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/ctdozlite-0.1.9-macos-x86_64.dmg" target="_blank" rel="noreferrer">Intel .dmg</a>
-            <a class="dl-alt" data-asset-key="mac_universal" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/ctdozlite-0.1.9-macos.dmg" target="_blank" rel="noreferrer">Universal .dmg</a>
+            <a class="dl-alt" data-asset-key="mac_x64" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/ctdozlite-0.2.1-macos-x86_64.dmg" target="_blank" rel="noreferrer">Intel .dmg</a>
+            <a class="dl-alt" data-asset-key="mac_universal" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/ctdozlite-0.2.1-macos.dmg" target="_blank" rel="noreferrer">Universal .dmg</a>
           </div>
         </div>
 
@@ -1146,13 +1167,13 @@ footer {
             <span class="dl-arch">x86_64</span>
           </div>
           <p>AppImage, .deb, .rpm, .tar.gz và bản Legacy glibc 2.31.</p>
-          <a class="btn btn-primary magnetic" data-asset-key="lin_appimage" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/ctdozlite-0.1.9-x86_64.AppImage" target="_blank" rel="noreferrer">AppImage (Universal)</a>
+          <a class="btn btn-primary magnetic" data-asset-key="lin_appimage" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/ctdozlite-0.2.1-x86_64.AppImage" target="_blank" rel="noreferrer">AppImage (Universal)</a>
           <div class="dl-alts">
-            <a class="dl-alt" data-asset-key="lin_deb" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/ctdozlite_0.1.9_amd64.deb" target="_blank" rel="noreferrer">.deb</a>
-            <a class="dl-alt" data-asset-key="lin_rpm" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/ctdozlite-0.1.9-1.x86_64.rpm" target="_blank" rel="noreferrer">.rpm</a>
-            <a class="dl-alt" data-asset-key="lin_tar" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/ctdozlite-0.1.9-linux-x86_64.tar.gz" target="_blank" rel="noreferrer">.tar.gz</a>
-            <a class="dl-alt" data-asset-key="lin_legacy_deb" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/ctdozlite_0.1.9_legacy_glibc2.31_amd64.deb" target="_blank" rel="noreferrer">Legacy .deb</a>
-            <a class="dl-alt" data-asset-key="lin_legacy_tar" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/ctdozlite-0.1.9-linux-x86_64-legacy-glibc2.31.tar.gz" target="_blank" rel="noreferrer">Legacy .tar.gz</a>
+            <a class="dl-alt" data-asset-key="lin_deb" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/ctdozlite_0.2.1_amd64.deb" target="_blank" rel="noreferrer">.deb</a>
+            <a class="dl-alt" data-asset-key="lin_rpm" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/ctdozlite-0.2.1-1.x86_64.rpm" target="_blank" rel="noreferrer">.rpm</a>
+            <a class="dl-alt" data-asset-key="lin_tar" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/ctdozlite-0.2.1-linux-x86_64.tar.gz" target="_blank" rel="noreferrer">.tar.gz</a>
+            <a class="dl-alt" data-asset-key="lin_legacy_deb" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/ctdozlite_0.2.1_legacy_glibc2.31_amd64.deb" target="_blank" rel="noreferrer">Legacy .deb</a>
+            <a class="dl-alt" data-asset-key="lin_legacy_tar" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/ctdozlite-0.2.1-linux-x86_64-legacy-glibc2.31.tar.gz" target="_blank" rel="noreferrer">Legacy .tar.gz</a>
           </div>
         </div>
       </div>
@@ -1160,8 +1181,8 @@ footer {
       <div class="dl-foot">
         <span>Khuyến nghị đối chiếu SHA-256 trước khi cài.</span>
         <div class="dl-foot-links">
-          <a data-asset-key="sha256" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/SHA256SUMS.txt" target="_blank" rel="noreferrer">SHA256SUMS.txt</a>
-          <a data-asset-key="release_tag" href="https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.9" target="_blank" rel="noreferrer">Release Notes</a>
+          <a data-asset-key="sha256" href="https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/SHA256SUMS.txt" target="_blank" rel="noreferrer">SHA256SUMS.txt</a>
+          <a data-asset-key="release_tag" href="https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.1" target="_blank" rel="noreferrer">Release Notes</a>
           <a href="https://ctdozlite.ctdo.net/docs/" target="_blank" rel="noreferrer">Hướng dẫn cài đặt</a>
         </div>
       </div>
@@ -1173,7 +1194,7 @@ footer {
   <div class="wrap foot-row">
     <div class="foot-left">
       <div class="brand">
-        <img src="assets/app_icon.png" width="24" height="24" alt="ctdozlite">
+        <img src="assets/app_icon-64.webp" width="24" height="24" loading="lazy" decoding="async" alt="ctdozlite">
         <span>ctdozlite</span>
       </div>
       <p>Dự án mã nguồn mở độc lập, phi thương mại, không liên kết hay được bảo trợ bởi VNG Corporation hoặc Zalo.</p>
@@ -1199,13 +1220,22 @@ document.addEventListener('DOMContentLoaded', () => {
   const safeGet = (k) => { try { return localStorage.getItem(k); } catch (_) { return null; } };
   const safeSet = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
 
-  const saved = safeGet('ctdozlite-theme');
-  if (saved === 'light' || saved === 'dark') html.setAttribute('data-theme', saved);
+  const THEMES = ['dark', 'light'];
+  const THEME_LABELS = { dark: 'Tối', light: 'Sáng' };
+  const themeLabel = document.getElementById('themeLabel');
+  const applyTheme = (name) => {
+    const t = THEMES.includes(name) ? name : 'dark';
+    html.setAttribute('data-theme', t);
+    if (themeLabel) themeLabel.textContent = THEME_LABELS[t];
+  };
+  const saved = safeGet('ctdozlite-theme-v3') || safeGet('ctdozlite-theme-v2');
+  applyTheme(saved || 'dark');
 
   document.getElementById('themeToggle').addEventListener('click', () => {
-    const next = html.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
-    html.setAttribute('data-theme', next);
-    safeSet('ctdozlite-theme', next);
+    const cur = html.getAttribute('data-theme') || 'dark';
+    const next = THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length];
+    applyTheme(next);
+    safeSet('ctdozlite-theme-v3', next);
   });
 
   // Live cursor spotlight (works even without external CDN)
@@ -1272,71 +1302,169 @@ document.addEventListener('DOMContentLoaded', () => {
   // Download channel switcher
   const RELEASES = {
     stable: {
-      title: 'Tải xuống v0.1.9 (Ổn định)',
-      base: 'https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9/',
-      releaseTag: 'https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.9',
+      tag: 'v0.2.1',
+      title: 'Tải xuống v0.2.1 (Chính thức)',
+      base: 'https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1/',
+      releaseTag: 'https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.1',
       files: {
-        win_setup: 'ctdozlite-0.1.9-setup-windows-x86_64.exe',
-        win_portable_exe: 'ctdozlite-0.1.9-portable-windows-x86_64.exe',
-        win_portable_zip: 'ctdozlite-0.1.9-portable-windows-x86_64.zip',
-        mac_arm64: 'ctdozlite-0.1.9-macos-arm64.dmg',
-        mac_x64: 'ctdozlite-0.1.9-macos-x86_64.dmg',
-        mac_universal: 'ctdozlite-0.1.9-macos.dmg',
-        lin_appimage: 'ctdozlite-0.1.9-x86_64.AppImage',
-        lin_deb: 'ctdozlite_0.1.9_amd64.deb',
-        lin_rpm: 'ctdozlite-0.1.9-1.x86_64.rpm',
-        lin_tar: 'ctdozlite-0.1.9-linux-x86_64.tar.gz',
-        lin_legacy_deb: 'ctdozlite_0.1.9_legacy_glibc2.31_amd64.deb',
-        lin_legacy_tar: 'ctdozlite-0.1.9-linux-x86_64-legacy-glibc2.31.tar.gz',
+        win_setup: 'ctdozlite-0.2.1-setup-windows-x86_64.exe',
+        win_portable_exe: 'ctdozlite-0.2.1-portable-windows-x86_64.exe',
+        win_portable_zip: 'ctdozlite-0.2.1-portable-windows-x86_64.zip',
+        mac_arm64: 'ctdozlite-0.2.1-macos-arm64.dmg',
+        mac_x64: 'ctdozlite-0.2.1-macos-x86_64.dmg',
+        mac_universal: 'ctdozlite-0.2.1-macos.dmg',
+        lin_appimage: 'ctdozlite-0.2.1-x86_64.AppImage',
+        lin_deb: 'ctdozlite_0.2.1_amd64.deb',
+        lin_rpm: 'ctdozlite-0.2.1-1.x86_64.rpm',
+        lin_tar: 'ctdozlite-0.2.1-linux-x86_64.tar.gz',
+        lin_legacy_deb: 'ctdozlite_0.2.1_legacy_glibc2.31_amd64.deb',
+        lin_legacy_tar: 'ctdozlite-0.2.1-linux-x86_64-legacy-glibc2.31.tar.gz',
         sha256: 'SHA256SUMS.txt'
       }
     },
     beta: {
-      title: 'Tải xuống v0.1.9-beta.4 (Thử nghiệm)',
-      base: 'https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.9-beta.4/',
-      releaseTag: 'https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.9-beta.4',
+      tag: 'v0.2.1-beta3',
+      title: 'Tải xuống v0.2.1-beta3 (Thử nghiệm)',
+      base: 'https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.2.1-beta3/',
+      releaseTag: 'https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.2.1-beta3',
       files: {
-        win_setup: 'ctdozlite-0.1.9-beta.4-setup-windows-x86_64.exe',
-        win_portable_exe: 'ctdozlite-0.1.9-beta.4-portable-windows-x86_64.exe',
-        win_portable_zip: 'ctdozlite-0.1.9-beta.4-portable-windows-x86_64.zip',
-        mac_arm64: 'ctdozlite-0.1.9-beta.4-macos-arm64.dmg',
-        mac_x64: 'ctdozlite-0.1.9-beta.4-macos-x86_64.dmg',
-        mac_universal: 'ctdozlite-0.1.9-beta.4-macos.dmg',
-        lin_appimage: 'ctdozlite-0.1.9-beta.4-x86_64.AppImage',
-        lin_deb: 'ctdozlite_0.1.9-beta.4_amd64.deb',
-        lin_rpm: 'ctdozlite-0.1.9-beta.4-1.x86_64.rpm',
-        lin_tar: 'ctdozlite-0.1.9-beta.4-linux-x86_64.tar.gz',
-        lin_legacy_deb: 'ctdozlite_0.1.9-beta.4_legacy_glibc2.31_amd64.deb',
-        lin_legacy_tar: 'ctdozlite-0.1.9-beta.4-linux-x86_64-legacy-glibc2.31.tar.gz',
+        win_setup: 'ctdozlite-0.2.1-beta3-setup-windows-x86_64.exe',
+        win_portable_exe: 'ctdozlite-0.2.1-beta3-portable-windows-x86_64.exe',
+        win_portable_zip: 'ctdozlite-0.2.1-beta3-portable-windows-x86_64.zip',
+        mac_arm64: 'ctdozlite-0.2.1-beta3-macos-arm64.dmg',
+        mac_x64: 'ctdozlite-0.2.1-beta3-macos-x86_64.dmg',
+        mac_universal: 'ctdozlite-0.2.1-beta3-macos.dmg',
+        lin_appimage: 'ctdozlite-0.2.1-beta3-x86_64.AppImage',
+        lin_deb: 'ctdozlite_0.2.1-beta3_amd64.deb',
+        lin_rpm: 'ctdozlite-0.2.1-beta3-1.x86_64.rpm',
+        lin_tar: 'ctdozlite-0.2.1-beta3-linux-x86_64.tar.gz',
+        lin_legacy_deb: 'ctdozlite_0.2.1-beta3_legacy_glibc2.31_amd64.deb',
+        lin_legacy_tar: 'ctdozlite-0.2.1-beta3-linux-x86_64-legacy-glibc2.31.tar.gz',
         sha256: 'SHA256SUMS.txt'
       }
     }
   };
 
-  document.querySelectorAll('[data-dl-channel]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const ch = btn.dataset.dlChannel;
-      const cfg = RELEASES[ch] || RELEASES.stable;
-      const title = document.getElementById('dlTitle');
-      const note = document.getElementById('dlBetaNote');
-      if (title) title.textContent = cfg.title;
-      if (note) note.hidden = ch !== 'beta';
-      document.querySelectorAll('[data-dl-channel]').forEach((b) => {
-        const on = b.dataset.dlChannel === ch;
-        b.classList.toggle('active', on);
-        b.setAttribute('aria-selected', String(on));
-      });
-      document.querySelectorAll('[data-asset-key]').forEach((el) => {
-        const k = el.dataset.assetKey;
-        if (k === 'release_tag') el.href = cfg.releaseTag;
-        else if (cfg.files[k]) el.href = cfg.base + cfg.files[k];
-      });
+  let activeChannel = 'stable';
+
+  function applyDownloadChannel(ch) {
+    activeChannel = ch;
+    const cfg = RELEASES[ch] || RELEASES.stable;
+    const title = document.getElementById('dlTitle');
+    const note = document.getElementById('dlBetaNote');
+    const betaVer = document.getElementById('dlBetaVer');
+    if (title) title.textContent = cfg.title;
+    if (note) note.hidden = ch !== 'beta';
+    if (betaVer && RELEASES.beta.tag) betaVer.textContent = RELEASES.beta.tag;
+    document.querySelectorAll('[data-dl-channel]').forEach((b) => {
+      const on = b.dataset.dlChannel === ch;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', String(on));
     });
+    document.querySelectorAll('[data-asset-key]').forEach((el) => {
+      const k = el.dataset.assetKey;
+      if (k === 'release_tag') el.href = cfg.releaseTag;
+      else if (cfg.urls && cfg.urls[k]) el.href = cfg.urls[k];
+      else if (cfg.files && cfg.files[k]) el.href = cfg.base + cfg.files[k];
+    });
+  }
+
+  document.querySelectorAll('[data-dl-channel]').forEach((btn) => {
+    btn.addEventListener('click', () => applyDownloadChannel(btn.dataset.dlChannel));
   });
 
-  // Kinetic Motion Engine: defaults to Full Motion (with 1-click Gentle toggle in Header)
+  function mapReleaseAssets(rel) {
+    const assets = Array.isArray(rel.assets) ? rel.assets : [];
+    const find = (re) => {
+      const hit = assets.find((a) => a && typeof a.name === 'string' && re.test(a.name));
+      return hit ? hit.browser_download_url : null;
+    };
+    return {
+      win_setup: find(/setup-windows-x86_64\.exe$/i),
+      win_portable_exe: find(/portable-windows-x86_64\.exe$/i),
+      win_portable_zip: find(/portable-windows-x86_64\.zip$/i),
+      mac_arm64: find(/macos-arm64\.dmg$/i),
+      mac_x64: find(/macos-x86_64\.dmg$/i),
+      mac_universal: find(/macos\.dmg$/i),
+      lin_appimage: find(/x86_64\.AppImage$/i),
+      lin_deb: find(/(?<!legacy_glibc2\.31)_amd64\.deb$/i),
+      lin_rpm: find(/\.x86_64\.rpm$/i),
+      lin_tar: find(/linux-x86_64\.tar\.gz$/i),
+      lin_legacy_deb: find(/legacy_glibc2\.31_amd64\.deb$/i),
+      lin_legacy_tar: find(/legacy-glibc2\.31\.tar\.gz$/i),
+      sha256: find(/^SHA256SUMS\.txt$/i)
+    };
+  }
+
+  function applyLiveReleases(list) {
+    if (!Array.isArray(list) || !list.length) return;
+    const pub = list.filter((r) => r && !r.draft && typeof r.tag_name === 'string');
+    const stableRel = pub.find((r) => !r.prerelease);
+    const betaRel = pub.find((r) => r.prerelease);
+    if (stableRel) {
+      const tag = stableRel.tag_name;
+      RELEASES.stable = {
+        tag,
+        title: `Tải xuống ${tag} (Chính thức)`,
+        base: `https://github.com/ctdoteam1110/ctdozlite/releases/download/${tag}/`,
+        releaseTag: stableRel.html_url || `https://github.com/ctdoteam1110/ctdozlite/releases/tag/${tag}`,
+        urls: mapReleaseAssets(stableRel),
+        files: RELEASES.stable.files
+      };
+      const stBtn = document.querySelector('[data-dl-channel="stable"]');
+      if (stBtn) stBtn.textContent = `Chính thức · ${tag}`;
+      document.querySelectorAll('.ver-pill, .js-ver-tag').forEach((el) => { el.textContent = tag; });
+      document.querySelectorAll('.js-ver-dl-short').forEach((el) => { el.textContent = `Tải ${tag}`; });
+      document.querySelectorAll('.js-ver-dl-long').forEach((el) => { el.textContent = `Tải về ${tag}`; });
+      document.title = `ctdozlite ${tag} — Client Zalo Desktop thuần Rust (~12 MB RAM)`;
+    }
+    if (betaRel) {
+      const tag = betaRel.tag_name;
+      RELEASES.beta = {
+        tag,
+        title: `Tải xuống ${tag} (Thử nghiệm)`,
+        base: `https://github.com/ctdoteam1110/ctdozlite/releases/download/${tag}/`,
+        releaseTag: betaRel.html_url || `https://github.com/ctdoteam1110/ctdozlite/releases/tag/${tag}`,
+        urls: mapReleaseAssets(betaRel),
+        files: RELEASES.beta.files
+      };
+      const bBtn = document.querySelector('[data-dl-channel="beta"]');
+      if (bBtn) bBtn.textContent = `Thử nghiệm · ${tag}`;
+    }
+    applyDownloadChannel(activeChannel);
+  }
+
+  (function syncGitHubReleases() {
+    const CACHE_KEY = 'ctdozlite-gh-releases-v1';
+    const TTL_MS = 10 * 60 * 1000;
+    try {
+      const cached = sessionStorage.getItem(CACHE_KEY);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed && Date.now() - parsed.ts < TTL_MS && Array.isArray(parsed.data)) {
+          applyLiveReleases(parsed.data);
+          return;
+        }
+      }
+    } catch (_) {}
+    fetch('https://api.github.com/repos/ctdoteam1110/ctdozlite/releases?per_page=10', {
+      headers: { Accept: 'application/vnd.github+json' }
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!Array.isArray(data)) return;
+        try {
+          sessionStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data }));
+        } catch (_) {}
+        applyLiveReleases(data);
+      })
+      .catch(() => {});
+  })();
+
+  // Kinetic Motion Engine: respects prefers-reduced-motion unless user explicitly toggles Full
+  const prefersReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const savedMotion = safeGet('ctdozlite-motion');
-  const motionMode = savedMotion === 'gentle' ? 'gentle' : 'full';
+  const motionMode = savedMotion === 'full' ? 'full' : (savedMotion === 'gentle' || prefersReduced ? 'gentle' : 'full');
   html.setAttribute('data-motion', motionMode);
 
   const motionToggle = document.getElementById('motionToggle');
@@ -1386,6 +1514,22 @@ document.addEventListener('DOMContentLoaded', () => {
         vy: (Math.random() - 0.5) * 0.65 * speedScale,
         r: Math.random() * 2 + 1.1,
         rust: i % 4 === 0
+      });
+    }
+
+    const flakes = [];
+    const flakeCount = isFull ? (window.innerWidth < 768 ? 28 : 56) : 22;
+    for (let i = 0; i < flakeCount; i++) {
+      const depth = Math.random();
+      flakes.push({
+        x: Math.random() * w,
+        y: Math.random() * h,
+        r: 1.0 + depth * 2.4,
+        vy: (0.45 + depth * 1.15) * speedScale,
+        drift: 0.35 + depth * 0.75,
+        phase: Math.random() * Math.PI * 2,
+        gold: i % 9 === 0,
+        alpha: 0.25 + depth * 0.62
       });
     }
 
@@ -1512,8 +1656,8 @@ document.addEventListener('DOMContentLoaded', () => {
   if (!isFull) {
     gsap.from('.hero-line-inner, .hero-sub, .hero-cta', { opacity: 0, duration: 0.5, stagger: 0.08 });
     const gTl = gsap.timeline({ scrollTrigger: { trigger: '#ramCinema', start: 'top 76%', once: true } });
-    gTl.to(ramFill, { scaleX: 0.05, duration: 1.1, ease: 'power3.out' }, 0)
-       .to(ramObj, { mb: 97, procs: 1, duration: 1.1, ease: 'power3.out', onUpdate: updateRam }, 0);
+    gTl.to(ramFill, { scaleX: 0.015, duration: 1.1, ease: 'power3.out' }, 0)
+       .to(ramObj, { mb: 12, procs: 1, duration: 1.1, ease: 'power3.out', onUpdate: updateRam }, 0);
     return;
   }
 
@@ -1549,8 +1693,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const ramTl = gsap.timeline({
     scrollTrigger: { trigger: '#ram', start: 'top 72%', end: 'center 38%', scrub: 0.65 }
   });
-  ramTl.to(ramFill, { scaleX: 0.05, ease: 'power2.inOut' }, 0)
-       .to(ramObj, { mb: 97, procs: 1, ease: 'power2.inOut', onUpdate: updateRam }, 0);
+  ramTl.to(ramFill, { scaleX: 0.015, ease: 'power2.inOut' }, 0)
+       .to(ramObj, { mb: 12, procs: 1, ease: 'power2.inOut', onUpdate: updateRam }, 0);
 
   gsap.from('.ram-spec', {
     y: 24,

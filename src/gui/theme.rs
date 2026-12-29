@@ -170,7 +170,11 @@ impl ThemePalette {
         visuals.faint_bg_color = self.bg_hover;
         visuals.override_text_color = Some(self.text_primary);
         visuals.widgets.noninteractive.weak_bg_fill = self.bg_app;
-        visuals.selection.bg_fill = self.bg_selected;
+        visuals.selection.bg_fill = if self.is_dark {
+            Color32::from_rgba_unmultiplied(59, 130, 246, 128)
+        } else {
+            Color32::from_rgba_unmultiplied(0, 104, 255, 76)
+        };
         visuals.selection.stroke = Stroke::new(1.5_f32, self.primary);
 
         let r = CornerRadius::same(8);
@@ -558,6 +562,7 @@ pub(super) fn paint_theme_scene(
     decorations: &[crate::theme_plugin::DecorationSpec],
     animations_enabled: bool,
     is_focused: bool,
+    idle_secs: f64,
 ) {
     use crate::theme_plugin::AmbientKind;
     if rect.width() < 120.0 || rect.height() < 160.0 {
@@ -579,9 +584,11 @@ pub(super) fn paint_theme_scene(
     }
 
     let has_motion = (spec.kind != AmbientKind::None && spec.density > 0) || !decorations.is_empty();
-    if has_motion && animations_enabled && is_focused {
+    // ~15 fps is smooth enough for drifting snow; freeze after 30 s without input so an idle,
+    // focused window costs no CPU/GPU (#379). The next pointer or key event resumes it.
+    if has_motion && animations_enabled && is_focused && idle_secs < 30.0 {
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(40));
+            .request_repaint_after(std::time::Duration::from_millis(66));
     }
 }
 
@@ -1856,6 +1863,94 @@ pub fn load_app_icon() -> Option<egui::IconData> {
     })
 }
 
+/// Rows of the 3x5 bitmap font used by the unread badges (bit 2 is the left column).
+fn badge_glyph_3x5(ch: char) -> [u8; 5] {
+    match ch {
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
+        _ => [0; 5],
+    }
+}
+
+/// Render the notification-area icon at its exact pixel size with a red unread pill in the
+/// bottom-right corner. Drawing at the target size keeps the digits sharp at 16 px.
+///
+/// Returns straight-alpha RGBA, or `None` when there is nothing unread or `size` is below 16.
+pub fn render_tray_icon_with_badge(size: u32, unread_count: usize) -> Option<egui::IconData> {
+    if size < 16 {
+        return None;
+    }
+    let label = crate::os_notify::format_dock_badge_label(unread_count)?;
+    let mut rgba = render_app_logo_rgba(size)?;
+    let side = size as usize;
+    let height = (side * 7 + 5) / 10;
+    // Glyphs are 3 units wide with a 1 unit gap between them.
+    let text_units = label.chars().count() * 4 - 1;
+    let scale = ((height - 4) / 5).min((side - 2) / text_units).max(1);
+    let text_w = text_units * scale;
+    let width = (text_w + 4).max(height).min(side);
+    let (left, top) = (side - width, side - height);
+
+    let (half_w, half_h) = (width as f32 * 0.5, height as f32 * 0.5);
+    // Longer labels get tighter corners so the outer digits stay on red at large sizes.
+    let radius = if label.len() > 1 {
+        half_h.min(8.0)
+    } else {
+        half_h
+    };
+    let (cx, cy) = (left as f32 + half_w, top as f32 + half_h);
+    for y in top..side {
+        for x in left..side {
+            let dx = ((x as f32 + 0.5 - cx).abs() - (half_w - radius)).max(0.0);
+            let dy = ((y as f32 + 0.5 - cy).abs() - (half_h - radius)).max(0.0);
+            let dist = dx.hypot(dy);
+            let cover = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if cover <= 0.0 {
+                continue;
+            }
+            let idx = (y * side + x) * 4;
+            let under = f32::from(rgba[idx + 3]) / 255.0 * (1.0 - cover);
+            let alpha = cover + under;
+            for (channel, red) in [229.0_f32, 37.0, 42.0].into_iter().enumerate() {
+                let below = f32::from(rgba[idx + channel]);
+                rgba[idx + channel] = ((red * cover + below * under) / alpha).round() as u8;
+            }
+            rgba[idx + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+
+    let text_left = left + width.saturating_sub(text_w) / 2;
+    let text_top = top + height.saturating_sub(5 * scale) / 2;
+    for (i, ch) in label.chars().enumerate() {
+        let glyph_left = text_left + i * 4 * scale;
+        for (row, mask) in badge_glyph_3x5(ch).into_iter().enumerate() {
+            for col in (0..3).filter(|col| (mask >> (2 - *col)) & 1 == 1) {
+                for y in text_top + row * scale..text_top + (row + 1) * scale {
+                    for x in glyph_left + col * scale..glyph_left + (col + 1) * scale {
+                        let idx = (y * side + x) * 4;
+                        rgba[idx..idx + 4].fill(255);
+                    }
+                }
+            }
+        }
+    }
+
+    Some(egui::IconData {
+        rgba,
+        width: size,
+        height: size,
+    })
+}
+
 /// Render a dynamic 64x64 RGBA window/taskbar icon with a crisp anti-aliased red unread badge
 /// (`1`..`99+`) using a 3x5 bitmap pixel font renderer.
 pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
@@ -1944,23 +2039,6 @@ pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
         }
     }
 
-    let glyph_rows = |ch: char| -> [u8; 5] {
-        match ch {
-            '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
-            '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
-            '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
-            '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
-            '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
-            '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
-            '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
-            '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
-            '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
-            '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
-            '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
-            _ => [0; 5],
-        }
-    };
-
     let px_scale: i32 = 2;
     let glyph_w: i32 = 3 * px_scale;
     let glyph_h: i32 = 5 * px_scale;
@@ -1970,7 +2048,7 @@ pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
     let start_y: i32 = (cy - (glyph_h as f32) * 0.5).round() as i32;
 
     for (idx, ch) in chars.iter().enumerate() {
-        let rows = glyph_rows(*ch);
+        let rows = badge_glyph_3x5(*ch);
         let gx = start_x + (idx as i32) * (glyph_w + gap);
         for (r, mask) in rows.iter().enumerate() {
             for c in 0..3_i32 {
@@ -2110,6 +2188,7 @@ pub(super) fn setup_custom_fonts_with_choice(ctx: &egui::Context, font_choice: &
     build_fonts(ctx, font_choice, with_cjk);
 }
 
+/// Build egui fonts; the bundled sans bytes are shared with `screen_capture`.
 pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool) {
     let mut fonts = egui::FontDefinitions::default();
 
@@ -2127,7 +2206,7 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
 
     // 2. Bundled Vietnamese sans-serif (Regular + SemiBold) so diacritics & bold headings
     /// render identically on every OS. System fonts below are only an optional override.
-    const BUNDLED_SANS: &[u8] = include_bytes!("../assets/fonts/BeVietnamPro-Regular.ttf");
+    const BUNDLED_SANS: &[u8] = crate::screen_capture::BEVIETNAM_PRO_REGULAR_TTF;
     const BUNDLED_SANS_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/BeVietnamPro-SemiBold.ttf");
     fonts.font_data.insert(
         "bundled_sans".to_owned(),
@@ -2413,6 +2492,15 @@ fn use_bundled_emoji_font(fonts: &mut egui::FontDefinitions) {
             *name = EMOJI_FONT.to_owned();
         }
     }
+    // egui 0.38 no longer lists its emoji font in the default families (`monochrome_emoji_fonts`
+    // is off), so the replacement above finds nothing. Without an emoji font every emoji fell back
+    // to a half-em placeholder, and the Twemoji images painted over it overlapped (#382).
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        let entry = fonts.families.entry(family).or_default();
+        if !entry.iter().any(|name| name == EMOJI_FONT) {
+            entry.push(EMOJI_FONT.to_owned());
+        }
+    }
 }
 
 pub(super) fn style_context_menu(ui: &mut egui::Ui, pal: &ThemePalette, width: f32) {
@@ -2569,4 +2657,39 @@ pub(super) fn clickable_full_row(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
     clickable_row_with_bg(ui, pal.bg_hover, 26.0, add_contents)
+}
+
+#[cfg(test)]
+mod emoji_layout_tests {
+    use eframe::egui;
+
+    /// Each emoji must take at least the width of the Twemoji image painted over it, or a run of
+    /// emoji overlaps (#382). This failed when the bundled emoji font was not in the families.
+    #[test]
+    fn emoji_glyphs_are_as_wide_as_the_painted_image() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        super::build_fonts(&ctx, "default", false);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for size in [14.0_f32, 28.0] {
+                let id = egui::FontId::proportional(size);
+                for emoji in ["😭", "👍", "🤣"] {
+                    assert!(ui.fonts_mut(|f| f.has_glyphs(&id, emoji)), "{emoji} has no glyph");
+                }
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap("😭😭😭".to_owned(), id, egui::Color32::WHITE);
+                for glyph in galley.rows.iter().flat_map(|row| row.glyphs.iter()) {
+                    let side = glyph.font_height * super::super::color_emoji::IMAGE_SCALE;
+                    assert!(
+                        glyph.advance_width >= side * 0.95,
+                        "size {size}: advance {} narrower than image {side}",
+                        glyph.advance_width
+                    );
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
 }

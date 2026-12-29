@@ -43,6 +43,11 @@ pub const CMD_AUTHEN: u16 = 1;
 pub const CMD_PING: u16 = 2;
 pub const CMD_PING_ACTIVE: u16 = 4;
 pub const SUB_KEEP_CONNECTION: u8 = 1;
+/// Active-presence status codes sent in `{ eventId, status }` on `CMD_PING` / `SUB_KEEP_ACTIVE` (`Zalo-26.11.12` `pingActiveViaKeepAlive`).
+pub const ACTIVE_STATUS_BACKGROUND: u8 = 0;
+pub const ACTIVE_STATUS_KEEP_FOREGROUND: u8 = 1;
+pub const ACTIVE_STATUS_FIRST_FOREGROUND: u8 = 2;
+pub const ACTIVE_STATUS_TO_BACKGROUND: u8 = 3;
 pub const SUB_KEEP_ACTIVE: u8 = 2;
 
 pub const CMD_CTRL_PUSH_CTRL: u16 = 601;
@@ -740,6 +745,18 @@ pub fn register_active_connection_for(
 pub fn is_conn_active(conn_id: u64) -> bool {
     let g = WS_OUTBOUND_TX.lock().unwrap_or_else(|e| e.into_inner());
     matches!(g.as_ref(), Some(active) if active.conn_id == conn_id && active.authed)
+}
+
+/// Encode a `CMD_PING` / `SUB_KEEP_ACTIVE` presence frame (`{ eventId, status }`).
+pub fn encode_active_ping_frame(event_id_ms: u64, status: u8) -> Vec<u8> {
+    let body = json!({ "eventId": event_id_ms, "status": status });
+    encode_frame(CMD_PING, SUB_KEEP_ACTIVE, 1, Some(&body))
+}
+
+/// Emit `CMD_PING` / `SUB_KEEP_ACTIVE` over the active authenticated `zpw_ws` connection.
+pub fn send_active_ping(status: u8) -> bool {
+    let body = json!({ "eventId": now_ms(), "status": status });
+    send_ws_frame_authed(CMD_PING, SUB_KEEP_ACTIVE, 1, Some(&body))
 }
 
 /// Send a raw encoded frame over the active `zpw_ws` WebSocket if connected.
@@ -1848,6 +1865,12 @@ where
                         send!(Message::Binary(queued.into()));
                         trace("-> flushed queued outbound ws frame");
                     }
+                    if active_handle.is_some() {
+                        let active_frame =
+                            encode_active_ping_frame(now_ms(), ACTIVE_STATUS_BACKGROUND);
+                        send!(Message::Binary(active_frame.into()));
+                        trace("-> ping active (background)");
+                    }
                     continue;
                 }
 
@@ -1919,5 +1942,21 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod active_ping_tests {
+    use super::*;
+
+    #[test]
+    fn active_ping_frame_matches_zalo_pc_keep_active_wire_format() {
+        let frame = encode_active_ping_frame(1_798_034_500_000, ACTIVE_STATUS_FIRST_FOREGROUND);
+        let (ver, cmd, sub, body) = decode_frame(&frame).expect("valid active ping frame");
+        assert_eq!(ver, 1);
+        assert_eq!(cmd, CMD_PING);
+        assert_eq!(sub, SUB_KEEP_ACTIVE);
+        assert_eq!(body["eventId"], 1_798_034_500_000u64);
+        assert_eq!(body["status"], 2);
     }
 }

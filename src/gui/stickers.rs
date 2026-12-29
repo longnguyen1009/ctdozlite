@@ -12,6 +12,36 @@ pub(super) enum StickerTab {
     Search,
     Store,
     Emoji,
+    Gif,
+}
+
+/// Whether the GIF tab and keyword search UI should be shown in the sticker/emoji picker.
+pub fn is_gif_search_tab_visible(enable_gif_search: bool) -> bool {
+    enable_gif_search
+}
+
+/// Resolve whether the GIF tab may remain active given the `enable_gif_search` setting.
+pub fn resolve_picker_gif_tab_active(enable_gif_search: bool, gif_tab_selected: bool) -> bool {
+    enable_gif_search && gif_tab_selected
+}
+
+/// Search built-in animated GIF items by keyword when `enable_gif_search` is enabled.
+/// Returns an empty list when GIF search is disabled.
+pub fn search_gif_catalog(enable_gif_search: bool, query: &str) -> Vec<crate::chat::StickerItem> {
+    if !enable_gif_search {
+        return Vec::new();
+    }
+    let q = query.trim().to_lowercase();
+    AMI_FAT_CAT_ITEMS
+        .iter()
+        .filter(|&&(_, label, _, _)| q.is_empty() || label.to_lowercase().contains(&q))
+        .map(|&(sid, label, _, _)| crate::chat::StickerItem {
+            sticker_id: sid,
+            cate_id: AMI_FAT_CAT_CATE_ID,
+            sticker_type: 7,
+            label: label.to_string(),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -948,6 +978,14 @@ impl ZaloGuiApp {
             return;
         }
 
+        if !resolve_picker_gif_tab_active(
+            self.settings.enable_gif_search,
+            self.sticker_tab == StickerTab::Gif,
+        ) && self.sticker_tab == StickerTab::Gif
+        {
+            self.sticker_tab = StickerTab::Popular;
+        }
+
         let layout = compute_sticker_popover_layout(
             ctx.content_rect(),
             composer_rect,
@@ -988,7 +1026,15 @@ impl ZaloGuiApp {
 
                         let is_store_mode = self.sticker_tab == StickerTab::Store;
                         let is_emoji_mode = self.sticker_tab == StickerTab::Emoji;
-                        let footer_h = if !is_store_mode && !is_emoji_mode { 46.0 } else { 0.0 };
+                        let is_gif_mode = resolve_picker_gif_tab_active(
+                            self.settings.enable_gif_search,
+                            self.sticker_tab == StickerTab::Gif,
+                        );
+                        let footer_h = if !is_store_mode && !is_emoji_mode && !is_gif_mode {
+                            46.0
+                        } else {
+                            0.0
+                        };
                         let body_h = (ui.available_height() - footer_h).max(120.0);
 
                         ui.allocate_ui_with_layout(
@@ -1004,6 +1050,14 @@ impl ZaloGuiApp {
                                             self.render_sticker_store_panel(ui, layout.rect.width(), pal);
                                         } else if is_emoji_mode {
                                             self.render_emoji_tab_panel(ui, layout.rect.width(), pal);
+                                        } else if is_gif_mode {
+                                            self.render_gif_tab_panel(
+                                                ui,
+                                                &layout,
+                                                thread_id,
+                                                is_group,
+                                                pal,
+                                            );
                                         } else {
                                             self.render_sticker_body_panel(
                                                 ui,
@@ -1017,7 +1071,7 @@ impl ZaloGuiApp {
                             },
                         );
 
-                        if !is_store_mode && !is_emoji_mode {
+                        if !is_store_mode && !is_emoji_mode && !is_gif_mode {
                             self.render_sticker_bottom_dock(ui, popover_w, pal);
                         }
                     });
@@ -1066,6 +1120,13 @@ impl ZaloGuiApp {
                     if sticker_mode_tab_btn(ui, lucide::SMILE, "Emoji", emoji_active, pal).clicked()
                     {
                         self.sticker_tab = StickerTab::Emoji;
+                    }
+                    if is_gif_search_tab_visible(self.settings.enable_gif_search) {
+                        let gif_active = self.sticker_tab == StickerTab::Gif;
+                        if sticker_mode_tab_btn(ui, lucide::FILM, "GIF", gif_active, pal).clicked()
+                        {
+                            self.sticker_tab = StickerTab::Gif;
+                        }
                     }
                     let store_lbl = if self.sticker_store_packs.is_empty() {
                         "Kho nhãn".to_string()
@@ -1447,7 +1508,113 @@ impl ZaloGuiApp {
                     });
                 }
             }
-            StickerTab::Store | StickerTab::Emoji => {}
+            StickerTab::Store | StickerTab::Emoji | StickerTab::Gif => {}
+        }
+    }
+
+    fn render_gif_tab_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        layout: &StickerPopoverLayout,
+        thread_id: &str,
+        is_group: bool,
+        pal: &ThemePalette,
+    ) {
+        let search_outer_w = ui.available_width();
+        egui::Frame::NONE
+            .fill(pal.bg_input)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(9, 5))
+            .show(ui, |ui| {
+                ui.set_width((search_outer_w - 18.0).max(120.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    draw_lucide_icon(
+                        ui.painter(),
+                        ic_r.center(),
+                        lucide::SEARCH,
+                        13.0,
+                        pal.text_muted,
+                    );
+                    let has_q = !self.gif_search_query.is_empty();
+                    let edit_w = (ui.available_width() - if has_q { 22.0 } else { 4.0 }).max(80.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.gif_search_query)
+                            .frame(egui::Frame::NONE)
+                            .hint_text("Tìm ảnh động GIF (cười, tim, bye, khóc…)")
+                            .text_color(pal.text_primary)
+                            .font(FontId::proportional(12.5))
+                            .desired_width(edit_w),
+                    );
+                    if has_q {
+                        let (clr_r, clr_resp) =
+                            ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                        if clr_resp.hovered() {
+                            ui.painter().circle_filled(clr_r.center(), 8.0, pal.bg_hover);
+                        }
+                        draw_lucide_icon(
+                            ui.painter(),
+                            clr_r.center(),
+                            lucide::X,
+                            11.5,
+                            if clr_resp.hovered() {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            },
+                        );
+                        if clr_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Xóa từ khóa tìm GIF")
+                            .clicked()
+                        {
+                            self.gif_search_query.clear();
+                        }
+                    }
+                });
+            });
+
+        ui.add_space(6.0);
+        egui::ScrollArea::horizontal()
+            .id_salt("gif_search_quick_chips")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for chip in ["cười", "tim", "bye", "khóc", "giận", "mắt"] {
+                        let btn = egui::Button::new(
+                            RichText::new(chip).size(11.5).color(pal.text_secondary),
+                        )
+                        .fill(pal.bg_input_track)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(11))
+                        .min_size(Vec2::new(0.0, 24.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.gif_search_query = chip.to_string();
+                        }
+                    }
+                });
+            });
+        ui.add_space(6.0);
+
+        let items = search_gif_catalog(self.settings.enable_gif_search, &self.gif_search_query);
+        if items.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(40.0);
+                ui.label(
+                    RichText::new("Không tìm thấy ảnh động GIF phù hợp với từ khóa.")
+                        .size(12.5)
+                        .color(pal.text_muted),
+                );
+            });
+        } else {
+            self.render_sticker_items_grid_columns(ui, &items, layout, thread_id, is_group, pal);
         }
     }
 
@@ -2537,6 +2704,7 @@ impl ZaloGuiApp {
             StickerTab::Search => 3,
             StickerTab::Store => 4,
             StickerTab::Emoji => 5,
+            StickerTab::Gif => 6,
             StickerTab::Pack(cid) => 1000 + cid,
         }
     }

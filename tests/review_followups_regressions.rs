@@ -116,8 +116,8 @@ fn claimed_scheduled_messages_cannot_be_cancelled() {
     );
 }
 
-/// "Gửi ngay" sends only a message it took back from the queue; otherwise the worker already
-/// sends it and a second send would duplicate it. The GUI toasts the real cancel outcome.
+/// "Gửi ngay" claims the row atomically (`sending`) via `trigger_send_scheduled_now` before
+/// dispatching to the worker, preventing both double-send and losing the row on offline send (#388).
 #[test]
 fn send_now_and_cancel_follow_the_cancel_result() {
     let modals = std::fs::read_to_string("src/gui/modals.rs")
@@ -125,9 +125,27 @@ fn send_now_and_cancel_follow_the_cancel_result() {
         .replace("\r\n", "\n");
     let start = modals.find("if let Some(item) = action_send_now {").expect("send now");
     let block = &modals[start..start + modals[start..].find("\n        }\n").expect("end")];
-    let gate = block.find("if matches!(taken_back, Ok(true)) {").expect("gate");
-    let send = block.find("WorkerCmd::SendMessage").expect("send");
-    assert!(gate < send, "send now must not send a message it could not cancel");
+    assert!(
+        block.contains("self.trigger_send_scheduled_now(item.id)"),
+        "send now must route through atomic claim helper trigger_send_scheduled_now"
+    );
+    let gui = std::fs::read_to_string("src/gui.rs")
+        .expect("gui")
+        .replace("\r\n", "\n");
+    let fn_start = gui
+        .find("pub(super) fn trigger_send_scheduled_now(")
+        .expect("trigger_send_scheduled_now");
+    let fn_block = &gui[fn_start..gui.len().min(fn_start + 1600)];
+    let claim = fn_block
+        .find("claim_scheduled_message_now(")
+        .expect("atomic claim");
+    let send = fn_block
+        .find("WorkerCmd::SendScheduledNow")
+        .expect("send scheduled now");
+    assert!(
+        claim < send,
+        "send now must atomically claim before dispatching SendScheduledNow"
+    );
     for file in ["src/gui/modals.rs", "src/gui/workspace.rs"] {
         let src = std::fs::read_to_string(file).expect("gui").replace("\r\n", "\n");
         assert!(

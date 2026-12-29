@@ -94,6 +94,8 @@ src.bak*
 .env
 extensions_state.json
 extensions/
+themes/
+plugin/
 
 # Python bytecode
 __pycache__/

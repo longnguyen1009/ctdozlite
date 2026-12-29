@@ -690,33 +690,38 @@ fn render_passcode_field(
     let frame_border_focus = had_focus || request_focus;
 
     styled_input_frame(pal, frame_border_focus).show(ui, |ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let toggle_clicked = render_show_toggle_button(ui, pal, show_passcode);
-            let input_w = ui.available_width().max(64.0);
-            let r = ui.add(
-                egui::TextEdit::singleline(buf)
-                    .id(field_id)
-                    .frame(egui::Frame::NONE)
-                    .password(!*show_passcode)
-                    .hint_text(hint)
-                    .desired_width(input_w),
-            );
-            if request_focus {
-                r.request_focus();
-            }
-            if r.changed() {
-                let cleaned = sanitize_passcode_draft(mode, buf);
-                if cleaned != *buf {
-                    *buf = cleaned;
+        let row_w = ui.available_width().max(120.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, 28.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                let toggle_clicked = render_show_toggle_button(ui, pal, show_passcode);
+                let input_w = ui.available_width().max(64.0);
+                let r = ui.add(
+                    egui::TextEdit::singleline(buf)
+                        .id(field_id)
+                        .frame(egui::Frame::NONE)
+                        .password(!*show_passcode)
+                        .hint_text(hint)
+                        .desired_width(input_w),
+                );
+                if request_focus {
+                    r.request_focus();
                 }
-                out.changed = true;
-            }
-            if r.lost_focus() && enter_in_frame {
-                out.enter_pressed = true;
-            }
-            out.toggle_clicked = toggle_clicked;
-            out.has_focus = r.has_focus() || request_focus;
-        });
+                if r.changed() {
+                    let cleaned = sanitize_passcode_draft(mode, buf);
+                    if cleaned != *buf {
+                        *buf = cleaned;
+                    }
+                    out.changed = true;
+                }
+                if r.lost_focus() && enter_in_frame {
+                    out.enter_pressed = true;
+                }
+                out.toggle_clicked = toggle_clicked;
+                out.has_focus = r.has_focus() || request_focus;
+            },
+        );
     });
 
     out
@@ -752,12 +757,10 @@ fn render_pin4_lockout_boxes(ui: &mut egui::Ui, pal: &ThemePalette) {
                 Stroke::new(1.0_f32, pal.border.linear_multiply(0.7)),
                 egui::StrokeKind::Middle,
             );
-            ui.painter().text(
+            ui.painter().circle_stroke(
                 rect.center(),
-                Align2::CENTER_CENTER,
-                "○",
-                FontId::proportional(16.0),
-                pal.text_muted.linear_multiply(0.5),
+                4.5,
+                Stroke::new(1.3_f32, pal.text_muted.linear_multiply(0.45)),
             );
         }
     });
@@ -850,13 +853,8 @@ fn render_pin4_entry(
                         pal.text_primary,
                     );
                 } else {
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        "●",
-                        FontId::proportional(17.0),
-                        pal.primary,
-                    );
+                    ui.painter()
+                        .circle_filled(rect.center(), 5.5, pal.primary);
                 }
             } else if is_active {
                 let c = rect.center();
@@ -868,12 +866,10 @@ fn render_pin4_entry(
                     Stroke::new(1.8_f32, pal.primary),
                 );
             } else {
-                ui.painter().text(
+                ui.painter().circle_stroke(
                     rect.center(),
-                    Align2::CENTER_CENTER,
-                    "○",
-                    FontId::proportional(16.0),
-                    pal.text_muted.linear_multiply(0.55),
+                    4.5,
+                    Stroke::new(1.3_f32, pal.text_muted.linear_multiply(0.45)),
                 );
             }
         }
@@ -1327,7 +1323,7 @@ impl ZaloGuiApp {
         let mut enable_succeeded = false;
 
         egui::Area::new(Id::new("app_lock_setup_backdrop"))
-            .order(egui::Order::Tooltip)
+            .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (bg_rect, bg_resp) =
@@ -1364,8 +1360,9 @@ impl ZaloGuiApp {
                     .show(ui, |ui| {
                         let inner_w = (card_w - 40.0).max(220.0);
                         ui.set_width(inner_w);
+                        let mut confirm_enter = false;
                         egui::ScrollArea::vertical()
-                            .max_height(max_h)
+                            .max_height((max_h - 62.0).max(180.0))
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -1431,7 +1428,7 @@ impl ZaloGuiApp {
                                     });
                                 });
 
-                                ui.add_space(12.0);
+                                ui.add_space(10.0);
                                 if render_segmented_mode_selector(
                                     ui,
                                     pal,
@@ -1445,8 +1442,8 @@ impl ZaloGuiApp {
                                     state.last_focused_step = Some(0);
                                 }
 
-                                ui.add_space(12.0);
-                                let (fields_changed, confirm_enter) = render_new_and_confirm_fields(
+                                ui.add_space(10.0);
+                                let (fields_changed, enter_pressed) = render_new_and_confirm_fields(
                                     ui,
                                     pal,
                                     APP_LOCK_SETUP_NEW_ID,
@@ -1460,11 +1457,12 @@ impl ZaloGuiApp {
                                     0,
                                     1,
                                 );
+                                confirm_enter = enter_pressed;
                                 if fields_changed {
                                     state.error = None;
                                 }
 
-                                ui.add_space(12.0);
+                                ui.add_space(10.0);
                                 render_setup_quick_defaults(ui, pal, &mut state);
 
                                 if let Some(ref err) = state.error {
@@ -1475,44 +1473,61 @@ impl ZaloGuiApp {
                                             .size(12.2),
                                     );
                                 }
+                            });
 
-                                ui.add_space(14.0);
-                                let readiness = setup_readiness_hint(
-                                    state.mode,
-                                    &state.new_passcode,
-                                    &state.confirm_passcode,
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        let readiness = setup_readiness_hint(
+                            state.mode,
+                            &state.new_passcode,
+                            &state.confirm_passcode,
+                        );
+                        let mut submit_clicked = false;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(inner_w, 34.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                submit_clicked = render_submit_button(
+                                    ui,
+                                    pal,
+                                    "Lưu & Bật",
+                                    false,
+                                    readiness,
                                 );
-                                let mut submit_clicked = false;
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    submit_clicked = render_submit_button(
-                                        ui,
-                                        pal,
-                                        "Lưu & Bật",
-                                        false,
-                                        readiness,
-                                    );
-                                    if ui
-                                        .button("Huỷ")
-                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        close_modal = true;
-                                    }
-                                });
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Huỷ")
+                                                .color(pal.text_primary)
+                                                .size(12.5),
+                                        )
+                                        .fill(pal.bg_hover)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(72.0, 34.0)),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    close_modal = true;
+                                }
+                            },
+                        );
 
-                                if submit_clicked || confirm_enter {
-                                    match validate_setup_submit(
+                        if submit_clicked || confirm_enter {
+                            match validate_setup_submit(
+                                state.mode,
+                                &state.new_passcode,
+                                &state.confirm_passcode,
+                            ) {
+                                Err((bad_step, msg)) => {
+                                    state.error = Some(msg.to_string());
+                                    state.focus_step = Some(bad_step);
+                                }
+                                Ok(()) => {
+                                    match AppLockConfig::create_enabled(
                                         state.mode,
-                                        &state.new_passcode,
-                                        &state.confirm_passcode,
-                                    ) {
-                                        Err((bad_step, msg)) => {
-                                            state.error = Some(msg.to_string());
-                                            state.focus_step = Some(bad_step);
-                                        }
-                                        Ok(()) => {
-                                            match AppLockConfig::create_enabled(
-                                                state.mode,
                                                 &state.new_passcode,
                                             ) {
                                                 Ok(mut cfg) => {
@@ -1547,7 +1562,6 @@ impl ZaloGuiApp {
                                         }
                                     }
                                 }
-                            });
                     });
             });
 

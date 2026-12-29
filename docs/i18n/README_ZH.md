@@ -83,7 +83,32 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 
 ---
 
-## 🏆 核心贡献者 (Key Contributors)
+## 🏆 贡献者 (Contributors)
+
+### 💻 PR 与代码贡献者
+
+感谢 **35 位贡献者** 为 `ctdozlite` 贡献了 **147 个已合并的 Pull Request**：
+
+<a href="https://ctdozlite.ctdo.net/contributors.html#prs">
+  <img src="../assets/pr-contributors.png" width="860" alt="ctdozlite PR 与代码贡献者头像墙">
+</a>
+
+### 🐛 Issue 与问题反馈贡献者
+
+感谢 **94 位贡献者** 提交了 **205 个 Issue** 帮助改进 `ctdozlite`：
+
+<a href="https://ctdozlite.ctdo.net/contributors.html#issues">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/issue-leaderboard-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="../assets/issue-leaderboard-light.png">
+    <img src="../assets/issue-leaderboard-light.png" width="860" alt="ctdozlite Issue 贡献者排行榜">
+  </picture>
+</a>
+
+👉 查看完整可搜索的贡献者目录：**[Contributors Wall](https://ctdozlite.ctdo.net/contributors.html)**。
+
+<details>
+<summary><b>核心贡献者详情 (Key Contributors)</b></summary>
 
 | 贡献者 | GitHub | 主要贡献 |
 | :--- | :--- | :--- |
@@ -92,7 +117,7 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 | **Thuong Tin** | [@thuongtin](https://github.com/thuongtin) | 10 项 PR：`--data-dir`、macOS 辅助组件、原子会话写入、媒体缓存、消息唯一标识去重与引用跳转 |
 | **社区核心贡献** | [@cuongdm75](https://github.com/cuongdm75) · [@Fin12n](https://github.com/Fin12n) · [@hoanglong149](https://github.com/hoanglong149) · [@ngxccc](https://github.com/ngxccc) · [@TraiNguyenVan](https://github.com/TraiNguyenVan) · [@ducseul](https://github.com/ducseul) · [@gr219](https://github.com/gr219) · [@GrootTheDeveloper](https://github.com/GrootTheDeveloper) · [@minhngoc2512](https://github.com/minhngoc2512) · [@Leoaxo098](https://github.com/Leoaxo098) · [@ziq3](https://github.com/ziq3) · [@NamGTitm](https://github.com/NamGTitm) · [@Keinamvy](https://github.com/Keinamvy) · [@NguyenThoaizippro](https://github.com/NguyenThoaizippro) · [@thanhtrieunguyen](https://github.com/thanhtrieunguyen) · [@teexiii](https://github.com/teexiii) · [@Trinity030-dev](https://github.com/Trinity030-dev) · [@bangpham9706](https://github.com/bangpham9706) · [@khonloi](https://github.com/khonloi) | 纯 Rust Sync V2（`#274`）、macOS `Cmd+V`/`NSImage`（`#273`）、静音同步与 `download_dir`（`#269`、`#275`）、图片滚轮缩放步进修复（`#282`）、Sync V2 / TUI LLM 助手 / Telegram 桥接（`@hoanglong149`）、文件卡片/转发、Linux 输入法修复、多账号、托盘、Twemoji 与群投票 |
 
-👉 完整 **124+ 位贡献者荣誉榜**：**[Contributors Wall](https://ctdozlite.ctdo.net/contributors.html)**。
+</details>
 
 ---
 

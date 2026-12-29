@@ -706,13 +706,15 @@ fn render_platform_thumbnail(
 pub fn parse_sheets_from_text(text: &str, ext: &str) -> Vec<SheetPreview> {
     let ext = ext.to_ascii_lowercase();
     if ext == "csv" || ext == "tsv" {
-        let delim = if ext == "tsv" { '\t' } else { ',' };
-        let rows: Vec<Vec<String>> = text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .take(MAX_SHEET_ROWS)
-            .map(|l| split_delimited_line(l, delim))
-            .collect();
+        let rows: Vec<Vec<String>> = if ext == "tsv" {
+            text.lines()
+                .filter(|l| !l.trim().is_empty())
+                .take(MAX_SHEET_ROWS)
+                .map(|l| l.split('\t').map(str::to_string).collect())
+                .collect()
+        } else {
+            parse_csv_records(text, MAX_SHEET_ROWS)
+        };
         return vec![SheetPreview {
             name: ext.to_ascii_uppercase(),
             rows,
@@ -755,33 +757,62 @@ pub fn parse_sheets_from_text(text: &str, ext: &str) -> Vec<SheetPreview> {
     sheets
 }
 
-fn split_delimited_line(line: &str, delim: char) -> Vec<String> {
-    if delim == '\t' {
-        return line.split('\t').map(str::to_string).collect();
-    }
+/// Split CSV text into at most `max_rows` non-blank records of trimmed cells.
+///
+/// Quote state carries across line breaks, so a quoted cell may span several
+/// lines (a CRLF inside it becomes `\n`). A quote opens a quoted cell only at the
+/// start of a cell; anywhere else it is literal text, so a stray quote cannot
+/// swallow the records after it.
+fn parse_csv_records(text: &str, max_rows: usize) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
     let mut cells = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut blank = true;
+    let mut chars = text.chars().peekable();
+    while rows.len() < max_rows {
+        let Some(c) = chars.next() else {
+            break;
+        };
         match c {
-            '"' => {
-                if in_quotes && chars.peek() == Some(&'"') {
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
                     cur.push('"');
                     chars.next();
                 } else {
-                    in_quotes = !in_quotes;
+                    in_quotes = false;
                 }
             }
-            c if c == delim && !in_quotes => {
+            '"' if cur.trim().is_empty() => {
+                in_quotes = true;
+                blank = false;
+            }
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' if !in_quotes => {
+                if !blank {
+                    cells.push(cur.trim().to_string());
+                    rows.push(std::mem::take(&mut cells));
+                }
+                cells.clear();
+                cur.clear();
+                blank = true;
+            }
+            ',' if !in_quotes => {
                 cells.push(cur.trim().to_string());
                 cur.clear();
+                blank = false;
             }
-            _ => cur.push(c),
+            _ => {
+                blank &= c.is_whitespace();
+                cur.push(c);
+            }
         }
     }
-    cells.push(cur.trim().to_string());
-    cells
+    if !blank && rows.len() < max_rows {
+        cells.push(cur.trim().to_string());
+        rows.push(cells);
+    }
+    rows
 }
 
 fn decode_lossy(bytes: &[u8]) -> String {

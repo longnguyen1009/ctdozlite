@@ -20,6 +20,28 @@ const KEY_SELECT: u32 = NIN_SELECT | 1;
 const OPEN_COMMAND: u32 = 1;
 const QUIT_COMMAND: u32 = 2;
 const CLASS: windows_sys::core::PCWSTR = w!("ctdozlite.NotificationArea");
+/// `DWMWA_CLOAK`: hides a window from the compositor while it stays visible to Win32.
+const DWMWA_CLOAK: u32 = 13;
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *const u32,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+/// Cloak or uncloak `hwnd`. The parked window keeps a DWM frame and shadow that an empty
+/// region does not remove, which Windows 11 draws as an empty box at the screen corner.
+fn set_cloaked(hwnd: HWND, cloaked: bool) {
+    let value = u32::from(cloaked);
+    // SAFETY: hwnd is owned by the app; `value` outlives the call and is 4 bytes.
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &value, size_of::<u32>() as u32);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 /// A user action or lifecycle event from the Windows shell.
@@ -40,6 +62,11 @@ struct Callbacks {
 pub(super) struct Tray {
     hwnd: HWND,
     icon: HICON,
+    /// Owned icon carrying the unread badge; null while the static `icon` is shown.
+    badge_icon: HICON,
+    /// Unread count the shell last accepted; it always matches the icon being shown, so a
+    /// failed update leaves it unchanged and is retried on the next pass.
+    shown_unread: usize,
     callbacks: Rc<Callbacks>,
     parked_window: ParkedWindow,
     parked_since_ms: i64,
@@ -106,6 +133,7 @@ impl ParkedWindow {
                 self.restore();
                 return Err(io::Error::other("Windows did not minimize the tray window"));
             }
+            set_cloaked(self.hwnd, true);
         }
         Ok(())
     }
@@ -122,6 +150,7 @@ impl ParkedWindow {
         // SAFETY: The app still owns hwnd and placement was read from this window.
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
+            set_cloaked(self.hwnd, false);
             SetWindowRgn(self.hwnd, null_mut(), 0);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, self.style);
             if SetWindowPlacement(self.hwnd, &placement) == 0 {
@@ -188,6 +217,8 @@ impl Tray {
             let tray = Self {
                 hwnd,
                 icon,
+                badge_icon: null_mut(),
+                shown_unread: 0,
                 callbacks,
                 parked_window,
                 parked_since_ms: crate::clock::normalize_ts_ms(crate::login::unix_now()),
@@ -226,9 +257,14 @@ impl Tray {
     pub(super) fn register(&self) -> bool {
         let mut add_data = icon_data(self.hwnd);
         add_data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        add_data.hIcon = self.icon;
+        add_data.hIcon = if self.badge_icon.is_null() {
+            self.icon
+        } else {
+            self.badge_icon
+        };
         add_data.uCallbackMessage = TRAY_MESSAGE;
-        add_data.szTip = wide_text("ctdozlite");
+        let tip = tooltip(self.shown_unread);
+        add_data.szTip = wide_text(&tip);
         // SAFETY: The callback window is live, and structs are initialized for Shell_NotifyIconW.
         unsafe {
             if Shell_NotifyIconW(NIM_ADD, &add_data) == 0 {
@@ -241,9 +277,40 @@ impl Tray {
             }
             let mut tip_data = icon_data(self.hwnd);
             tip_data.uFlags = NIF_TIP | NIF_SHOWTIP;
-            tip_data.szTip = wide_text("ctdozlite");
+            tip_data.szTip = wide_text(&tip);
             let _ = Shell_NotifyIconW(NIM_MODIFY, &tip_data);
             true
+        }
+    }
+
+    /// Show the unread count on the notification-area icon and its tooltip.
+    pub(super) fn set_unread(&mut self, count: usize) {
+        if self.shown_unread == count {
+            return;
+        }
+        let badge_icon = create_badge_icon(count);
+        if count > 0 && badge_icon.is_null() {
+            return;
+        }
+        let mut data = icon_data(self.hwnd);
+        data.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        data.hIcon = if badge_icon.is_null() {
+            self.icon
+        } else {
+            badge_icon
+        };
+        data.szTip = wide_text(&tooltip(count));
+        // SAFETY: data is initialized, and only an icon the shell no longer shows is destroyed.
+        unsafe {
+            if Shell_NotifyIconW(NIM_MODIFY, &data) != 0 {
+                let old = std::mem::replace(&mut self.badge_icon, badge_icon);
+                if !old.is_null() {
+                    DestroyIcon(old);
+                }
+                self.shown_unread = count;
+            } else if !badge_icon.is_null() {
+                DestroyIcon(badge_icon);
+            }
         }
     }
 
@@ -283,10 +350,37 @@ impl Drop for Tray {
         // SAFETY: The GUI thread still owns the window, class, and callbacks.
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &icon_data(self.hwnd));
+            if !self.badge_icon.is_null() {
+                DestroyIcon(self.badge_icon);
+            }
             DestroyWindow(self.hwnd);
             UnregisterClassW(CLASS, GetModuleHandleW(std::ptr::null()));
         }
     }
+}
+
+fn tooltip(unread_count: usize) -> String {
+    if unread_count == 0 {
+        "ctdozlite".to_string()
+    } else {
+        format!("ctdozlite - {unread_count} tin nhắn chưa đọc")
+    }
+}
+
+/// Build the badged icon at the small-icon size; null when there is nothing to badge or on failure.
+fn create_badge_icon(unread_count: usize) -> HICON {
+    // SAFETY: GetSystemMetrics only reads a system value.
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let Some(icon) = super::render_tray_icon_with_badge(size as u32, unread_count) else {
+        return null_mut();
+    };
+    // Icons take straight alpha: Windows premultiplies while drawing.
+    let mut bgra = icon.rgba;
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    // SAFETY: bgra holds exactly size * size 32-bit pixels.
+    unsafe { crate::os_notify::create_hicon_from_bgra(&bgra, size) }
 }
 
 fn wide_text<const N: usize>(value: &str) -> [u16; N] {

@@ -32,6 +32,172 @@ impl SchedulePreset {
     pub fn resolve_unix_ts(self, now_ts: i64) -> i64 {
         compute_preset_timestamp(now_ts, self)
     }
+
+    /// Dynamic short button label derived from the actual resolved timestamp for `now_ts`,
+    /// so the UI button never advertises a different hour or day than what will be scheduled.
+    pub fn short_label_at(self, now_ts: i64) -> &'static str {
+        match self {
+            Self::In15Minutes => "⚡ +15 phút",
+            Self::In1Hour => "⏱ +1 giờ",
+            Self::Today18h => {
+                let target_ts = self.resolve_unix_ts(now_ts);
+                if let (Some(now_dt), Some(target_dt)) = (
+                    Local.timestamp_opt(now_ts, 0).single(),
+                    Local.timestamp_opt(target_ts, 0).single(),
+                ) {
+                    if target_dt.date_naive() == now_dt.date_naive() {
+                        if target_dt.hour() >= 21 {
+                            return "🌙 Tối nay 21:00";
+                        }
+                        return "🌆 Tối nay 18:00";
+                    }
+                    return "🌅 Mai 18:00";
+                }
+                "🌆 Tối nay 18:00"
+            }
+            Self::Tomorrow08h => "🌅 Mai 08:00",
+        }
+    }
+
+    /// Dynamic descriptive tooltip label matching the actual resolved timestamp for `now_ts`.
+    pub fn label_at(self, now_ts: i64) -> String {
+        let target_ts = self.resolve_unix_ts(now_ts);
+        let formatted = format_schedule_time(target_ts);
+        match self {
+            Self::In15Minutes => format!("Sau 15 phút ({formatted})"),
+            Self::In1Hour => format!("Sau 1 giờ ({formatted})"),
+            Self::Today18h => {
+                if let (Some(now_dt), Some(target_dt)) = (
+                    Local.timestamp_opt(now_ts, 0).single(),
+                    Local.timestamp_opt(target_ts, 0).single(),
+                ) {
+                    if target_dt.date_naive() == now_dt.date_naive() {
+                        if target_dt.hour() >= 21 {
+                            return format!("Tối nay 21:00 ({formatted})");
+                        }
+                        return format!("Chiều tối nay 18:00 ({formatted})");
+                    }
+                    return format!("Chiều tối mai 18:00 ({formatted})");
+                }
+                format!("Chiều tối nay 18:00 ({formatted})")
+            }
+            Self::Tomorrow08h => format!("Sáng mai 08:00 ({formatted})"),
+        }
+    }
+}
+
+/// Quick reminder presets `(label, target_unix_ts)` whose labels always match their resolved date/time.
+pub fn reminder_quick_presets(now_ts: i64) -> Vec<(String, i64)> {
+    let ts_21 = parse_custom_schedule_input("21:00", now_ts).unwrap_or(now_ts + 3 * 3600);
+    let label_21 = match (
+        Local.timestamp_opt(now_ts, 0).single(),
+        Local.timestamp_opt(ts_21, 0).single(),
+    ) {
+        (Some(now_dt), Some(target_dt)) if target_dt.date_naive() != now_dt.date_naive() => {
+            "Tối mai (21:00)"
+        }
+        _ => "Tối nay (21:00)",
+    };
+    let ts_tom_8 = compute_preset_timestamp(now_ts, SchedulePreset::Tomorrow08h);
+    vec![
+        ("+15 phút".to_string(), now_ts + 15 * 60),
+        ("+1 giờ".to_string(), now_ts + 3600),
+        (label_21.to_string(), ts_21),
+        ("Mai 8h".to_string(), ts_tom_8),
+    ]
+}
+
+/// Summary of scheduled messages belonging to a single thread, separating `pending`, `sending`,
+/// and `failed` rows so failed deliveries are never presented as upcoming ("Tiếp theo").
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThreadScheduleSummary {
+    pub next_pending: Option<ScheduledMessage>,
+    pub pending_count: usize,
+    pub sending_count: usize,
+    pub failed: Vec<ScheduledMessage>,
+}
+
+impl ThreadScheduleSummary {
+    pub fn is_empty(&self) -> bool {
+        self.pending_count == 0 && self.sending_count == 0 && self.failed.is_empty()
+    }
+}
+
+/// Partition scheduled messages for `thread_id` into upcoming `pending`, in-flight `sending`,
+/// and `failed` items.
+pub fn summarize_thread_scheduled(
+    items: &[ScheduledMessage],
+    thread_id: &str,
+) -> ThreadScheduleSummary {
+    let mut summary = ThreadScheduleSummary::default();
+    for item in items.iter().filter(|s| s.thread_id == thread_id) {
+        match item.status.as_str() {
+            "pending" => {
+                summary.pending_count += 1;
+                let replace = match &summary.next_pending {
+                    None => true,
+                    Some(cur) => (item.deliver_at, item.id) < (cur.deliver_at, cur.id),
+                };
+                if replace {
+                    summary.next_pending = Some(item.clone());
+                }
+            }
+            "sending" => {
+                summary.sending_count += 1;
+            }
+            "failed" => {
+                summary.failed.push(item.clone());
+            }
+            _ => {}
+        }
+    }
+    summary
+}
+
+fn truncate_preview(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// Format the chat-bar scheduled status banner for a thread.
+/// Never displays a `failed` item as "Tiếp theo".
+pub fn format_thread_schedule_banner(summary: &ThreadScheduleSummary) -> Option<String> {
+    if let Some(ref next) = summary.next_pending {
+        let mut line = format!(
+            "🕒 Hẹn giờ gửi ({}) · Tiếp theo lúc {}: \"{}\"",
+            summary.pending_count,
+            format_schedule_time(next.deliver_at),
+            truncate_preview(&next.text, 36)
+        );
+        if !summary.failed.is_empty() {
+            line.push_str(&format!(" · ⚠ {} thất bại", summary.failed.len()));
+        }
+        if summary.sending_count > 0 {
+            line.push_str(&format!(" · đang gửi {}", summary.sending_count));
+        }
+        return Some(line);
+    }
+    if let Some(first_failed) = summary.failed.first() {
+        let err_part = if first_failed.error_msg.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", truncate_preview(first_failed.error_msg.trim(), 40))
+        };
+        return Some(format!(
+            "⚠ {} tin hẹn giờ gửi thất bại: \"{}\"{err_part}",
+            summary.failed.len(),
+            truncate_preview(&first_failed.text, 36)
+        ));
+    }
+    if summary.sending_count > 0 {
+        return Some(format!("⏳ Đang gửi {} tin hẹn giờ…", summary.sending_count));
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -510,6 +676,50 @@ pub fn claim_due_scheduled_messages(db_path: &str, now_ts: i64) -> Result<Vec<Sc
         Ok(due) => {
             conn.execute_batch("COMMIT")?;
             Ok(due)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// Atomically claim a single `pending` or `failed` scheduled message for immediate delivery
+/// by transitioning it to `status = 'sending'` without deleting the row.
+/// Returns `Ok(Some(item))` if claimed, or `Ok(None)` if already `'sending'` or absent.
+pub fn claim_scheduled_message_now(db_path: &str, id: i64) -> Result<Option<ScheduledMessage>> {
+    let conn = open_scheduler_db(db_path)?;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let res = (|| -> Result<Option<ScheduledMessage>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, thread_name, is_group, text, deliver_at, created_at, status, error_msg
+             FROM scheduled_messages
+             WHERE id = ?1 AND status IN ('pending', 'failed')",
+        )?;
+        let mut rows = stmt.query_map(params![id], map_scheduled_row)?;
+        let Some(first) = rows.next() else {
+            return Ok(None);
+        };
+        let mut item = first?;
+        drop(rows);
+        drop(stmt);
+        let changed = conn.execute(
+            "UPDATE scheduled_messages
+             SET status = 'sending', error_msg = ''
+             WHERE id = ?1 AND status IN ('pending', 'failed')",
+            params![id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        item.status = "sending".into();
+        item.error_msg.clear();
+        Ok(Some(item))
+    })();
+    match res {
+        Ok(claimed) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(claimed)
         }
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");

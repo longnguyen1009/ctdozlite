@@ -474,7 +474,7 @@ pub struct TuiApp<'a> {
     boot_at: std::time::Instant,
     boot_done: bool,
     llm_label: Option<String>,
-    llm_override: Option<(String, String)>,
+    llm_override: Option<(String, String, Option<String>)>,
     cached_models: Option<(std::time::Instant, Vec<(String, String, String)>)>,
     sidebar: SidebarMode,
     bg_rx: Receiver<BgEvent>,
@@ -980,7 +980,8 @@ impl<'a> TuiApp<'a> {
             let snapshot = self.threads.clone();
             tokio::spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = crate::chat::persist_account_threads_and_summary(&uin, &snapshot, true);
+                    let _ = crate::chat::persist_account_threads_to_db(&uin, &snapshot, true);
+                    crate::chat::save_threads_cache_for(&uin, &snapshot);
                 })
                 .await;
             });
@@ -1510,7 +1511,11 @@ impl<'a> TuiApp<'a> {
                     };
                     match found {
                         Some((disp, url, id)) => {
-                            self.llm_override = Some((url.clone(), id.clone()));
+                            let env_key = disp
+                                .split('/')
+                                .next()
+                                .and_then(crate::llm::env_key_for_provider);
+                            self.llm_override = Some((url.clone(), id.clone(), env_key));
                             self.llm_label = Some(format!("manual:{disp}"));
                             // persist into settings for GUI/agent reuse
                             if let Ok(txt) = std::fs::read_to_string("app_settings.json") {
@@ -1551,9 +1556,10 @@ impl<'a> TuiApp<'a> {
                     match provs.iter().find(|p| p.to_lowercase().contains(&ql)).cloned() {
                         Some(p) => {
                             // pick first model of that provider as default
+                            let env_key = crate::llm::env_key_for_provider(&p);
                             let models = self.cached_models();
                             if let Some((disp, url, id)) = models.iter().find(|(d, _, _)| d.starts_with(&format!("{p}/"))).cloned() {
-                                self.llm_override = Some((url.clone(), id.clone()));
+                                self.llm_override = Some((url.clone(), id.clone(), env_key.clone()));
                                 self.llm_label = Some(format!("manual:{disp}"));
                                 self.push_console_local(&tid, &format!("Đã chọn provider: {p} → model mặc định {disp}\nEndpoint: {url}\nGõ `/model <tên>` để đổi model trong provider"));
                             } else {
@@ -1775,8 +1781,9 @@ impl<'a> TuiApp<'a> {
                             }
                         }
                         // Unified provider: env/CTDOZ_* > opencode.json > ollama local.
-                        let p = if let Some((url, id)) = ov.clone() {
-                            let (key, _) = crate::auth::resolve_key(&std::fs::read_to_string("app_settings.json").ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v.get("llm_api_key").and_then(|k| k.as_str()).map(str::to_string)).unwrap_or_default());
+                        let p = if let Some((url, id, env_key)) = ov.clone() {
+                            let settings_key = std::fs::read_to_string("app_settings.json").ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v.get("llm_api_key").and_then(|k| k.as_str()).map(str::to_string)).unwrap_or_default();
+                            let (key, _) = crate::auth::resolve_key_for(&settings_key, env_key.as_deref());
                             crate::llm::UnifiedProvider::from_parts(&url, &key, &id, "manual")
                         } else {
                             crate::llm::UnifiedProvider::from_settings("", "", "")
@@ -2716,19 +2723,14 @@ impl<'a> TuiApp<'a> {
 
     /// Provider honoring the session `/model` override (else global resolve).
     fn llm_provider(&self) -> crate::llm::UnifiedProvider {
-        if let Some((url, id)) = self.llm_override.clone() {
-            // key still via auth chain (env → keychain → settings)
-            let (key, _) = crate::auth::resolve_key("");
+        if let Some((url, id, env_key)) = self.llm_override.clone() {
+            // key via auth chain (vendor env → CTDOZ_API_KEY → keychain → settings)
             let settings_key = std::fs::read_to_string("app_settings.json")
                 .ok()
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                 .and_then(|v| v.get("llm_api_key").and_then(|k| k.as_str()).map(str::to_string))
                 .unwrap_or_default();
-            let (key, _) = if !key.trim().is_empty() {
-                (key, crate::auth::KeySource::Env)
-            } else {
-                crate::auth::resolve_key(&settings_key)
-            };
+            let (key, _) = crate::auth::resolve_key_for(&settings_key, env_key.as_deref());
             return crate::llm::UnifiedProvider::from_parts(&url, &key, &id, "manual");
         }
         crate::llm::UnifiedProvider::from_settings("", "", "")

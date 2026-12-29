@@ -85,6 +85,7 @@ Nếu Windows SmartScreen hoặc Microsoft Defender cảnh báo ứng dụng mã
 - **Thông báo tức thì:** Khi phát hiện phiên bản mới (`vLatest > vCurrent`), ứng dụng tự động bắn thông báo hệ thống (OS Notification trên macOS / Windows / Linux), hiển thị huy hiệu **🚀 Cập nhật mới** trên thanh tiêu đề, thanh thông báo ở đầu khung chat và mở hộp thoại **Có bản cập nhật mới** kèm tóm tắt Changelog & nút **⬇ Cập nhật ngay**.
 - **Kênh thử nghiệm (Beta / Pre-release, từ `v0.1.7`):** Mặc định ứng dụng chỉ theo dõi bản ổn định (`releases/latest`). Bạn có thể bật tùy chọn **Nhận bản cập nhật thử nghiệm (Beta)** trong **Cài đặt → Thông tin** để nhận trước các bản pre-release.
 - **Xác minh SHA-256 và hoàn tác:** Từ v0.1.5, trình cập nhật từ chối gói có SHA-256 thiếu, sai định dạng hoặc không khớp. Nếu gặp lỗi, tải gói từ GitHub Releases và đối chiếu với `SHA256SUMS.txt` trước khi cài thủ công.
+- **Trên Linux, bản mới cùng loại với bản đang cài:** cài từ `.deb` hoặc `.rpm` thì ứng dụng tải đúng gói đó, hỏi mật khẩu qua hộp thoại của hệ thống (`pkexec`), cài bằng `apt`/`dnf`/`zypper` rồi tự mở lại. Bản AppImage được thay tại chỗ.
 - **Kiểm tra từ dòng lệnh (CLI):**
   ```bash
   ctdozlite --check-update

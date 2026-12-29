@@ -348,6 +348,128 @@ pub fn cap_hash_set<K: Eq + Hash + Clone>(set: &mut HashSet<K>, max_entries: usi
     removed
 }
 
+/// Deterministic FIFO-bounded set of string IDs (`VecDeque` + `HashSet`) so memory compaction
+/// and steady-state inserts evict only the oldest entries instead of random hash buckets or
+/// wiping the entire set (#433).
+#[derive(Debug, Clone)]
+pub struct BoundedIdSet {
+    max_entries: usize,
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedIdSet {
+    /// Create a bounded ID set holding at most `max_entries.max(1)` entries.
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Insert `id`. Returns `true` if `id` was not already present, evicting the oldest entry
+    /// when inserting would exceed `max_entries`.
+    pub fn insert(&mut self, id: String) -> bool {
+        if !self.set.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.set.len() > self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if `id` is currently tracked.
+    pub fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+
+    /// Number of tracked IDs.
+    pub fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    /// Returns `true` when no IDs are tracked.
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    /// Deterministically evict oldest entries until at most `max_entries` newest IDs remain.
+    /// Returns the number of evicted entries.
+    pub fn trim_to(&mut self, max_entries: usize) -> usize {
+        let mut removed = 0usize;
+        while self.set.len() > max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                if self.set.remove(&oldest) {
+                    removed += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if self.set.capacity() > 64 && self.set.capacity() > self.set.len() * 4 {
+            self.set.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
+        removed
+    }
+
+    /// Clear all tracked IDs (intended only for account switch / logout / local wipe).
+    pub fn clear(&mut self) {
+        self.set.clear();
+        self.set.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
+}
+
+/// Decide whether `msg_id` should trigger a new notification, suppressing any message at or
+/// behind `last_read_msg_id` and deduplicating via `notified` (#433).
+pub fn should_notify_message_id(
+    msg_id: &str,
+    last_read_msg_id: Option<&str>,
+    notified: &mut BoundedIdSet,
+) -> bool {
+    if msg_id.is_empty() {
+        return false;
+    }
+    if let Some(seen) = last_read_msg_id.filter(|s| !s.is_empty()) {
+        if matches!(
+            crate::unread::compare_ids(msg_id, seen),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        ) {
+            return false;
+        }
+    }
+    notified.insert(msg_id.to_string())
+}
+
+/// Make the allocator return freed worker-thread buffers to the OS. Call once at startup,
+/// before any thread is spawned.
+///
+/// By default glibc creates up to eight arenas per core and raises its `mmap`/trim thresholds
+/// after large frees, so decoded images stay resident at the top of idle arenas, which
+/// `malloc_trim` never releases. Setting the thresholds explicitly keeps them fixed.
+pub fn configure_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const MAX_ARENAS: libc::c_int = 2;
+        const RELEASE_THRESHOLD_BYTES: libc::c_int = 128 * 1024;
+        // SAFETY: `mallopt` only updates allocator tunables and takes no pointers.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, MAX_ARENAS);
+            libc::mallopt(libc::M_MMAP_THRESHOLD, RELEASE_THRESHOLD_BYTES);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, RELEASE_THRESHOLD_BYTES);
+        }
+    }
+}
+
 /// Ask the OS allocator / virtual memory manager to reclaim cold working-set pages
 /// (e.g. idle GPU shader compiler DLLs and freed heap arenas) without losing data.
 /// Rate-limited to at most once every 15 seconds unless `force` is `true`.

@@ -70,6 +70,68 @@ pub fn poll_ref_from_content(content: &Value) -> Option<PollRef> {
     })
 }
 
+/// Build a minimal wire `content` JSON object for a persisted [`PollRef`] so
+/// `poll_ref(msg)` works identically after SQLite hydration.
+pub fn wire_content_for_poll_ref(pr: &PollRef) -> Value {
+    json!({
+        "action": pr.action,
+        "params": {
+            "pollId": poll_id_value(&pr.poll_id),
+            "question": pr.question,
+        }
+    })
+}
+
+/// Extract the poll question from a legacy Vietnamese/English poll notice saved
+/// in SQLite as plain `chat.text` before `group.poll` metadata was persisted.
+pub fn extract_legacy_poll_question_from_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return None;
+    }
+    const MARKERS: &[&str] = &[
+        " tạo cuộc bình chọn mới: ",
+        " đã tạo cuộc bình chọn mới: ",
+        " tham gia cuộc bình chọn: ",
+        " đổi lựa chọn trong cuộc bình chọn: ",
+        " đã đổi lựa chọn trong cuộc bình chọn: ",
+        " thêm lựa chọn mới trong: ",
+        " đã thêm lựa chọn mới trong: ",
+        " chia sẻ cuộc bình chọn: ",
+        " đã chia sẻ cuộc bình chọn: ",
+        " khóa cuộc bình chọn: ",
+        " đã khóa cuộc bình chọn: ",
+        " khoá cuộc bình chọn: ",
+        " đã khoá cuộc bình chọn: ",
+        " kết thúc cuộc bình chọn: ",
+        " đã kết thúc cuộc bình chọn: ",
+        " đã cập nhật cuộc bình chọn: ",
+        " voted in the poll: ",
+        " created a poll: ",
+        " changed vote in the poll: ",
+        " locked the poll: ",
+    ];
+    for marker in MARKERS {
+        if let Some(pos) = trimmed.find(marker) {
+            if pos > 0 {
+                let q = trimmed[pos + marker.len()..].trim();
+                if !q.is_empty() {
+                    return Some(q.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Normalize a poll question for matching legacy SQLite notice rows to server polls.
+pub fn normalize_poll_question(q: &str) -> String {
+    q.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 /// One answer of a poll.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PollOption {
@@ -92,10 +154,15 @@ pub struct PollDetail {
     pub joined: bool,
     pub closed: bool,
     pub allow_multi_choices: bool,
+    pub allow_add_new_option: bool,
     pub is_anonymous: bool,
     pub is_hide_vote_preview: bool,
+    /// Creation time in ms since the epoch; `0` means unknown.
+    pub created_time: i64,
     /// Deadline in ms since the epoch; `0` means none.
     pub expired_time: i64,
+    /// Owning group id when reported by the server.
+    pub group_id: String,
     /// Distinct voters, when the server sends it.
     pub num_vote: Option<i64>,
 }
@@ -159,13 +226,10 @@ pub fn poll_response_data(resp: &Value) -> anyhow::Result<Value> {
         .ok_or_else(|| anyhow::anyhow!("phản hồi bình chọn không có dữ liệu"))
 }
 
-/// Parse a decrypted `/api/poll/detail` response.
-///
-/// # Errors
-/// See [`poll_response_data`]; also fails when `data` has no options.
-pub fn parse_poll_detail(resp: &Value) -> anyhow::Result<PollDetail> {
-    let data = poll_response_data(resp)?;
-    let options = parse_options(&data)
+/// Parse a poll detail JSON object (`data` from `/api/poll/detail`, `/api/poll/create`,
+/// or a poll item in `/api/board/list`).
+pub fn parse_poll_detail_object(data: &Value) -> anyhow::Result<PollDetail> {
+    let options = parse_options(data)
         .ok_or_else(|| anyhow::anyhow!("phản hồi bình chọn không có phương án"))?;
     Ok(PollDetail {
         poll_id: data.get("poll_id").and_then(id_string).unwrap_or_default(),
@@ -179,11 +243,54 @@ pub fn parse_poll_detail(resp: &Value) -> anyhow::Result<PollDetail> {
         joined: as_bool(data.get("joined")),
         closed: as_bool(data.get("closed")),
         allow_multi_choices: as_bool(data.get("allow_multi_choices")),
+        allow_add_new_option: as_bool(data.get("allow_add_new_option")),
         is_anonymous: as_bool(data.get("is_anonymous")),
         is_hide_vote_preview: as_bool(data.get("is_hide_vote_preview")),
+        created_time: as_i64(data.get("created_time")).unwrap_or(0),
         expired_time: as_i64(data.get("expired_time")).unwrap_or(0),
+        group_id: data.get("group_id").and_then(id_string).unwrap_or_default(),
         num_vote: as_i64(data.get("num_vote")),
     })
+}
+
+/// Parse a decrypted `/api/poll/detail` or `/api/poll/create` response.
+///
+/// # Errors
+/// See [`poll_response_data`]; also fails when `data` has no options.
+pub fn parse_poll_detail(resp: &Value) -> anyhow::Result<PollDetail> {
+    let data = poll_response_data(resp)?;
+    parse_poll_detail_object(&data)
+}
+
+/// Extract all poll items (`boardType == 3`) from a decrypted `/api/board/list` response.
+pub fn parse_board_polls(resp: &Value) -> anyhow::Result<Vec<PollDetail>> {
+    let data = poll_response_data(resp)?;
+    let items = data
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut polls = Vec::new();
+    for item in items {
+        let board_type = item
+            .get("boardType")
+            .or_else(|| item.get("board_type"))
+            .and_then(Value::as_i64);
+        let Some(inner) = item.get("data").and_then(as_object) else {
+            continue;
+        };
+        let looks_like_poll =
+            board_type == Some(3) || (inner.get("poll_id").is_some() && inner.get("options").is_some());
+        if !looks_like_poll {
+            continue;
+        }
+        if let Ok(detail) = parse_poll_detail_object(&inner) {
+            if !detail.poll_id.is_empty() {
+                polls.push(detail);
+            }
+        }
+    }
+    Ok(polls)
 }
 
 /// Options from a response `data` object (`/api/poll/vote` answers with these only).
@@ -195,6 +302,84 @@ pub fn parse_options(data: &Value) -> Option<Vec<PollOption>> {
 /// `getPollDetail` params: `{poll_id, imei}`.
 pub fn detail_params(poll_id: &str, imei: &str) -> Value {
     json!({ "poll_id": poll_id_value(poll_id), "imei": imei })
+}
+
+/// Parameters supplied by the GUI to create a new group poll (`/api/poll/create`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatePollInput {
+    pub question: String,
+    pub options: Vec<String>,
+    /// Deadline in ms since the epoch; `0` means no expiration.
+    pub expired_time: i64,
+    pub pin_act: bool,
+    pub allow_multi_choices: bool,
+    pub allow_add_new_option: bool,
+    pub is_hide_vote_preview: bool,
+    pub is_anonymous: bool,
+}
+
+/// `createPoll` params for `POST /api/poll/create` (cmd `12080`).
+pub fn create_poll_params(group_id: &str, input: &CreatePollInput, imei: &str) -> Value {
+    let options: Vec<String> = input
+        .options
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    json!({
+        "group_id": group_id.trim(),
+        "question": input.question.trim(),
+        "options": options,
+        "expired_time": input.expired_time.max(0),
+        "pinAct": input.pin_act,
+        "allow_multi_choices": input.allow_multi_choices,
+        "allow_add_new_option": input.allow_add_new_option,
+        "is_hide_vote_preview": input.is_hide_vote_preview,
+        "is_anonymous": input.is_anonymous,
+        "poll_type": 0,
+        "src": 1,
+        "imei": imei,
+    })
+}
+
+/// `addPollOptions` params for `GET /api/poll/option/add` (cmd `12083`).
+pub fn add_poll_options_params(
+    poll_id: &str,
+    new_options: &[(&str, bool)],
+    voted_option_ids: &[i64],
+    imei: &str,
+) -> Value {
+    let entries: Vec<Value> = new_options
+        .iter()
+        .filter(|(c, _)| !c.trim().is_empty())
+        .map(|(c, voted)| json!({ "content": c.trim(), "voted": *voted }))
+        .collect();
+    let new_options_str = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
+    json!({
+        "poll_id": poll_id_value(poll_id),
+        "new_options": new_options_str,
+        "voted_option_ids": voted_option_ids,
+        "imei": imei,
+    })
+}
+
+/// `lockPoll` params for `POST /api/poll/end` (cmd `12089`).
+pub fn lock_poll_params(poll_id: &str, imei: &str) -> Value {
+    json!({ "poll_id": poll_id_value(poll_id), "imei": imei })
+}
+
+/// `getListBoard` params for `GET /api/board/list` to fetch group polls and board entries.
+pub fn list_group_board_polls_params(group_id: &str, count: i64, imei: &str) -> Value {
+    json!({
+        "group_id": group_id.trim(),
+        "board_type": 0,
+        "page": 1,
+        "count": count.clamp(1, 50),
+        "last_id": 0,
+        "last_type": 0,
+        "imei": imei,
+    })
 }
 
 /// `vote` params: `{poll_id, option_ids, imei}`; `option_ids` is a plain array.

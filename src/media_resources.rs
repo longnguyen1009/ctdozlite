@@ -2,7 +2,7 @@
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -323,32 +323,31 @@ impl PrivateMediaCache {
 pub struct ResourceLru {
     budget: u64,
     used: u64,
-    sizes: HashMap<String, u64>,
-    order: VecDeque<String>,
+    tick: u64,
+    entries: HashMap<String, (u64, u64)>,
 }
 impl ResourceLru {
     pub fn new(budget: u64) -> Self {
         Self {
             budget,
             used: 0,
-            sizes: HashMap::new(),
-            order: VecDeque::new(),
+            tick: 0,
+            entries: HashMap::new(),
         }
     }
     pub fn used(&self) -> u64 {
         self.used
     }
     pub fn touch(&mut self, key: &str) {
-        if self.sizes.contains_key(key) {
-            self.order.retain(|k| k != key);
-            self.order.push_back(key.to_owned());
+        if let Some((_, last_tick)) = self.entries.get_mut(key) {
+            self.tick = self.tick.wrapping_add(1);
+            *last_tick = self.tick;
         }
     }
     pub fn remove(&mut self, key: &str) {
-        if let Some(size) = self.sizes.remove(key) {
-            self.used -= size;
+        if let Some((size, _)) = self.entries.remove(key) {
+            self.used = self.used.saturating_sub(size);
         }
-        self.order.retain(|k| k != key);
     }
     pub fn insert(&mut self, key: String, bytes: u64) -> Vec<String> {
         let empty = std::collections::HashSet::new();
@@ -395,14 +394,15 @@ impl ResourceLru {
     ) -> Vec<String> {
         self.remove(&key);
         self.used = self.used.saturating_add(bytes);
-        self.sizes.insert(key.clone(), bytes);
-        self.order.push_back(key.clone());
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
         let keep = if protect_self {
-            Some(key.as_str())
+            Some(key.clone())
         } else {
             None
         };
-        self.evict_until(self.budget, keep, protected)
+        self.entries.insert(key, (bytes, tick));
+        self.evict_until(self.budget, keep.as_deref(), protected)
     }
     fn evict_until(
         &mut self,
@@ -412,25 +412,22 @@ impl ResourceLru {
     ) -> Vec<String> {
         let mut evicted = Vec::new();
         while self.used > target_budget {
-            let victim_idx = self
-                .order
+            let victim = self
+                .entries
                 .iter()
-                .position(|k| protect_key != Some(k.as_str()) && !protected.contains(k));
-            let Some(idx) = victim_idx else {
+                .filter(|(k, _)| protect_key != Some(k.as_str()) && !protected.contains(*k))
+                .min_by_key(|(_, (_, last_tick))| *last_tick)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else {
                 break;
             };
-            if let Some(victim) = self.order.remove(idx) {
-                if let Some(size) = self.sizes.remove(&victim) {
-                    self.used = self.used.saturating_sub(size);
-                }
-                evicted.push(victim);
-            } else {
-                break;
+            if let Some((size, _)) = self.entries.remove(&victim) {
+                self.used = self.used.saturating_sub(size);
             }
+            evicted.push(victim);
         }
-        if self.sizes.capacity() > 64 && self.sizes.capacity() > self.sizes.len() * 4 {
-            self.sizes.shrink_to_fit();
-            self.order.shrink_to_fit();
+        if self.entries.capacity() > 64 && self.entries.capacity() > self.entries.len() * 4 {
+            self.entries.shrink_to_fit();
         }
         evicted
     }

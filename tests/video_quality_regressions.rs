@@ -4,8 +4,8 @@ use ctdozlite_native_video_codec::{VideoDecoder, VideoEncoder};
 use ctdozlite_native_video_ingress::decode_queue::DecodeQueue;
 use ctdozlite_native_video_ingress::ingress::VideoIngress;
 use zalo_rust::media::{
-    build_camera_ffmpeg_output_args, push_video_rtp_to_ingress, OutboundVideoQueue,
-    VIDEO_REMB_BITRATE_BPS, VIDEO_TX_INTERVAL_MS,
+    push_video_rtp_to_ingress, OutboundVideoQueue, VIDEO_REMB_BITRATE_BPS,
+    VIDEO_TX_INTERVAL_MS,
 };
 
 fn solid_rgb(width: usize, height: usize, color: [u8; 3]) -> Vec<u8> {
@@ -174,19 +174,6 @@ fn outbound_video_queue_fast_forwards_only_to_newer_idr() {
     assert_eq!(queue.pop_next(), Some(idr2));
     assert_eq!(queue.pop_next(), Some(p3));
     assert_eq!(queue.pop_next(), None);
-}
-
-#[test]
-fn camera_ffmpeg_output_args_enable_low_latency_flush_and_quality_preset() {
-    let args = build_camera_ffmpeg_output_args();
-    let has_pair = |flag: &str, val: &str| args.windows(2).any(|w| w[0] == flag && w[1] == val);
-    assert!(has_pair("-flush_packets", "1"));
-    assert!(has_pair("-preset", "veryfast"));
-    assert!(has_pair("-tune", "zerolatency"));
-    assert!(has_pair("-bufsize", "380k"));
-    assert!(args.iter().any(|arg| arg.contains("keyint=24")));
-    assert!(!args.contains(&"ultrafast"));
-    assert!(!args.contains(&"1600k"));
 }
 
 #[test]
