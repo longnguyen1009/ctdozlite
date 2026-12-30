@@ -1017,6 +1017,11 @@ impl DeskNativeZaloTestHarness {
         });
     }
 
+    pub fn request_previews_for_test(&mut self, url: &str) {
+        self.state.open_document_preview(url.into(), "test.csv".into(), "csv".into());
+        self.state.open_image_viewer_url(url);
+    }
+
     pub fn apply_event_for_test(&mut self, ctx: &egui::Context, ev: DeskEvent) {
         let config_gen = self.state.config_gen.capture();
         self.state.apply_desk_event_envelope(
@@ -1861,13 +1866,16 @@ impl CitiLapDeskState {
 
     fn check_cache_lease(&mut self, ctx: &egui::Context, now: std::time::SystemTime) {
         let Some(verified) = self.cache_verified_at else { return };
+        let viewing = self.image_viewer.is_some() || self.doc_viewer.is_some();
+        let sale = self.current_user.as_ref().is_some_and(|u| u.role.eq_ignore_ascii_case("SALE"));
+        if !sale && !viewing { return; }
         let age = now.duration_since(verified).unwrap_or(std::time::Duration::MAX);
-        if age.as_secs() >= 900 {
+        if sale && age.as_secs() >= 900 {
             self.invalidate_sale_session(true);
             self.set_error("Đã khóa dữ liệu sau 15 phút chưa xác thực lại với máy chủ.".to_string());
         } else {
-            let retry_interval = std::time::Duration::from_secs(30);
-            if age.as_secs() >= 600 && self.cache_last_attempt_age
+            let retry_interval = std::time::Duration::from_secs(if viewing { 10 } else { 30 });
+            if age.as_secs() >= (if viewing { 10 } else { 600 }) && self.cache_last_attempt_age
                 .is_none_or(|last| age.saturating_sub(last) >= retry_interval)
             {
                 if let Some(h) = &self.handle {
@@ -1875,9 +1883,11 @@ impl CitiLapDeskState {
                     let _ = h.cmd_tx.send(DeskCmd::Bootstrap);
                 }
             }
-            ctx.request_repaint_after(retry_interval.min(
-                std::time::Duration::from_secs(900).saturating_sub(age),
-            ));
+            ctx.request_repaint_after(if sale {
+                retry_interval.min(std::time::Duration::from_secs(900).saturating_sub(age))
+            } else {
+                retry_interval
+            });
         }
     }
 
@@ -4210,8 +4220,10 @@ impl CitiLapDeskState {
                                     || u.role.eq_ignore_ascii_case("ADMIN")
                             });
                         self.server_role = server_role;
-                        if self.active_cache_scope.is_some()
-                            && self.active_cache_scope != next_scope
+                        let lost_media = self.media_access_allowed()
+                            && !current_user.as_ref().is_some_and(Self::user_can_view_media);
+                        if lost_media || (self.active_cache_scope.is_some()
+                            && self.active_cache_scope != next_scope)
                         {
                             self.clear_session_caches(true);
                             self.phone_dialog = None; self.config_gen.cancel();
@@ -4223,7 +4235,7 @@ impl CitiLapDeskState {
                             }
                         }
                         self.cache_verified_at = current_user.as_ref()
-                            .filter(|u| u.role.eq_ignore_ascii_case("SALE"))
+                            .filter(|u| !u.is_master_token)
                             .map(|_| std::time::SystemTime::now());
                         self.cache_last_attempt_age = None;
                         self.auth_revoked = false;
@@ -5596,7 +5608,19 @@ impl CitiLapDeskState {
         (!reference.trim().is_empty()).then(|| reference.clone())
     }
 
+    fn user_can_view_media(user: &DeskCurrentUser) -> bool {
+        user.is_master_token || (user.has_permission("view")
+            && user.permissions.get("read_attachments") == Some(&true))
+    }
+
+    fn media_access_allowed(&self) -> bool {
+        !self.auth_revoked && self.current_user.as_ref().is_some_and(Self::user_can_view_media)
+    }
+
     fn trigger_copy_image(&mut self, ctx: &egui::Context, url: &str) {
+        if !self.media_access_allowed() { return; }
+        let generation = self.media_gen.clone();
+        let ticket = generation.capture();
         let raw_opt = match self.images.get_touch(url) {
             Some(DeskImage::Ready(ready)) => Some(ready.raw_bytes.clone()),
             _ => None,
@@ -5610,7 +5634,8 @@ impl CitiLapDeskState {
         let spawned = std::thread::Builder::new()
             .name("desk-copy-image".into())
             .spawn(move || {
-                match attachments::write_image_bytes_to_clipboard(&raw) {
+                if !generation.is_current(ticket) { return; }
+                match attachments::write_image_to_clipboard_if_current(&raw, || generation.is_current(ticket)) {
                     Ok(()) => {
                         let _ = tx.send(DeskLocalEvent::Notice(
                             "Đã sao chép ảnh vào bộ nhớ tạm.".to_string(),
@@ -5630,6 +5655,7 @@ impl CitiLapDeskState {
     }
 
     fn save_ready_album(&mut self, ctx: &egui::Context, urls: &[String]) {
+        if !self.media_access_allowed() { return; }
         let mut files = Vec::with_capacity(urls.len());
         for (i, url) in urls.iter().enumerate() {
             let Some(DeskImage::Ready(image)) = self.images.get(url) else { return };
@@ -5663,6 +5689,9 @@ impl CitiLapDeskState {
     }
 
     fn trigger_save_image(&mut self, ctx: &egui::Context, url: &str) {
+        if !self.media_access_allowed() { return; }
+        let generation = self.media_gen.clone();
+        let ticket = generation.capture();
         let raw_opt = match self.images.get_touch(url) {
             Some(DeskImage::Ready(ready)) => Some(ready.raw_bytes.clone()),
             _ => None,
@@ -5678,6 +5707,7 @@ impl CitiLapDeskState {
             .name("desk-save-image".into())
             .spawn(move || {
                 if let Some(dest) = attachments::pick_save_file_path(&safe_name) {
+                    if !generation.is_current(ticket) { return; }
                     match std::fs::write(&dest, raw.as_slice()) {
                         Ok(()) => {
                             let saved_name = dest
@@ -5703,6 +5733,7 @@ impl CitiLapDeskState {
     }
 
     fn open_document_preview(&mut self, url: String, filename: String, ext: String) {
+        if !self.media_access_allowed() { return; }
         if !crate::doc_preview::is_previewable_ext(&ext) {
             self.set_error(format!(
                 "Định dạng .{ext} chưa hỗ trợ xem trước trực tiếp."
@@ -6382,6 +6413,7 @@ impl CitiLapDeskState {
         let Some(mut viewer) = self.image_viewer.take() else {
             return;
         };
+        if !self.media_access_allowed() { return; }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             return;
         }
@@ -6694,6 +6726,7 @@ impl CitiLapDeskState {
         let Some(mut viewer) = self.doc_viewer.take() else {
             return;
         };
+        if !self.media_access_allowed() { return; }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             return;
         }
@@ -14024,6 +14057,7 @@ impl CitiLapDeskState {
     }
 
     fn open_image_viewer_url(&mut self, url: &str) {
+        if !self.media_access_allowed() { return; }
         if !is_safe_https_external_url(url) {
             self.set_error("URL ảnh không hợp lệ hoặc không an toàn (chặn SSRF).".to_string());
             return;

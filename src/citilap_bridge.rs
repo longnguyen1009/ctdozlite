@@ -12111,6 +12111,66 @@ async fn read_bounded_bytes_cancellable(
     read_bounded_stream_cancellable(content_len, max_bytes, media_gen, ticket, stream).await
 }
 
+// Resume one interrupted authenticated GET in memory. Never combine different representations.
+async fn read_bridge_response(
+    mut response: reqwest::Response,
+    retry: reqwest::RequestBuilder,
+    max_bytes: usize,
+    media_gen: &RequestGeneration,
+    ticket: u64,
+) -> Result<Vec<u8>, Result<&'static str, ()>> {
+    use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
+    let invalid = Ok("Không thể xác nhận dữ liệu tệp từ Bridge.");
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(Ok("Máy chủ trả lỗi khi tải tệp."));
+    }
+    let total = response.content_length();
+    if total.is_some_and(|n| n > max_bytes as u64) {
+        return Err(Ok("Tệp vượt quá giới hạn dung lượng cho phép."));
+    }
+    let tag = response.headers().get(ETAG).cloned().filter(|v| {
+        let bytes = v.as_bytes();
+        bytes.len() > 2 && bytes.starts_with(b"\"") && bytes.ends_with(b"\"")
+    });
+    let mut data = Vec::new();
+    let mut pending = Some(retry);
+    loop {
+        if !media_gen.is_current(ticket) { return Err(Err(())); }
+        let chunk = response.chunk().await;
+        if !media_gen.is_current(ticket) { return Err(Err(())); }
+        match chunk {
+            Ok(Some(bytes)) => {
+                if bytes.len() > max_bytes.saturating_sub(data.len()) {
+                    return Err(Ok("Tệp vượt quá giới hạn dung lượng cho phép."));
+                }
+                data.extend_from_slice(&bytes);
+            }
+            Ok(None) if !data.is_empty() && total.is_none_or(|n| n == data.len() as u64) => {
+                return Ok(data);
+            }
+            _ => {
+                let (Some(request), Some(total), Some(tag)) = (pending.take(), total, tag.as_ref()) else {
+                    return Err(invalid);
+                };
+                let offset = data.len() as u64;
+                if offset == 0 || offset >= total { return Err(invalid); }
+                let resumed = request.header(RANGE, format!("bytes={offset}-"))
+                    .header(IF_RANGE, tag.clone()).send().await;
+                if !media_gen.is_current(ticket) { return Err(Err(())); }
+                response = resumed.map_err(|_| invalid)?;
+                let expected = format!("bytes {offset}-{}/{total}", total - 1);
+                if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                    || response.headers().get(ETAG) != Some(tag)
+                    || response.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) != Some(expected.as_str())
+                    || response.content_length() != Some(total - offset)
+                {
+                    return Err(invalid);
+                }
+            }
+        }
+    }
+}
+
 async fn fetch_target_bytes_cancellable(
     cfg: &BridgeConfig,
     target: DeskImageFetchTarget,
@@ -12128,17 +12188,14 @@ async fn fetch_target_bytes_cancellable(
             if cfg.api_token.trim().is_empty() {
                 return Err(Ok("Thiếu API Token Bridge để tải tệp."));
             }
-            tokio::time::timeout(
-                Duration::from_secs(timeout_secs),
-                bridge_http
-                    .get(&full_url)
-                    .timeout(Duration::from_secs(timeout_secs))
-                    .headers(auth_headers(&cfg.api_token))
-                    .send(),
-            )
-            .await
-            .map_err(|_| Ok("Hết thời gian chờ khi tải tệp từ Bridge."))?
-            .map_err(|_| Ok("Không tải được tệp từ Bridge."))?
+            let request = || bridge_http.get(&full_url)
+                .timeout(Duration::from_secs(timeout_secs))
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                .headers(auth_headers(&cfg.api_token));
+            let sent = request().send().await;
+            if !media_gen.is_current(ticket) { return Err(Err(())); }
+            let response = sent.map_err(|_| Ok("Không tải được tệp từ Bridge."))?;
+            return read_bridge_response(response, request(), max_bytes, media_gen, ticket).await;
         }
         DeskImageFetchTarget::TrustedCdnHttps { url, host } => {
             let addrs: Vec<SocketAddr> = tokio::time::timeout(

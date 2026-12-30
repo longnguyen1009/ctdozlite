@@ -447,25 +447,30 @@ pub fn read_clipboard_file_list() -> Vec<PathBuf> {
 /// Encode `raw_bytes` into PNG + 32-bit DIB and place the image on the OS clipboard.
 /// Blocking on clipboard IPC / helper processes: call from a background thread.
 pub(super) fn write_image_bytes_to_clipboard(raw_bytes: &[u8]) -> Result<(), String> {
+    write_image_to_clipboard_if_current(raw_bytes, || true)
+}
+
+pub(super) fn write_image_to_clipboard_if_current(
+    raw_bytes: &[u8],
+    current: impl Fn() -> bool,
+) -> Result<(), String> {
+    let (png_bytes, dib_bytes) = crate::clipboard_dib::encode_image_bytes_for_clipboard(raw_bytes)
+        .map_err(|e| e.to_string())?;
+    if !current() {
+        return Err("Quyền truy cập ảnh đã thay đổi.".into());
+    }
+    #[cfg(not(target_os = "windows"))]
+    drop(dib_bytes);
     #[cfg(target_os = "windows")]
     {
-        let (png_bytes, dib_bytes) =
-            crate::clipboard_dib::encode_image_bytes_for_clipboard(raw_bytes)
-                .map_err(|e| e.to_string())?;
         win::write_clipboard_image(&png_bytes, &dib_bytes)
     }
     #[cfg(target_os = "macos")]
     {
-        let (png_bytes, _dib_bytes) =
-            crate::clipboard_dib::encode_image_bytes_for_clipboard(raw_bytes)
-                .map_err(|e| e.to_string())?;
         write_macos_clipboard_png(&png_bytes)
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let (png_bytes, _dib_bytes) =
-            crate::clipboard_dib::encode_image_bytes_for_clipboard(raw_bytes)
-                .map_err(|e| e.to_string())?;
         write_linux_clipboard_png(&png_bytes)
     }
 }

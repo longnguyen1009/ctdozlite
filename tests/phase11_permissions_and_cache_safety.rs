@@ -420,6 +420,44 @@ fn p33_bootstrap_replays_from_scoped_checkpoint_before_accepting_live_events() {
 }
 
 #[test]
+fn p07_open_viewer_refreshes_grants_and_revocation_cancels_media() {
+    let ctx = eframe::egui::Context::default();
+    let mut h = DeskNativeZaloTestHarness::with_settings_for_test(LoadedDeskSettings {
+        cfg: BridgeConfig { base_url: "http://127.0.0.1:8080".into(), api_token: "fixture".into() },
+        ..Default::default()
+    });
+    let rx = h.attach_mock_cmd_channel();
+    let mut user = make_user("sale", "SALE", &["acc"], "same");
+    user.permissions.insert("read_attachments".into(), true);
+    let boot = |user| DeskEvent::BootstrapLoaded(DeskBootstrap {
+        ok: true, current_user: Some(user), ..Default::default()
+    });
+    h.apply_event_for_test(&ctx, boot(user.clone()));
+    let url = "/api/desk/v1/media/test/bytes";
+    h.seed_ready_image(&ctx, url, eframe::egui::ColorImage::filled([1,1], eframe::egui::Color32::WHITE), vec![1]);
+    h.open_image_viewer(vec![url.into()], 0, "Test", "");
+    h.open_doc_viewer_loading(url, "test.csv");
+    assert!(h.doc_viewer_loading_and_error().is_some());
+    let generation = h.current_media_generation();
+    assert!(h.image_viewer_state().is_some());
+    assert_eq!(h.image_cache_len(), 1);
+    rx.try_iter().for_each(drop);
+    h.check_cache_age_for_test(&ctx, 10);
+    assert!(rx.try_iter().any(|cmd| matches!(cmd, DeskCmd::Bootstrap)));
+    user.permissions.insert("read_attachments".into(), false);
+    h.apply_event_for_test(&ctx, boot(user));
+    assert!(h.image_viewer_state().is_none());
+    assert_eq!(h.image_cache_len(), 0);
+    assert_ne!(h.current_media_generation(), generation);
+    assert!(h.doc_viewer_loading_and_error().is_none());
+    rx.try_iter().for_each(drop);
+    h.request_previews_for_test("https://content.pancake.vn/test.png");
+    assert!(h.doc_viewer_loading_and_error().is_none());
+    assert!(h.image_viewer_state().is_none());
+    assert!(!rx.try_iter().any(|cmd| matches!(cmd, DeskCmd::FetchDocument { .. } | DeskCmd::FetchImage { .. })));
+}
+
+#[test]
 fn p32_cache_refresh_retries_until_verified_and_stops_after_revocation() {
     let ctx = eframe::egui::Context::default();
     let mut h = DeskNativeZaloTestHarness::with_settings_for_test(LoadedDeskSettings {

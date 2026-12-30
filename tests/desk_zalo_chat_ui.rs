@@ -470,6 +470,10 @@ fn grouped_photo_burst_and_album_grids_open_image_viewer_and_expand_collapse() {
     for u in ["/api/media/files/b1.png", "/api/media/files/b2.png", "/api/media/files/b3.png"] {
         harness.seed_ready_image(&ctx, u, tiny_color_image(), tiny_png_bytes());
     }
+    harness.set_current_user_for_test(Some(zalo_rust::citilap_bridge::DeskCurrentUser {
+        permissions: [("view".into(), true), ("read_attachments".into(), true)].into(),
+        ..Default::default()
+    }));
     harness.set_active_conv_and_messages(ready_conv("conv_burst", "FANPAGE", "Fanpage"), burst);
     let out = render_frames(&ctx, bounds, &mut harness, Vec::new());
     let labels = collect_labels(&out);

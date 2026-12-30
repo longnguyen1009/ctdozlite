@@ -266,6 +266,10 @@ fn image_viewer_wheel_zoom_navigation_render_and_save_filename_sanitization() {
     let ctx = egui::Context::default();
     let mut harness = DeskNativeZaloTestHarness::new(Vec::new(), Vec::new());
     harness.seed_ready_image(&ctx, "/api/media/files/v1.png", tiny_color_image(), png);
+    harness.set_current_user_for_test(Some(zalo_rust::citilap_bridge::DeskCurrentUser {
+        permissions: [("view".into(), true), ("read_attachments".into(), true)].into(),
+        ..Default::default()
+    }));
     harness.open_image_viewer(
         vec![
             "/api/media/files/v1.png".into(),
@@ -399,6 +403,10 @@ fn document_preview_url_gating_extract_text_sheets_visual_and_rendering() {
             },
         ],
     );
+    harness.set_current_user_for_test(Some(zalo_rust::citilap_bridge::DeskCurrentUser {
+        permissions: [("view".into(), true), ("read_attachments".into(), true)].into(),
+        ..Default::default()
+    }));
     harness.open_doc_viewer_parsed("https://content.pancake.vn/bao_gia.csv", csv_doc);
     let mut output = egui::FullOutput::default();
     for _ in 0..2 {
