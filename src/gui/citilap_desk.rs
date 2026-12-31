@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::citilap_bridge::{
+    ChatAction, ChatReply, ForwardPreview,
     build_bridge_reconcile_action, build_bridge_web_root_url,
     build_host_status_overview, build_native_zalo_thread_and_messages,
     build_read_request_for_conversation,
@@ -87,7 +88,20 @@ struct PhoneDialog {
     busy: bool,
 }
 
+struct ChatDialog {
+    intent: MessageIntent,
+    cid: String,
+    account: String,
+    mid: String,
+    source: String,
+    target: String,
+    preview: Option<(ForwardPreview, String)>,
+    busy: bool,
+}
+
 pub(super) struct CitiLapDeskState {
+    chat_dialog: Option<ChatDialog>,
+    chat_seq: u64,
     phone_dialog: Option<PhoneDialog>,
     phone_seq: u64,
     pub mode: DeskWorkspaceMode,
@@ -187,6 +201,7 @@ pub(super) struct CitiLapDeskState {
     show_health: bool,
     show_details: bool,
     config_gen: RequestGeneration,
+    translation_gen: RequestGeneration,
     media_gen: RequestGeneration,
     avatar_gen: RequestGeneration,
     ensure_zalo_gen: RequestGeneration,
@@ -241,6 +256,7 @@ pub(super) struct CitiLapDeskState {
     pub(super) embedded_rect: Option<Rect>,
     chat_search: Option<DeskChatSearch>,
     quote_jump: Option<DeskQuoteJump>,
+    private_marks: HashMap<(String, String), HashMap<String, MessageIntent>>,
     quote_jump_return: Option<(String, String)>,
     composer_ime_composing: bool,
     emoji_popover_open: bool,
@@ -297,7 +313,6 @@ pub(super) enum DeskNativeZaloAction {
         auto_submit: bool,
     },
     OpenPhoneSync,
-    Message { conversation: String, message: String, intent: MessageIntent },
     StartCall {
         partner_id: String,
         partner_name: String,
@@ -556,6 +571,20 @@ impl DeskRuntimeModeTestHarness {
 
     pub fn mode_is_zalo_native(&self) -> bool {
         self.state.mode == DeskWorkspaceMode::ZaloNative
+    }
+
+    pub fn take_phone_sync_for_test(&mut self) -> bool {
+        self.state.take_native_actions().iter()
+            .any(|action| matches!(action, DeskNativeZaloAction::OpenPhoneSync))
+    }
+
+    pub fn revoke_for_test(&self) {
+        self._evt_tx.send(DeskEventEnvelope {
+            config_gen: self.state.config_gen.capture(),
+            event: DeskEvent::AuthDenied {
+                status: 401, detail: String::new(), revoked: true,
+            },
+        }).unwrap();
     }
 
     pub fn should_show_client_login_screen(&self) -> bool {
@@ -1183,6 +1212,10 @@ impl DeskNativeZaloTestHarness {
         self.state.current_user = user;
     }
 
+    pub fn selected_call_target_for_test(&self) -> Result<DeskZaloCallTarget, DeskZaloCallBlockReason> {
+        self.state.resolve_selected_zalo_call_target(true, "888001", false, false, &HashSet::new())
+    }
+
     pub fn active_sales_context(&self) -> Option<&DeskSalesContextResponse> {
         self.state.safety.active_sales_context.as_ref()
     }
@@ -1419,6 +1452,13 @@ impl DeskNativeZaloTestHarness {
         self.state.pending_zalo_actions.len()
     }
 
+    pub fn is_saved_in_session_for_test(&self, mid: &str) -> bool {
+        self.state.safety.active_conv.as_ref().is_some_and(|conv| {
+            self.state.private_marks.get(&(conv.account_id.clone(), conv.id.clone()))
+                .and_then(|marks| marks.get(mid)) == Some(&MessageIntent::Save)
+        })
+    }
+
 
     pub fn set_native_zalo_call_runtime(
         &mut self,
@@ -1581,6 +1621,43 @@ pub fn render_desk_health_for_test(
     desk.render_health_window(ctx, &pal);
 }
 
+#[cfg(test)]
+#[test]
+fn translation_session_requires_live_master_and_full_native_workspace() {
+    for mode in [DeskRuntimeMode::Host, DeskRuntimeMode::Client] {
+        let (mut desk, commands) = DeskRuntimeModeTestHarness::new(Default::default(), mode);
+        desk.apply_bootstrap(DeskBootstrap {
+            ok: true, stop_all: false, host_authorized: true,
+            current_user: Some(DeskCurrentUser { is_master_token: true, ..Default::default() }),
+            ..Default::default()
+        });
+        assert!(desk.state.translation_session().is_none());
+        desk.state.mode = DeskWorkspaceMode::ZaloNative;
+        assert_eq!(desk.state.translation_session().is_some(), mode.is_host());
+        let pending = desk.state.translation_session().map(|guard| (guard.clone(), guard.capture()));
+        desk.state.apply_desk_event_envelope(&egui::Context::default(), DeskEventEnvelope {
+            config_gen: desk.state.config_gen.capture(),
+            event: DeskEvent::HealthLoaded(Box::new(crate::citilap_bridge::DeskHealthResponse {
+                stop_all: true, ..Default::default()
+            })),
+        });
+        assert!(desk.state.translation_session().is_none());
+        desk.state.safety.stop_all = false;
+        if let Some((guard, generation)) = pending {
+            assert!(!guard.is_current(generation), "clearing STOP_ALL cannot revive consent");
+        }
+        desk.state.composer_internal_note_mode = true;
+        assert!(desk.state.translation_session().is_none());
+        desk.state.composer_internal_note_mode = false;
+        desk.state.auth_revoked = true;
+        assert!(desk.state.translation_session().is_none());
+        desk.state.auth_revoked = false;
+        desk.state.current_user = Some(DeskCurrentUser::default());
+        assert!(desk.state.translation_session().is_none());
+        assert!(commands.try_recv().is_err());
+    }
+}
+
 impl CitiLapDeskState {
     pub fn new() -> Self {
         Self::new_with_mode(DeskRuntimeMode::Host)
@@ -1642,6 +1719,8 @@ impl CitiLapDeskState {
             health_loading: false,
             phone_dialog: None,
             phone_seq: 0,
+            chat_dialog: None,
+            chat_seq: 0,
             health_error: String::new(),
             who_counts: DeskWhoCounts::default(),
             filter_counts: DeskFilterCounts::default(),
@@ -1700,7 +1779,7 @@ impl CitiLapDeskState {
             sales_draft_note: String::new(),
             sales_draft_confirm_checked: HashMap::new(),
             sales_draft_reconfirm_notice: None,
-            sales_appt_time: "2026-12-27T14:00:00+07:00".to_string(),
+            sales_appt_time: String::new(),
             sales_appt_location: "Showroom HN: 23/40 Tạ Quang Bửu".to_string(),
             sales_appt_purpose: "TEST_MACHINE".to_string(),
             sales_appt_sku: String::new(),
@@ -1716,6 +1795,7 @@ impl CitiLapDeskState {
             show_health: false,
             show_details: false,
             config_gen: RequestGeneration::default(),
+            translation_gen: RequestGeneration::default(),
             media_gen: RequestGeneration::default(),
             avatar_gen: RequestGeneration::default(),
             ensure_zalo_gen: RequestGeneration::default(),
@@ -1770,6 +1850,7 @@ impl CitiLapDeskState {
             embedded_rect: None,
             chat_search: None,
             quote_jump: None,
+            private_marks: HashMap::new(),
             quote_jump_return: None,
             composer_ime_composing: false,
             emoji_popover_open: false,
@@ -1845,6 +1926,7 @@ impl CitiLapDeskState {
     fn invalidate_sale_session(&mut self, refresh: bool) {
         self.auth_revoked = !refresh;
         self.phone_dialog = None; self.config_gen.cancel();
+        self.translation_gen.cancel();
         self.clear_session_caches(true);
         self.current_user = None;
         self.active_cache_scope = None;
@@ -1892,7 +1974,9 @@ impl CitiLapDeskState {
     }
 
     fn clear_session_caches(&mut self, clear_disk_scope: bool) {
-        self.embedded_conv = None;
+        self.chat_dialog = None;
+        self.private_marks.clear();
+        self.close_native_workspace();
         self.chat_search = None;
         self.sync_live_high = 0;
         self.sync_catchup_pending = false;
@@ -2732,6 +2816,7 @@ impl CitiLapDeskState {
     }
 
     fn deselect_active_thread(&mut self) {
+        self.chat_dialog = None;
         self.embedded_conv = None;
         self.chat_search = None;
         self.save_current_note_draft();
@@ -2796,6 +2881,7 @@ impl CitiLapDeskState {
     }
 
     fn select_thread(&mut self, cid: String) {
+        self.chat_dialog = None;
         self.narrow_list = false;
         let switched = self.safety.selected_conv_id.as_deref() != Some(cid.as_str());
         if switched {
@@ -2997,6 +3083,7 @@ impl CitiLapDeskState {
         self.note_input.clear();
         self.order_code_input.clear();
         self.phone_dialog = None; self.config_gen.cancel();
+        self.translation_gen.cancel();
         let next_config_gen = self.config_gen.capture();
         self.media_gen.cancel();
         self.avatar_gen.cancel();
@@ -3305,6 +3392,9 @@ impl CitiLapDeskState {
             return;
         }
         self.apply_desk_event(ctx, env.event);
+        if self.safety.stop_all || !self.can_use_native_workspace() {
+            self.translation_gen.cancel();
+        }
     }
 
     fn apply_desk_event(&mut self, ctx: &egui::Context, ev: DeskEvent) {
@@ -4076,6 +4166,21 @@ impl CitiLapDeskState {
                             if effect.refresh_active_messages {
                                 self.dispatch_refresh_active_messages();
                             }
+                            if ev.event_type == "system.updated"
+                                || (active_matches_before
+                                    && matches!(
+                                        ev.event_type.as_str(),
+                                        "thread.updated"
+                                            | "conversation.updated"
+                                            | "presence.updated"
+                                            | "sales_draft_updated"
+                                            | "sales_appointment_updated"
+                                    ))
+                            {
+                                if let Some(sel_id) = self.safety.selected_conv_id.clone() {
+                                    self.dispatch_refresh_sales_context(&sel_id);
+                                }
+                            }
                         }
                         if self.sse_replay_remaining > 0 && ev.cursor > self.replay_last_seen {
                             self.replay_last_seen = ev.cursor;
@@ -4184,6 +4289,8 @@ impl CitiLapDeskState {
                     self.safety.on_bootstrap_loaded(&boot);
                     self.fallback_poll_in_flight = false;
                     if !boot.ok {
+                        self.safety.invalidate_sales_context();
+                        self.close_native_workspace();
                         self.fallback_poll_fail_streak =
                             self.fallback_poll_fail_streak.saturating_add(1);
                         self.next_fallback_poll_at = None;
@@ -4240,6 +4347,7 @@ impl CitiLapDeskState {
                         self.cache_last_attempt_age = None;
                         self.auth_revoked = false;
                         self.current_user = current_user;
+                        self.enforce_native_access();
                         self.active_cache_scope = next_scope.clone();
                         if let Some(scope) = next_scope.clone() {
                             self.saved_views_cache.set_for_scope(scope, saved_views);
@@ -4271,6 +4379,12 @@ impl CitiLapDeskState {
                         self.connections = connections;
                         self.preset_tags = preset_tags;
                         self.quick_replies = quick_replies;
+                        self.safety.invalidate_sales_context();
+                        if let Some(sel_id) = self.safety.selected_conv_id.clone() {
+                            if !is_native_zalo_conv_id(&sel_id) {
+                                self.dispatch_refresh_sales_context(&sel_id);
+                            }
+                        }
                         let enabled_uins: Vec<String> = self
                             .auto_bind_conflict_errors
                             .keys()
@@ -4339,6 +4453,35 @@ impl CitiLapDeskState {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                DeskEvent::ChatReply(seq, reply) => {
+                    if seq != self.chat_seq { return; }
+                    let Some(d) = self.chat_dialog.as_mut() else { return };
+                    if !d.busy { return; }
+                    d.busy = false;
+                    match reply {
+                        ChatReply::Copy(text) => {
+                            let valid = d.intent == MessageIntent::Copy && !self.auth_revoked
+                                && self.safety.selected_conv_id.as_ref() == Some(&d.cid)
+                                && self.safety.active_conv.as_ref().is_some_and(|c| c.id == d.cid && c.account_id == d.account)
+                                && self.safety.active_messages.iter().any(|m| m.id == d.mid && !m.is_recalled && m.content_text == d.source);
+                            self.chat_dialog = None;
+                            if valid {
+                                ctx.copy_text(text);
+                                self.set_notice("Đã sao chép nội dung tin nhắn.".into());
+                            }
+                        }
+                        ChatReply::Denied(_) => self.chat_dialog = None,
+                        ChatReply::Preview(preview, token) if d.intent == MessageIntent::Forward && d.target == preview.target_id => {
+                            d.preview = Some((preview, token));
+                        }
+                        ChatReply::Preview(..) => self.chat_dialog = None,
+                        ChatReply::Notice(msg) => {
+                            self.chat_dialog = None;
+                            self.set_notice(msg.to_owned());
+                            self.dispatch_refresh_active_messages();
                         }
                     }
                 }
@@ -4854,7 +4997,9 @@ impl CitiLapDeskState {
                     if res.ok {
                         self.dispatch_fetch_threads(false);
                         if self.safety.selected_conv_id.as_deref() == Some(res.conv_id.as_str()) {
+                            self.safety.invalidate_sales_context();
                             self.dispatch_refresh_active_messages();
+                            self.dispatch_refresh_sales_context(&res.conv_id);
                         }
                     } else if res.conflict {
                         self.set_error(
@@ -4863,7 +5008,9 @@ impl CitiLapDeskState {
                         );
                         self.dispatch_fetch_threads(false);
                         if self.safety.selected_conv_id.as_deref() == Some(res.conv_id.as_str()) {
+                            self.safety.invalidate_sales_context();
                             self.dispatch_refresh_active_messages();
+                            self.dispatch_refresh_sales_context(&res.conv_id);
                         }
                     } else {
                         let msg = if res.detail.trim().is_empty() {
@@ -4924,6 +5071,9 @@ impl CitiLapDeskState {
                     principal_user_id,
                     result,
                 } => {
+                    if self.auth_revoked || !self.safety.connected || !self.safety.bootstrap_loaded {
+                        return;
+                    }
                     let cur_principal = self.current_sales_principal_id();
                     match result {
                         Ok(ctx) => {
@@ -4945,6 +5095,9 @@ impl CitiLapDeskState {
                                 && self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str())
                                 && cur_principal == principal_user_id
                             {
+                                if err.http_status == 401 || err.http_status == 403 {
+                                    self.safety.invalidate_sales_context();
+                                }
                                 self.set_error(err.message);
                             }
                         }
@@ -5070,6 +5223,9 @@ impl CitiLapDeskState {
                     detail,
                     revoked,
                 } => {
+                    self.chat_dialog = None;
+                    self.private_marks.clear();
+                    self.safety.invalidate_sales_context();
                     if revoked || status == 401 {
                         self.invalidate_sale_session(false);
                     }
@@ -5106,12 +5262,20 @@ impl CitiLapDeskState {
                         }
                         self.mirror_bridge_thread_cache(&conv_id);
                         self.rebuild_unified_threads();
+                        if self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str()) {
+                            self.safety.invalidate_sales_context();
+                            self.dispatch_refresh_sales_context(&conv_id);
+                        }
                         self.set_notice("Đã tiếp nhận hội thoại.".to_string());
                     } else {
                         if !detail.is_empty() {
                             self.set_error(detail);
                         }
                         if conflict {
+                            if self.safety.selected_conv_id.as_deref() == Some(conv_id.as_str()) {
+                                self.safety.invalidate_sales_context();
+                                self.dispatch_refresh_sales_context(&conv_id);
+                            }
                             self.dispatch_fetch_threads(false);
                             self.dispatch_refresh_active_messages();
                         }
@@ -5219,13 +5383,12 @@ impl CitiLapDeskState {
         zalo_user_name: &str,
     ) {
         let is_client = self.runtime_mode.is_client();
-        if is_client {
-            self.mode = DeskWorkspaceMode::Omnichannel;
-        }
-        let zalo_logged_in = !is_client && zalo_logged_in;
         let ctx = ui.ctx().clone();
         let now_secs = ctx.input(|i| i.time);
         self.poll_events(&ctx, now_secs);
+        self.enforce_native_access();
+        let native_allowed = self.can_use_native_workspace();
+        let zalo_logged_in = native_allowed && zalo_logged_in;
         let screen_w = ctx.content_rect().width();
         let h_margin: i8 = if screen_w < 600.0 { 8 } else { 14 };
         egui::Panel::top("citilap_desk_mode_strip")
@@ -5353,7 +5516,7 @@ impl CitiLapDeskState {
                         };
                         paint_status_pill(ui, bridge_label, bridge_color, pal);
 
-                        if !is_client {
+                        if native_allowed {
                             let zalo_color = if zalo_logged_in {
                                 pal.accent_online
                             } else {
@@ -5450,6 +5613,8 @@ impl CitiLapDeskState {
                                         self.dispatch_fetch_health();
                                     }
                                 }
+                            }
+                            if native_allowed {
                                 let zalo_util_label = if width < 640.0 {
                                     "Zalo"
                                 } else if zalo_logged_in {
@@ -5554,6 +5719,23 @@ impl CitiLapDeskState {
         if self.runtime_mode.is_client() {
             return Err(DeskZaloCallBlockReason::NotLoggedIn);
         }
+        let conv = self.safety.active_conv.as_ref().ok_or(DeskZaloCallBlockReason::NoSelectedConversation)?;
+        if !self.can_use_native_workspace()
+            || !self.current_user.as_ref().is_some_and(|user| user.permits_host_call(conv)) {
+            return Err(DeskZaloCallBlockReason::CallPermissionDenied);
+        }
+        if !is_native_zalo_conv_id(&conv.id) {
+            let connection = conv.external_thread_id.strip_prefix("zalo:")
+                .and_then(|rest| rest.split_once(':')).map(|(id, _)| id.trim());
+            if !self.connections.iter().any(|c| Some(c.id.as_str()) == connection
+                && c.account_id.as_deref() == Some(conv.account_id.as_str())
+                && matches!(c.perm_level.as_str(), "safe" | "full")
+                && c.enabled && c.status.eq_ignore_ascii_case("CONNECTED")
+                && c.external_id.as_deref().map(str::trim) == Some(current_uin.trim())
+                && matches!(c.connector_type.as_str(), "zalo_personal" | "zalo_ctdozlite")) {
+                return Err(DeskZaloCallBlockReason::CallPermissionDenied);
+            }
+        }
         self.resolve_peer(logged_in, current_uin, account_switch_in_flight, has_active_call, hidden_ids, false)
     }
 
@@ -5594,18 +5776,6 @@ impl CitiLapDeskState {
         } else {
             None
         }
-    }
-
-    pub(super) fn native_message_reference(&self, cid: &str, mid: &str) -> Option<String> {
-        if !self.runtime_mode.is_host() || !self.current_user.as_ref()?.is_master_token
-            || self.safety.selected_conv_id.as_deref()? != cid || mid.is_empty() {
-            return None;
-        }
-        let mut rows = self.safety.active_messages.iter().filter(|m| m.id == mid);
-        let m = rows.next()?;
-        if rows.next().is_some() || m.is_recalled { return None; }
-        let reference = if m.external_msg_id.is_empty() { &m.cli_msg_id } else { &m.external_msg_id };
-        (!reference.trim().is_empty()).then(|| reference.clone())
     }
 
     fn user_can_view_media(user: &DeskCurrentUser) -> bool {
@@ -8783,8 +8953,15 @@ impl CitiLapDeskState {
     }
 
     fn render_pinned_messages(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, cid: &str) {
+        let Some(conv) = self.safety.active_conv.as_ref().filter(|c| c.id == cid) else { return };
+        let marks = self.private_marks.get(&(conv.account_id.clone(), cid.to_owned()));
         let pins: Vec<_> = self.safety.active_messages.iter().rev()
-            .filter(|m| m.is_pinned && !m.is_recalled && !m.id.is_empty()).collect();
+            .filter(|m| !m.is_recalled && !m.id.is_empty())
+            .filter(|m| match marks.and_then(|map| map.get(&m.id)) {
+                Some(MessageIntent::Hide) => false,
+                Some(MessageIntent::Save) => true,
+                _ => m.is_pinned,
+            }).collect();
         let Some(first) = pins.first() else { return };
         let preview = |m: &crate::citilap_bridge::DeskMessage| {
             let text = if m.caption_text.trim().is_empty() { &m.content_text } else { &m.caption_text };
@@ -8798,21 +8975,24 @@ impl CitiLapDeskState {
         };
         let mut target = None;
         ui.horizontal(|ui| {
-            ui.menu_button(RichText::new(format!("Ghim ({})", pins.len())).color(pal.warning).strong(), |ui| {
+            let title = if pins.iter().all(|m| m.is_pinned) { "Ghim" }
+                else if pins.iter().all(|m| !m.is_pinned) { "Lưu riêng" } else { "Ghim và lưu" };
+            ui.menu_button(RichText::new(format!("{title} ({})", pins.len())).color(pal.warning).strong(), |ui| {
                 ui.set_width(260.0);
                 egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                     for msg in &pins {
-                        let label = preview(msg);
+                        let scope = if msg.is_pinned { "Ghim trên kênh" } else { "Lưu trong phiên" };
+                        let label = format!("{scope} · {}", preview(msg));
                         if ui.selectable_label(false, truncate_chars(&label, 70).into_owned()).clicked() {
                             target = Some(msg.id.clone());
                             ui.close();
                         }
                     }
                 });
-            }).response.on_hover_text("Tin ghim trong lịch sử đã tải");
+            }).response.on_hover_text("Tin ghim trên kênh và tin lưu riêng trong phiên Desk");
             if ui.add(egui::Label::new(RichText::new(preview(first)).size(12.0)
                 .color(pal.primary_hover)).truncate().sense(Sense::click()))
-                .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Tới tin ghim").clicked()
+                .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Tới tin đã chọn").clicked()
             {
                 target = Some(first.id.clone());
             }
@@ -8924,14 +9104,111 @@ impl CitiLapDeskState {
         if older { self.dispatch_load_older_messages(); }
     }
 
-    fn can_embed_native(&self) -> bool {
-        self.runtime_mode.is_host() && self.native_zalo.logged_in
+    pub(super) fn can_use_native_workspace(&self) -> bool {
+        self.runtime_mode.is_host() && self.safety.connected && self.safety.bootstrap_loaded
+            && !self.auth_revoked
             && self.current_user.as_ref().is_some_and(|u| u.is_master_token)
+    }
+
+    pub(super) fn translation_session(&self) -> Option<RequestGeneration> {
+        (self.can_use_native_workspace() && self.mode == DeskWorkspaceMode::ZaloNative
+            && !self.safety.stop_all && !self.composer_internal_note_mode)
+            .then(|| self.translation_gen.clone())
+    }
+
+    fn close_native_workspace(&mut self) {
+        self.translation_gen.cancel();
+        self.mode = DeskWorkspaceMode::Omnichannel;
+        self.embedded_conv = None;
+        self.embedded_rect = None;
+        // Leased Bridge work has its own authorization and completion protocol.
+        self.pending_zalo_actions.retain(|action| {
+            matches!(action, DeskNativeZaloAction::ExecuteRelayedSend(_))
+        });
+    }
+
+    pub(super) fn enforce_native_access(&mut self) {
+        if !self.can_use_native_workspace() {
+            self.close_native_workspace();
+        }
+    }
+
+    pub(super) fn take_native_actions(&mut self) -> Vec<DeskNativeZaloAction> {
+        self.enforce_native_access();
+        std::mem::take(&mut self.pending_zalo_actions)
+    }
+
+    fn can_embed_native(&self) -> bool {
+        self.can_use_native_workspace() && self.native_zalo.logged_in
             && !self.composer_internal_note_mode && !self.safety.stop_all
             && self.safety.active_conv.as_ref().is_some_and(|c| c.channel_type == "ZALO"
                 && self.safety.selected_conv_id.as_deref() == Some(&c.id)
                 && !self.safety.is_sending(&c.id) && !self.uploads.contains_key(&c.id)
                 && !self.safety.is_uncertain_blocked(&c.id))
+    }
+
+    fn render_chat_action(&mut self, ui: &mut egui::Ui, conv: &DeskThread) {
+        let Some(mut d) = self.chat_dialog.take() else { return };
+        if d.cid != conv.id || d.account != conv.account_id || self.auth_revoked
+            || self.safety.selected_conv_id.as_ref() != Some(&conv.id)
+            || !self.safety.connected || (self.safety.stop_all && d.intent != MessageIntent::Copy) { return; }
+        let mut rows = self.safety.active_messages.iter().filter(|m| m.id == d.mid);
+        let Some(m) = rows.next() else { return };
+        if rows.next().is_some() || m.is_recalled || m.content_text != d.source { return; }
+        if d.intent != MessageIntent::Forward {
+            ui.label("Đang chờ Bridge kiểm tra thao tác…");
+            self.chat_dialog = Some(d);
+            return;
+        }
+        if !m.can_forward_text { return; }
+        let mut request = None;
+        let mut open = true;
+        egui::Window::new("Chuyển tiếp văn bản").id(Id::unique("desk-forward"))
+            .collapsible(false).open(&mut open).show(ui.ctx(), |ui| {
+                if d.busy {
+                    ui.label("Đang chờ Bridge…");
+                } else if let Some((preview, ticket)) = &d.preview {
+                    let kind = if preview.group { "Nhóm" } else { "Người nhận" };
+                    ui.label(format!("Nick gửi · {}", preview.account));
+                    ui.strong(format!("{kind} · {}", preview.recipient));
+                    egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| { ui.label(&preview.text); });
+                    if ui.button("Xác nhận chuyển tiếp").clicked() {
+                        request = Some(ticket.clone());
+                    }
+                } else {
+                    ui.label("Chọn đích để kiểm tra nội dung trước khi gửi");
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        for target in self.threads.iter().filter(|t| t.id != conv.id && t.channel_type == "ZALO"
+                            && !is_native_zalo_conv_id(&t.id) && t.capabilities.send_text) {
+                            if ui.button(format!("{} · {}", target.account_name, target.customer_name)).clicked() {
+                                d.target = target.id.clone();
+                                request = Some(String::new());
+                            }
+                        }
+                    });
+                }
+            });
+        if !open || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.chat_seq = self.chat_seq.wrapping_add(1);
+            if d.busy && d.preview.is_some() {
+                self.set_notice("Đã yêu cầu chuyển tiếp. Kiểm tra đích trước khi thao tác lại.".into());
+            }
+            return;
+        }
+        if let Some(ticket) = request {
+            let action = ChatAction::Forward {cid:d.cid.clone(), mid:d.mid.clone(), target:d.target.clone(), ticket};
+            d.busy = self.submit_chat_action(action);
+            if !d.busy { return; }
+        }
+        self.chat_dialog = Some(d);
+    }
+
+    fn submit_chat_action(&mut self, action: ChatAction) -> bool {
+        self.chat_seq = self.chat_seq.wrapping_add(1);
+        let cmd = DeskCmd::ChatAction(self.config_gen.capture(), self.chat_seq, action);
+        if self.handle.as_ref().is_some_and(|h| h.cmd_tx.send(cmd).is_ok()) { return true; }
+        self.set_error("Chưa kết nối Bridge.".into());
+        false
     }
 
     fn render_chat_center(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
@@ -10030,6 +10307,7 @@ impl CitiLapDeskState {
                 });
         }
 
+        self.render_chat_action(ui, &conv);
         self.render_chat_search(ui, &conv.id);
         self.render_pinned_messages(ui, pal, &conv.id);
         let show_quick_tags = self.can_tag_conversation(&conv) && !self.preset_tags.is_empty();
@@ -10100,6 +10378,12 @@ impl CitiLapDeskState {
             });
 
         let mut load_older_clicked = false;
+        let scope = (conv.account_id.clone(), conv.id.clone());
+        let marks = self.private_marks.entry(scope).or_default();
+        let mut chat_request = None;
+        for row in self.safety.active_messages.iter().filter(|m| m.is_recalled) {
+            marks.remove(&row.id);
+        }
         let mut quote = None;
         let mut quote_jump_req: Option<(Option<String>, Option<serde_json::Value>, String)> = None;
         let mut scrolled_jump_target = false;
@@ -10188,6 +10472,12 @@ impl CitiLapDeskState {
                         album_runs[start + 1..end].fill(0);
                     }
                 }
+                for start in 0..album_runs.len() {
+                    let end = start + album_runs[start];
+                    if end > start + 1 && msg_slice[start..end].iter().any(|m| marks.get(&m.id) == Some(&MessageIntent::Hide)) {
+                        album_runs[start..end].fill(1);
+                    }
+                }
                 let mut last_day = None;
                 for msg_idx in 0..msg_slice.len() {
                     if album_runs.get(msg_idx).copied() == Some(0) {
@@ -10198,6 +10488,12 @@ impl CitiLapDeskState {
                     let run_slice = &msg_slice[msg_idx..run_end];
                     let show_pin = run_slice.iter().any(|item| item.is_pinned && !item.is_recalled);
                     let m = &msg_slice[msg_idx];
+                    if !m.is_recalled && marks.get(&m.id) == Some(&MessageIntent::Hide) {
+                        if ui.small_button("Đã ẩn trong phiên Desk · Hiện lại").clicked() {
+                            marks.remove(&m.id);
+                        }
+                        continue;
+                    }
                     let last_in_run = &msg_slice[run_end - 1];
                     let day = desk_vn_day(m.created_at_ms);
                     let prev_day = if msg_idx > 0 { last_day } else { None };
@@ -10407,18 +10703,17 @@ impl CitiLapDeskState {
                         && conv.capabilities.quote
                         && !self.safety.is_sending(&conv.id)
                         && call_card.is_none();
-                    let native_actions = self.runtime_mode.is_host() && self.native_zalo.logged_in
-                        && self.current_user.as_ref().is_some_and(|u| u.is_master_token);
                     let mut action_req = None;
                     let mut actions = |ui: &mut egui::Ui, rect: Rect, item: &crate::citilap_bridge::DeskMessage, tile: bool| {
-                        if conv.channel_type != "ZALO" || item.is_recalled || item.id.is_empty() { return; }
-                        let native = native_actions && (!item.external_msg_id.is_empty() || !item.cli_msg_id.is_empty());
+                        if conv.channel_type != "ZALO" || item.is_recalled || item.id.trim().is_empty() { return; }
                         let can_quote = item.can_quote && conv.capabilities.quote && !self.safety.is_sending(&conv.id) && call_card.is_none();
                         let text = if item.caption_text.is_empty() { &item.content_text } else { &item.caption_text };
-                        if !native && !can_quote && text.is_empty() { return; }
+                        let saved = marks.get(&item.id) == Some(&MessageIntent::Save);
+                        let online = self.safety.connected && !self.safety.stop_all && !self.auth_revoked
+                            && self.chat_dialog.is_none() && !is_native_zalo_conv_id(&conv.id);
                         if let Some(intent) = message_toolbar(ui, rect, is_out, tile,
-                            Id::unique(("desk-actions", &conv.id, &item.id)), native, can_quote, text) {
-                            action_req = Some((item.id.clone(), intent, can_quote));
+                            Id::unique(("desk-actions", &conv.account_id, &conv.id, &item.id)), saved, can_quote, text, online, item) {
+                            action_req = Some((item.id.clone(), intent));
                         }
                     };
                     let mut render_bubble_contents =
@@ -11326,13 +11621,12 @@ impl CitiLapDeskState {
                     if run_slice.len() == 1 {
                         actions(ui, bubble_response.rect, m, false);
                     }
-                    if let Some((message, intent, can_quote)) = action_req {
-                        if can_quote && matches!(intent, MessageIntent::Reply) {
-                            quote = Some(message);
-                        } else {
-                            self.pending_zalo_actions.push(DeskNativeZaloAction::Message {
-                                conversation: conv.id.clone(), message, intent,
-                            });
+                    if let Some((message, intent)) = action_req {
+                        match intent {
+                            MessageIntent::Reply => quote = Some(message),
+                            MessageIntent::Copy | MessageIntent::Forward | MessageIntent::React(_) => chat_request = Some((message, intent)),
+                            MessageIntent::Save if marks.get(&message) == Some(&intent) => { marks.remove(&message); }
+                            _ => { marks.insert(message, intent); }
                         }
                     }
                     if visible_anchor_candidate.is_none()
@@ -11510,6 +11804,26 @@ impl CitiLapDeskState {
                     partner_name,
                     is_video,
                 });
+        }
+        if let Some((mid, intent)) = chat_request {
+            let mut rows = self.safety.active_messages.iter().filter(|m| m.id == mid);
+            if let Some(m) = rows.next().filter(|m| !m.is_recalled && rows.next().is_none()) {
+                let d = ChatDialog {intent, cid:conv.id.clone(), account:conv.account_id.clone(), mid:mid.clone(),
+                    source:m.content_text.clone(), target:String::new(), preview:None, busy:false};
+                if intent == MessageIntent::Copy {
+                    if self.chat_dialog.is_none() && self.submit_chat_action(ChatAction::Copy {cid:conv.id.clone(), mid}) {
+                        self.chat_dialog = Some(ChatDialog {busy:true, ..d});
+                    }
+                } else if let MessageIntent::React(icon) = intent {
+                    if let (Some(handoff), Some(context)) = (conv.handoff_version, conv.context_version) {
+                        let previous = m.reaction_action.as_ref().map(|r| r.task_id.clone()).unwrap_or_default();
+                        if self.submit_chat_action(ChatAction::Reaction {cid:conv.id.clone(), mid, icon:icon.into(),
+                                previous, handoff, context}) {
+                            self.chat_dialog = Some(ChatDialog {busy:true, ..d});
+                        }
+                    }
+                } else { self.chat_dialog = Some(d); }
+            }
         }
         if let Some(id) = quote {
             if let Err(reason) = self.safety.set_draft_reply_to(&conv.id, &id) {
@@ -11707,8 +12021,9 @@ impl CitiLapDeskState {
                 });
                 if has_quote {
                     let key = self.safety.draft(&conv.id).reply_to_id;
-                    let preview = self.safety.active_messages.iter().find(|m| m.id == key)
-                        .map(|m| m.content_text.clone()).unwrap_or_else(|| "Tin trước đó".to_owned());
+                    let preview = self.safety.quote_target(&key).filter(|_| conv.capabilities.quote)
+                        .map(|m| m.content_text.clone())
+                        .unwrap_or_else(|| "Tin gốc không còn khả dụng. Bỏ trích dẫn để tiếp tục.".to_owned());
                     ui.horizontal(|ui| {
                         if ui.small_button("Bỏ trích dẫn").clicked() {
                             self.safety.clear_draft_reply_to(&conv.id);
@@ -12951,6 +13266,139 @@ impl CitiLapDeskState {
         }
     }
 
+    fn render_ai_autonomy_status(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &ThemePalette,
+        conv: &DeskThread,
+    ) {
+        if !self.safety.connected || !self.safety.bootstrap_loaded || self.auth_revoked {
+            return;
+        }
+        let user_allowed = self
+            .current_user
+            .as_ref()
+            .is_some_and(|u| u.permits_ai_visibility_for_account(&conv.account_id));
+        if !user_allowed {
+            return;
+        }
+        let Some(sctx) = self.safety.active_sales_context.as_ref() else {
+            return;
+        };
+        if sctx.conversation_id != conv.id || sctx.account_id != conv.account_id {
+            return;
+        }
+        let Some(ai) = sctx.ai_autonomy.as_ref() else {
+            return;
+        };
+        if !ai.visible || !ai.read_only || ai.approval_route_exposed
+            || ai.conversation_id != conv.id || ai.account_id != conv.account_id {
+            return;
+        }
+        // Live consistency guards: never render stale AI visibility after STOP_ALL,
+        // handoff/version, or account status/stop_flag changes.
+        if ai.stop_all != self.safety.stop_all {
+            return;
+        }
+        if !ai.handoff_state.is_empty()
+            && !conv.handoff_state.is_empty()
+            && ai.handoff_state != conv.handoff_state
+        {
+            return;
+        }
+        if let Some(ver) = conv.handoff_version {
+            if (sctx.assignment_version > 0 && sctx.assignment_version != ver)
+                || (ai.handoff_version > 0 && ai.handoff_version != ver)
+            {
+                return;
+            }
+        }
+        if let Some(acc) = self.accounts.iter().find(|a| a.id == conv.account_id) {
+            if acc.stop_flag != ai.account_stop_flag {
+                return;
+            }
+            if !acc.status.is_empty()
+                && !ai.account_status.is_empty()
+                && acc.status != ai.account_status
+            {
+                return;
+            }
+        }
+
+        let accent = if ai.effective_status == "BLOCKED" {
+            pal.warning
+        } else {
+            pal.primary_hover
+        };
+        egui::Frame::NONE
+            .fill(pal.bg_elevated)
+            .stroke(Stroke::new(1.0_f32, pal.soft_stroke(accent)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Trạng thái tự chủ AI (chỉ xem)")
+                            .strong()
+                            .color(pal.text_primary)
+                            .size(12.0),
+                    );
+                    let badge_txt = if ai.effective_status_label.trim().is_empty() {
+                        ai.effective_status.as_str()
+                    } else {
+                        ai.effective_status_label.as_str()
+                    };
+                    paint_mini_badge(ui, badge_txt, accent, pal);
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Tài khoản: {} · Cấp AI: {} · Kênh: {} · Bàn giao: {} · Đề xuất chờ duyệt: {}",
+                            ai.account_id,
+                            if ai.autonomy_level.is_empty() { "ADVISORY" } else { ai.autonomy_level.as_str() },
+                            if ai.account_messenger_mode.is_empty() { "—" } else { ai.account_messenger_mode.as_str() },
+                            if ai.handoff_state.is_empty() { "—" } else { ai.handoff_state.as_str() },
+                            ai.pending_decisions_count,
+                        ))
+                        .color(pal.text_secondary)
+                        .size(11.0),
+                    )
+                    .wrap(),
+                );
+                if !ai.blocked_reasons.is_empty() {
+                    ui.add_space(4.0);
+                    for reason in &ai.blocked_reasons {
+                        let txt = if reason.label.trim().is_empty() {
+                            reason.code.as_str()
+                        } else {
+                            reason.label.as_str()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("• {txt}"))
+                                    .color(pal.warning)
+                                    .size(10.8),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+                if !ai.unsupported_note.trim().is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&ai.unsupported_note)
+                                .color(pal.text_muted)
+                                .size(10.2),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        ui.add_space(8.0);
+    }
+
     fn render_right_crm(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         let Some(conv) = self.safety.active_conv.clone() else {
             egui::Frame::NONE
@@ -13093,6 +13541,7 @@ impl CitiLapDeskState {
 
                 let crm_online = self.safety.connected && self.safety.bootstrap_loaded;
                 let crm_ready = self.can_tag_conversation(&conv);
+                self.render_ai_autonomy_status(ui, pal, &conv);
                 let crm_disabled_msg = if crm_online {
                     "Bạn không có quyền cập nhật hội thoại này."
                 } else {
@@ -14365,12 +14814,14 @@ impl CitiLapDeskState {
             }
 
             ui.add_space(6.0);
-            if can_mutate_sales {
+            let can_manage_appointments = can_mutate_sales
+                && sales_ctx.as_ref().is_some_and(|c| c.can_manage_appointments != Some(false));
+            if can_manage_appointments {
                 ui.label(RichText::new("Đặt lịch hẹn nội bộ (không gửi khách)").strong().size(10.8));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.sales_appt_time)
                         .desired_width(ui.available_width())
-                        .hint_text("ISO: 2026-12-27T14:00:00+07:00"),
+                        .hint_text("Giờ VN · YYYY-MM-DDTHH:MM"),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.sales_appt_location)
@@ -14409,11 +14860,15 @@ impl CitiLapDeskState {
                 );
                 let appt_key = format!("appt_create:{cid}");
                 let appt_busy = self.safety.is_sales_mutation_in_flight(&appt_key);
+                let scheduled = crate::citilap_bridge::DeskSalesAppointment::parse_input(&self.sales_appt_time);
+                if scheduled.is_none() && !self.sales_appt_time.trim().is_empty() {
+                    ui.label("Nhập giờ Việt Nam theo mẫu YYYY-MM-DDTHH:MM.");
+                }
                 if ui
                     .add_enabled(
                         !appt_busy
                             && self.handle.is_some()
-                            && !self.sales_appt_time.trim().is_empty()
+                            && scheduled.is_some()
                             && !self.sales_appt_location.trim().is_empty(),
                         egui::Button::new(RichText::new("Lưu lịch hẹn nội bộ").size(10.8)),
                     )
@@ -14422,7 +14877,7 @@ impl CitiLapDeskState {
                     let req_seq = self.safety.next_sales_tool_seq();
                     let principal_uid = self.current_sales_principal_id();
                     let req = DeskAppointmentCreateRequest {
-                        scheduled_at: self.sales_appt_time.trim().to_string(),
+                        scheduled_at: scheduled.unwrap_or_default(),
                         location: self.sales_appt_location.trim().to_string(),
                         purpose: self.sales_appt_purpose.clone(),
                         sku: if self.sales_appt_sku.trim().is_empty() {
@@ -14473,12 +14928,18 @@ impl CitiLapDeskState {
                             ui.label(
                                 RichText::new(format!(
                                     "{} · {}",
-                                    a.scheduled_at, a.status_label
+                                    a.vietnam_time(), a.status_label
                                 ))
                                 .color(pal.text_muted)
                                 .size(10.2),
                             );
-                            if can_mutate_sales
+                            if a.status == "SCHEDULED" && a.internal_only {
+                                ui.ctx().request_repaint_after(std::time::Duration::from_secs(15));
+                                if let Some(label) = a.local_reminder(chrono::Utc::now().timestamp()) {
+                                    ui.label(RichText::new(label).strong().color(pal.primary));
+                                }
+                            }
+                            if can_manage_appointments
                                 && a.status == "SCHEDULED"
                                 && a.conversation_id == cid
                             {
@@ -14951,6 +15412,7 @@ impl CitiLapDeskState {
                         }
                         if d.requires_reconfirmation
                             && d.live_quote_status == "QUOTE_CHANGED"
+                            && d.live_price_vnd.is_some_and(|price| price > 0)
                             && ui
                                 .add_enabled(
                                     !dbusy && self.handle.is_some(),
@@ -14963,6 +15425,7 @@ impl CitiLapDeskState {
                             let req = DeskOrderDraftUpdateRequest {
                                 expected_version: d.version,
                                 accept_updated_quote: true,
+                                expected_price_vnd: d.live_price_vnd,
                                 expected_account_id: Some(d.account_id.clone()),
                                 expected_assignment_version: active_handoff_ver,
                                 ..DeskOrderDraftUpdateRequest::default()
@@ -15328,17 +15791,71 @@ struct DeskChatSearch {
     focus: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) enum MessageIntent { Menu, Reply, Forward }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageIntent { Save, Hide, Reply, Copy, Forward, React(&'static str) }
 
 fn message_toolbar(
     ui: &mut egui::Ui, rect: Rect, outgoing: bool, tile: bool,
-    key: Id, native: bool, quote: bool, text: &str,
+    key: Id, saved: bool, quote: bool, text: &str, online: bool, item: &crate::citilap_bridge::DeskMessage,
 ) -> Option<MessageIntent> {
+    let menu = key.with("private");
+    let mut picked = None;
+    if egui::Popup::is_id_open(ui.ctx(), menu) {
+        let copy_allowed = crate::citilap_bridge::message_copy_allowed(text);
+        egui::Popup::new(menu, ui.ctx().clone(), rect, ui.layer_id()).open_memory(None)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.set_max_width(250.0);
+                if quote && ui.button("Trả lời").clicked() { picked = Some(MessageIntent::Reply); }
+                if online && item.can_forward_text && ui.button("Chuyển tiếp…").clicked() {
+                    picked = Some(MessageIntent::Forward);
+                }
+                if online && item.can_react {
+                    let blocked = item.reaction_action.as_ref().is_some_and(|r| matches!(r.status.as_str(),
+                        "PENDING" | "LEASED" | "SENDING" | "UNCERTAIN" | "QUARANTINED_RESTORE"));
+                    if let Some(r) = &item.reaction_action {
+                        let status = match r.status.as_str() {
+                            "SUCCEEDED" => "Đã xác nhận",
+                            "UNCERTAIN" | "QUARANTINED_RESTORE" => "Chưa rõ kết quả",
+                            _ if blocked => "Đang chờ",
+                            _ => "Thất bại",
+                        };
+                        ui.small(format!("Cảm xúc · {status}"));
+                    }
+                    if !blocked {
+                        ui.horizontal_wrapped(|ui| {
+                            for icon in ["👍","❤️","😆","😮","😢","😠","clear"] {
+                                if ui.button(if icon == "clear" { "Bỏ cảm xúc" } else { icon }).clicked() {
+                                    picked = Some(MessageIntent::React(icon));
+                                }
+                            }
+                        });
+                    }
+                }
+                if copy_allowed && ui.button("Sao chép nội dung").clicked() {
+                    picked = Some(MessageIntent::Copy);
+                }
+                if copy_allowed {
+                    ui.add_enabled(false, egui::Button::new("Dịch"))
+                        .on_disabled_hover_text("Bridge chưa có dịch vụ dịch được phê duyệt.");
+                }
+                if ui.button(if saved { "Bỏ lưu riêng" } else { "Lưu riêng trong phiên Desk" }).clicked() {
+                    picked = Some(MessageIntent::Save);
+                }
+                let confirm = menu.with("confirm");
+                if ui.data(|d| d.get_temp::<bool>(confirm)).unwrap_or(false) {
+                    if ui.button("Xác nhận ẩn và bỏ lưu riêng").clicked() { picked = Some(MessageIntent::Hide); }
+                } else if ui.button("Ẩn trong phiên Desk…").clicked() {
+                    ui.data_mut(|d| d.insert_temp(confirm, true));
+                }
+                ui.small("Chỉ áp dụng cho cửa sổ chat này. Không xóa, ghim hay thu hồi trên Zalo.");
+                if picked.is_some() { ui.close(); }
+            });
+        return picked;
+    }
     let bounds = ui.clip_rect().intersect(rect);
     if !bounds.is_positive() { return None; }
     let pointer = ui.ctx().pointer_hover_pos()?;
-    let width = if native { 124.0 } else { 68.0 };
+    let width = if quote { 68.0 } else { 38.0 };
     let x = if tile { rect.right() - width - 3.0 }
         else if outgoing { rect.left() - width - 4.0 } else { rect.right() + 4.0 };
     let y = if tile { bounds.top() + 2.0 } else { bounds.center().y - 15.0 };
@@ -15353,11 +15870,15 @@ fn message_toolbar(
     }
     let frame = ui.ctx().cumulative_frame_nr();
     ui.ctx().data_mut(|d| d.insert_temp(key, frame));
-    if native && over && ui.input(|i| i.pointer.secondary_clicked()) && !egui::Popup::is_any_open(ui.ctx()) {
-        return Some(MessageIntent::Menu);
-    }
     if egui::Popup::is_any_open(ui.ctx()) { return None; }
-    let mut picked = None;
+    let open_menu = |ctx: &egui::Context| {
+        ctx.data_mut(|d| d.remove::<bool>(menu.with("confirm")));
+        egui::Popup::open_id(ctx, menu);
+    };
+    if over && ui.input(|i| i.pointer.secondary_clicked()) {
+        open_menu(ui.ctx());
+        return None;
+    }
     egui::Area::new(key.with("actions")).order(egui::Order::Foreground)
         .fixed_pos(pos).movable(false).fade_in(false).show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).inner_margin(3).corner_radius(8).show(ui, |ui| {
@@ -15367,14 +15888,8 @@ fn message_toolbar(
                         ui.add_sized([27.0,24.0], egui::Button::new(glyph).frame(false))
                             .on_hover_text(label).clicked()
                     };
-                    if native && icon("❤️", "Chọn cảm xúc trong Zalo gốc") { picked = Some(MessageIntent::Menu); }
-                    if (quote || native) && icon(lucide::QUOTE, "Trả lời") { picked = Some(MessageIntent::Reply); }
-                    if native {
-                        if icon(lucide::FORWARD, "Chia sẻ trong Zalo gốc") { picked = Some(MessageIntent::Forward); }
-                        if icon("•••", "Thêm tùy chọn trong Zalo gốc · Xóa chỉ ở phía tôi") { picked = Some(MessageIntent::Menu); }
-                    } else if !text.is_empty() && icon(lucide::COPY, "Sao chép tin nhắn") {
-                        ui.ctx().copy_text(text.to_owned());
-                    }
+                    if quote && icon(lucide::QUOTE, "Trả lời") { picked = Some(MessageIntent::Reply); }
+                    if icon("•••", "Thao tác tin nhắn") { open_menu(ui.ctx()); }
                 });
             });
         });

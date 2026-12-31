@@ -6894,7 +6894,7 @@ pub(super) fn render_chat_bubble(
     album: &[(usize, &ChatMessage)],
     quoted_target: Option<&ChatMessage>,
     vanish_remain: Option<i64>,
-    pending_translate: bool,
+    translation_allowed: bool,
     preview: Option<&str>,
     preview_page: Option<(&TextureHandle, usize)>,
     preview_loading: bool,
@@ -7379,7 +7379,6 @@ pub(super) fn render_chat_bubble(
                                     map_cache,
                                 );
                             }
-                            render_translation(ui, msg, pal);
                             if let Some(act) = render_reactions(ui, msg, pal, emoji_textures) {
                                 reaction_action = Some(act);
                             }
@@ -7485,7 +7484,7 @@ pub(super) fn render_chat_bubble(
                             emoji_textures,
                             has_interactive_card,
                             "Bạn",
-                            pending_translate,
+                            translation_allowed,
                         )
                     })
             });
@@ -7625,7 +7624,6 @@ pub(super) fn render_chat_bubble(
                                     map_cache,
                                 );
                             }
-                            render_translation(ui, msg, pal);
                             if let Some(act) = render_reactions(ui, msg, pal, emoji_textures) {
                                 reaction_action = Some(act);
                             }
@@ -7691,7 +7689,7 @@ pub(super) fn render_chat_bubble(
                             emoji_textures,
                             has_interactive_card,
                             display_sender,
-                            pending_translate,
+                            translation_allowed,
                         )
                     })
             })
@@ -7811,7 +7809,6 @@ pub(super) enum BubbleAction {
     CycleVoiceSpeed {
         msg_id: String,
     },
-    Translate,
     TranslateFrom(&'static str),
 }
 
@@ -8100,7 +8097,7 @@ pub(super) fn bubble_context_menu(
     emoji_textures: &HashMap<String, TextureHandle>,
     _has_interactive_card: bool,
     _display_sender: &str,
-    pending_translate: bool,
+    translation_allowed: bool,
 ) -> Option<BubbleAction> {
     let ctx_menu_key = Id::new(BUBBLE_CTX_MENU_KEY);
     let open_time_key = Id::new(BUBBLE_CTX_OPEN_TIME_KEY);
@@ -8311,20 +8308,11 @@ pub(super) fn bubble_context_menu(
                             }
                         }
                     }
-                    // dịch"; đang pending → disable; còn lại chọn nguồn
-                    // ("Tự động" = heuristic; Latin ngoài en nên chọn tay vì
-                    // MyMemory autodetect không đáng tin).
+                    // Choosing a language only opens the consent preview.
                     if !vanished && !is_file_or_media_card && !msg.text.trim().is_empty() {
-                        if msg.translation.is_some() {
-                            if menu_item(ui, lucide::GLOBE, "Ẩn bản dịch", pal.text_primary)
-                                .clicked()
-                            {
-                                action = Some(BubbleAction::Translate);
-                                close_menu = true;
-                            }
-                        } else if pending_translate {
+                        if !translation_allowed || !super::translation::eligible(msg) {
                             ui.add_enabled_ui(false, |ui| {
-                                menu_item(ui, lucide::GLOBE, "Đang dịch…", pal.text_muted);
+                                menu_item(ui, lucide::GLOBE, "Không hỗ trợ dịch tin này", pal.text_muted);
                             });
                         } else {
                             let sub_open: bool = ui
@@ -9313,21 +9301,6 @@ pub(super) fn render_hover_reaction_bar(
     }
 
     action
-}
-
-/// Vẽ bản dịch dưới tin gốc: đường kẻ + text nghiêng màu muted.
-pub(super) fn render_translation(ui: &mut egui::Ui, msg: &ChatMessage, pal: &ThemePalette) {
-    let Some(tr) = msg.translation.as_deref().filter(|t| !t.trim().is_empty()) else {
-        return;
-    };
-    ui.add_space(4.0);
-    ui.separator();
-    ui.label(
-        RichText::new(format!("🌐 {tr}"))
-            .size(12.5)
-            .color(pal.text_muted)
-            .italics(),
-    );
 }
 
 pub(super) fn render_reactions(

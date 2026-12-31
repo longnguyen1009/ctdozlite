@@ -44,6 +44,7 @@ mod theme;
 mod tray;
 #[cfg(windows)]
 mod windows_tray;
+mod translation;
 pub(crate) mod worker;
 pub(crate) mod workspace;
 
@@ -1594,13 +1595,6 @@ pub enum GuiEvent {
         items: Vec<crate::chat::StickerItem>,
     },
     LinkPreviewReady(crate::chat::LinkMetadata),
-    MessageTranslated {
-        thread_id: String,
-        msg_id: String,
-        text: String,
-        /// Generation lúc request được gửi; stale completion bị bỏ qua.
-        generation: u64,
-    },
     GroupMembersLoaded {
         group_id: String,
         members: Vec<crate::chat::SidebarMember>,
@@ -3849,10 +3843,7 @@ pub struct ZaloGuiApp {
     reaction_banner_mark: (String, crate::reactions::BannerMark),
     link_metadata_cache: HashMap<String, crate::chat::LinkMetadata>,
     loading_link_previews: HashSet<String>,
-    /// Tin đang chờ dịch (translate_request_key) → disable menu Dịch.
-    translate_pending: HashSet<String>,
-    /// Generation mới nhất của mỗi request dịch → bỏ stale completion.
-    translate_generation: HashMap<String, u64>,
+    translation_preview: Option<translation::Preview>,
     dismissed_link_preview_for: String,
     friend_status_map: HashMap<String, crate::chat::FriendshipStatus>,
     checking_friend_status: HashSet<String>,
@@ -4836,8 +4827,7 @@ impl ZaloGuiApp {
             reaction_banner_mark: (String::new(), Default::default()),
             link_metadata_cache: HashMap::new(),
             loading_link_previews: HashSet::new(),
-            translate_pending: HashSet::new(),
-            translate_generation: HashMap::new(),
+            translation_preview: None,
             dismissed_link_preview_for: String::new(),
             friend_status_map: HashMap::new(),
             checking_friend_status: HashSet::new(),
@@ -5936,6 +5926,9 @@ impl ZaloGuiApp {
         is_group: bool,
         state_label: String,
     ) {
+        if !self.citilap_desk.can_use_native_workspace() {
+            return;
+        }
         let can_cam = if is_video {
             self.probe_local_camera_readiness(true) == CameraReadiness::Ready
         } else {
@@ -6728,6 +6721,9 @@ impl ZaloGuiApp {
             .map(|t| t.id.clone())
             .unwrap_or_default();
         let new_tid = self.threads[new_index].id.clone();
+        if old_tid != new_tid {
+            self.translation_preview = None;
+        }
         if old_tid == new_tid {
             self.selected_thread_index = new_index;
             if self.local_history_failed {
@@ -6886,53 +6882,6 @@ impl ZaloGuiApp {
             self.draft_threads.clear();
             self.reminder_items.clear();
         }
-    }
-
-    fn open_desk_message(
-        &mut self, ctx: &egui::Context, cid: &str, mid: &str, intent: citilap_desk::MessageIntent,
-    ) -> Result<(), &'static str> {
-        use citilap_desk::MessageIntent;
-        let missing = "Không xác định được đúng tin trong Zalo gốc. Hãy tải thêm lịch sử rồi thử lại.";
-        let reference = self.citilap_desk.native_message_reference(cid, mid).ok_or(missing)?;
-        let peer = self.citilap_desk.resolve_peer(self.is_logged_in, &self.user_uin,
-            self.account_switch_in_flight, self.active_call.is_some(), &self.settings.hidden_threads, true)
-            .map_err(|reason| reason.vietnamese_message())?;
-        let mut candidates = self.threads.iter().enumerate().filter(|(_, t)| t.id == peer.partner_id);
-        let (index, thread) = candidates.next().ok_or(missing)?;
-        if candidates.next().is_some() || thread.is_group != peer.is_group || thread.presentation.hidden {
-            return Err(missing);
-        }
-        let idx = crate::message_navigation::unique_reference_index(&thread.messages, &reference).ok_or(missing)?;
-        let msg = thread.messages[idx].clone();
-        if crate::chat::is_vanished_message(&msg) || msg.id.is_empty() { return Err(missing); }
-        if self.editing_message.is_some() || self.forward_msg.is_some() {
-            return Err("Hãy hoàn tất thao tác đang mở trong Zalo gốc trước.");
-        }
-        if !self.switch_thread_with_draft(index) {
-            return Err("Hãy hoàn tất ghi âm trước khi chuyển hội thoại.");
-        }
-        self.citilap_desk.mode = citilap_desk::DeskWorkspaceMode::ZaloNative;
-        self.focus_loaded_message(&peer.partner_id, reference);
-        match intent {
-            MessageIntent::Reply => {
-                self.replying_to = Some(msg);
-                self.composer_focus_pending = true;
-            }
-            MessageIntent::Forward => {
-                self.forward_msg = Some(msg);
-                self.forward_filter.clear();
-                self.forward_tab = 0;
-                self.forward_category = None;
-                self.forward_selected_ids.clear();
-                self.forward_note.clear();
-            }
-            MessageIntent::Menu => {
-                messages::open_bubble_context_menu(ctx, format!("{}_{}", msg.id, msg.ts),
-                    ctx.pointer_hover_pos().unwrap_or(ctx.content_rect().center()), idx, ctx.input(|i| i.time));
-            }
-        }
-        ctx.request_repaint();
-        Ok(())
     }
 
     fn focus_loaded_message(&mut self, thread_id: &str, reference: String) {
@@ -7418,6 +7367,7 @@ impl ZaloGuiApp {
     /// Publishes the lock state so banners queued before the transition are
     /// masked before they are sent.
     pub(super) fn lock_now(&mut self, ctx: &egui::Context) {
+        self.translation_preview = None;
         self.app_locked = true;
         self.invalidate_screenshot_capture();
         self.clear_pending_attachments();
@@ -7744,6 +7694,7 @@ impl ZaloGuiApp {
 
     /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
     fn reset_session_ui_after_logout(&mut self) {
+        self.translation_preview = None;
         let prev_uin = self.user_uin.clone();
         self.invalidate_screenshot_capture();
         self.clear_pending_attachments();
@@ -11075,33 +11026,6 @@ impl ZaloGuiApp {
                     self.link_metadata_cache.insert(meta.url.clone(), meta);
                     self.persist_message_delta_async(delta_threads);
                 }
-                GuiEvent::MessageTranslated {
-                    thread_id,
-                    msg_id,
-                    text,
-                    generation,
-                } => {
-                    let key = crate::chat::translate_request_key(&thread_id, &msg_id);
-                    // Bỏ completion cũ (user đã bấm Dịch lại với target khác).
-                    if self.translate_generation.get(&key).copied().unwrap_or(0) != generation {
-                        return;
-                    }
-                    self.translate_generation.remove(&key);
-                    self.translate_pending.remove(&key);
-                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                        if let Some(m) = t
-                            .messages
-                            .iter_mut()
-                            .find(|m| crate::message_navigation::message_matches_reference(m, &msg_id))
-                        {
-                            // Từ chối kết quả tới sau khi tin đã vanish.
-                            if crate::chat::is_vanished_message(m) {
-                                return;
-                            }
-                            m.translation = Some(text);
-                        }
-                    }
-                }
                 GuiEvent::GroupMembersLoaded { group_id, members } => {
                     self.fetching_group_members.remove(&group_id);
                     for m in &members {
@@ -11167,6 +11091,7 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::PhoneLookupSuccess(res) => {
+                    if !self.citilap_desk.can_use_native_workspace() { continue; }
                     self.phone_lookup_loading = false;
                     self.phone_lookup_error = None;
                     self.phone_modal_open = true;
@@ -11176,6 +11101,7 @@ impl ZaloGuiApp {
                     self.phone_lookup_result = Some(res);
                 }
                 GuiEvent::PhoneLookupFailed(err) => {
+                    if !self.citilap_desk.can_use_native_workspace() { continue; }
                     self.phone_lookup_loading = false;
                     self.phone_lookup_result = None;
                     self.phone_modal_open = true;
@@ -11303,6 +11229,7 @@ impl ZaloGuiApp {
                     is_video,
                     is_group,
                 } => {
+                    if !self.citilap_desk.can_use_native_workspace() { continue; }
                     #[cfg(windows)]
                     self.restore_windows_tray(ctx);
                     let resolved_name = self
@@ -13439,6 +13366,22 @@ impl ZaloGuiApp {
                 });
         }
 
+        self.citilap_desk.enforce_native_access();
+        if !self.citilap_desk.can_use_native_workspace() {
+            self.sync_popover_open = false;
+            self.profile_menu_open = false;
+            self.logout_confirm_open = false;
+            self.phone_modal_open = false;
+            self.phone_modal_input.clear();
+            self.phone_lookup_result = None;
+            self.phone_lookup_error = None;
+            self.phone_lookup_loading = false;
+            if self.runtime_mode.is_host() && self.active_call.take().is_some() {
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::EndCall);
+                }
+            }
+        }
         if self.app_locked {
             self.render_lock_screen(ui, &pal);
             if self.incoming_popup.is_some() && self.settings.enable_notifications {
@@ -13454,6 +13397,7 @@ impl ZaloGuiApp {
                 );
             }
             self.citilap_desk.render_workspace(ui, &pal);
+            self.citilap_desk.enforce_native_access();
             let mut embedded = false;
             if let Some(rect) = self.citilap_desk.embedded_rect.take() {
                 let peer = self.citilap_desk.resolve_peer(self.is_logged_in, &self.user_uin,
@@ -13486,8 +13430,7 @@ impl ZaloGuiApp {
                     ctx.request_repaint();
                 }
             }
-            let pending_zalo_actions =
-                std::mem::take(&mut self.citilap_desk.pending_zalo_actions);
+            let pending_zalo_actions = self.citilap_desk.take_native_actions();
             if self.runtime_mode.is_host() {
                 for action in pending_zalo_actions {
                     match action {
@@ -13520,11 +13463,6 @@ impl ZaloGuiApp {
                                 if let Some(tx) = WORKER_TX.get() {
                                     let _ = tx.send(WorkerCmd::LookupPhone { phone: phone_q });
                                 }
-                            }
-                        }
-                        citilap_desk::DeskNativeZaloAction::Message { conversation, message, intent } => {
-                            if let Err(reason) = self.open_desk_message(ctx, &conversation, &message, intent) {
-                                self.citilap_desk.set_error(reason.to_owned());
                             }
                         }
                         citilap_desk::DeskNativeZaloAction::OpenPhoneSync => {
@@ -13579,7 +13517,7 @@ impl ZaloGuiApp {
                         }
                     }
                 }
-                if !embedded {
+                if !embedded && self.citilap_desk.can_use_native_workspace() {
                     self.render_phone_lookup_modal(ctx, &pal);
                     self.render_sync_popover(ctx, &pal);
                     self.render_call_overlay(ctx, &pal);
@@ -13619,6 +13557,8 @@ impl ZaloGuiApp {
             self.render_chat_workspace(ui, &pal);
             self.render_unpin_confirm_modal(ctx, &pal);
         }
+
+        self.render_translation_preview(ctx);
 
         // Auto-notification modal for new GitHub Releases (works on both Login & Chat screens)
         if !self.app_locked {

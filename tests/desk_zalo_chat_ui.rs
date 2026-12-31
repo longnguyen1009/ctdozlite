@@ -373,6 +373,12 @@ fn call_and_video_call_cards_render_distinct_red_and_green_styles_and_safe_callb
         .map(|(_, r)| r.center())
         .expect("Gọi lại button rect");
     let _ = render_frames(&ctx, bounds, &mut harness, click_events(callback_pos));
+    assert_eq!(harness.pending_zalo_actions_len(), 0, "no verified principal");
+    harness.set_current_user_for_test(Some(zalo_rust::citilap_bridge::DeskCurrentUser {
+        is_master_token: true, ..Default::default()
+    }));
+    let _ = render_frames(&ctx, bounds, &mut harness, Vec::new());
+    let _ = render_frames(&ctx, bounds, &mut harness, click_events(callback_pos));
     assert_eq!(harness.pending_zalo_actions_len(), 1);
 
     let mut stopped_harness = DeskNativeZaloTestHarness::new(Vec::new(), Vec::new());
@@ -1376,7 +1382,12 @@ fn desk84_group_panel_acl_and_authoritative_four_photo_album() {
     let more = collect_text_rects(&out).into_iter().find(|(t,_)| t == "•••").unwrap().1.center();
     assert!(tiles[2].contains(more));
     render_frames(&grid_ctx, bounds, &mut grid, click_events(more));
-    assert_eq!(grid.pending_zalo_actions_len(), 1);
+    let menu = render_frames(&grid_ctx, bounds, &mut grid, vec![]);
+    let save = collect_text_rects(&menu).into_iter().find(|(t, _)| t == "Lưu riêng trong phiên Desk").unwrap().1.center();
+    render_frames(&grid_ctx, bounds, &mut grid, click_events(save));
+    assert!(grid.is_saved_in_session_for_test("alb4_2"));
+    assert!(!grid.is_saved_in_session_for_test("alb4_1"));
+    assert_eq!(grid.pending_zalo_actions_len(), 0);
     assert!(grid.image_viewer_state().is_none());
     assert_eq!(DeskNativeZaloTestHarness::album_run_lengths_for_peer_for_test(&four, true), vec![4, 0, 0, 0]);
     assert_eq!(DeskNativeZaloTestHarness::album_run_lengths_for_peer_for_test(&incomplete, true), vec![1, 1, 1]);
@@ -1435,7 +1446,92 @@ fn desk_host_hover_and_context_menu_target_the_selected_message() {
     let more = collect_text_rects(&out).into_iter().find(|(t,_)| t == "•••").unwrap().1.center();
     assert_eq!(harness.pending_zalo_actions_len(), 0);
     render_frames(&ctx, bounds, &mut harness, click_events(more));
-    assert_eq!(harness.pending_zalo_actions_len(), 1);
+    let menu = render_frames(&ctx, bounds, &mut harness, vec![]);
+    let hide = collect_text_rects(&menu).into_iter().find(|(t, _)| t.starts_with("Ẩn trong phiên")).unwrap().1.center();
+    render_frames(&ctx, bounds, &mut harness, click_events(hide));
+    let confirm = render_frames(&ctx, bounds, &mut harness, vec![]);
+    let yes = collect_text_rects(&confirm).into_iter().find(|(t, _)| t.starts_with("Xác nhận ẩn")).unwrap().1.center();
+    render_frames(&ctx, bounds, &mut harness, click_events(yes));
+    let hidden = render_frames(&ctx, bounds, &mut harness, vec![]);
+    assert!(!collect_labels(&hidden).iter().any(|l| l == "ACTION_TARGET"));
+    let restore = collect_text_rects(&hidden).into_iter().find(|(t, _)| t.contains("Hiện lại")).unwrap().1.center();
+    render_frames(&ctx, bounds, &mut harness, click_events(restore));
+    assert!(collect_labels(&render_frames(&ctx, bounds, &mut harness, vec![])).iter().any(|l| l == "ACTION_TARGET"));
+    assert_eq!(harness.pending_zalo_actions_len(), 0);
+}
+
+#[test]
+fn p11_menu_actions_stay_on_bridge_and_forward_needs_confirmation() {
+    use zalo_rust::citilap_bridge::{ChatAction, ChatReply, DeskEvent, ForwardPreview};
+    for operation in ["forward", "reaction", "copy", "copy_after_switch"] {
+        let ctx = egui::Context::default();
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440., 880.));
+        let source = ready_conv("src", "ZALO", "Zalo");
+        let mut dst = ready_conv("dst", "ZALO", "Zalo");
+        dst.customer_name = "DESTINATION".into();
+        let mut desk = DeskNativeZaloTestHarness::new(vec![source.clone(), dst], vec![]);
+        desk.set_connected_and_bootstrap(true, true);
+        desk.set_active_conv_and_messages(source, vec![DeskMessage {
+            id: "chosen".into(), sender_origin: "CUSTOMER".into(), content_text: "SOURCE_TEXT".into(),
+            can_react: true, can_forward_text: true, ..Default::default()
+        }]);
+        let rx = desk.attach_mock_cmd_channel();
+        let find = |out: &egui::FullOutput, needle: &str| {
+            collect_text_rects(out).into_iter().find(|(t,_)| t == needle)
+                .unwrap_or_else(|| panic!("missing {needle}: {:?}", collect_labels(out))).1.center()
+        };
+        let pos = find(&render_frames(&ctx, bounds, &mut desk, vec![]), "SOURCE_TEXT");
+        let mut events = click_events(pos);
+        for e in &mut events {
+            if let egui::Event::PointerButton { button, .. } = e { *button = egui::PointerButton::Secondary; }
+        }
+        render_frames(&ctx, bounds, &mut desk, events);
+        let menu = render_frames(&ctx, bounds, &mut desk, vec![]);
+        let button = find(&menu, match operation {
+            "reaction" => "Bỏ cảm xúc",
+            "forward" => "Chuyển tiếp…",
+            _ => "Sao chép nội dung",
+        });
+        render_frames(&ctx, bounds, &mut desk, click_events(button));
+        let next = || rx.try_iter().find_map(|cmd| match cmd {
+            DeskCmd::ChatAction(_, seq, action) => Some((seq, action)),
+            _ => None,
+        });
+        if operation.starts_with("copy") {
+            let (seq, cmd) = next().unwrap();
+            assert!(matches!(cmd, ChatAction::Copy {cid, mid} if cid == "src" && mid == "chosen"));
+            let copied = || ctx.output(|o| o.commands.iter().any(|c| matches!(c,
+                egui::OutputCommand::CopyText(s) if s == "fresh")));
+            assert!(!copied());
+            if operation == "copy_after_switch" {
+                desk.select_thread("dst");
+            }
+            desk.apply_event_for_test(&ctx, DeskEvent::ChatReply(seq, ChatReply::Copy("fresh".into())));
+            assert_eq!(copied(), operation == "copy");
+        } else if operation == "reaction" {
+            assert!(matches!(next(), Some((_, ChatAction::Reaction {cid, mid, icon,..}))
+                if cid == "src" && mid == "chosen" && icon == "clear"));
+        } else {
+            assert!(next().is_none());
+            let picker = render_frames(&ctx, bounds, &mut desk, vec![]);
+            let pos = find(&picker, "CitiLap Sale · DESTINATION");
+            render_frames(&ctx, bounds, &mut desk, click_events(pos));
+            let (seq, req) = next().unwrap();
+            assert!(matches!(req, ChatAction::Forward {target,ticket,..} if target == "dst" && ticket.is_empty()));
+            let preview = ForwardPreview {target_id:"dst".into(), account:"Nick B".into(),
+                recipient:"Lan".into(), text:"Filtered text".into(), group:false, client_request_id:"r".into()};
+            desk.apply_event_for_test(&ctx, DeskEvent::ChatReply(seq, ChatReply::Preview(preview, "ticket".into())));
+            let out = render_frames(&ctx, bounds, &mut desk, vec![]);
+            find(&out, "Filtered text");
+            find(&out, "Nick gửi · Nick B");
+            assert!(next().is_none());
+            render_frames(&ctx, bounds, &mut desk, click_events(find(&out, "Xác nhận chuyển tiếp")));
+            assert!(matches!(next(), Some((_, ChatAction::Forward {cid,mid,target,ticket}))
+                if cid == "src" && mid == "chosen" && target == "dst" && ticket == "ticket"));
+        }
+        assert_eq!(desk.pending_zalo_actions_len(), 0);
+        assert!(next().is_none());
+    }
 }
 
 #[test]

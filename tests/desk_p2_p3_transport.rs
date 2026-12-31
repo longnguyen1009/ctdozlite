@@ -244,6 +244,27 @@ fn fetch_image_ssrf_allowlist_relative_paths_public_ip_and_bounded_decode() {
 }
 
 #[test]
+fn quote_recalled_or_ambiguous_after_selection_preserves_draft_without_sending() {
+    for recalled in [true, false] {
+        let mut state = quote_ready_state();
+        state.set_draft_reply_to("conv_q1", "msg_quotable").unwrap();
+        state.draft_mut("conv_q1").text = "Test".into();
+        let msg = state.active_messages.iter_mut().find(|m| m.id == "msg_quotable").unwrap();
+        if recalled {
+            msg.is_recalled = true;
+        } else {
+            let duplicate = msg.clone();
+            state.active_messages.push(duplicate);
+        }
+        assert!(state.quote_target("msg_quotable").is_none());
+        assert!(matches!(state.prepare_send_message("conv_q1", "Lan"), Err(DeskSendBlockReason::InvalidQuoteTarget)));
+        assert_eq!(state.draft("conv_q1").reply_to_id, "msg_quotable");
+        assert_eq!(state.draft("conv_q1").text, "Test");
+        assert!(!state.is_sending("conv_q1"));
+    }
+}
+
+#[test]
 fn quote_dto_per_thread_guard_send_payload_and_fingerprint_stability() {
     let raw_msg: DeskMessage = serde_json::from_value(json!({
         "id": "m_1",

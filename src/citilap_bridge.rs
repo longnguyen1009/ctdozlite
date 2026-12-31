@@ -730,6 +730,41 @@ pub struct DeskCurrentUser {
 }
 
 impl DeskCurrentUser {
+    pub fn permits_host_call(&self, conv: &DeskThread) -> bool {
+        if self.is_master_token {
+            return true;
+        }
+        // A managed user's right to send a message never grants access
+        // to the Host's native call device by itself.
+        !is_native_zalo_conv_id(&conv.id)
+            && conv.capabilities.call
+            && !conv.account_id.trim().is_empty()
+            && self.permissions.get("view") == Some(&true)
+            && self.permissions.get("send") == Some(&true)
+            && match self.account_scope_mode.as_str() {
+                "EXPLICIT" => self.allowed_account_ids.contains(&conv.account_id),
+                "LEGACY_UNRESTRICTED" => true,
+                _ => false,
+            }
+    }
+
+    pub fn permits_ai_visibility_for_account(&self, account_id: &str) -> bool {
+        let aid = account_id.trim();
+        if aid.is_empty() {
+            return false;
+        }
+        if self.is_master_token {
+            return true;
+        }
+        let has_view = self.permissions.get("view") == Some(&true);
+        let has_ai_or_admin = self.permissions.get("ai") == Some(&true)
+            || self.permissions.get("admin") == Some(&true);
+        if !has_view || !has_ai_or_admin {
+            return false;
+        }
+        self.account_scope_mode == "EXPLICIT" && self.allowed_account_ids.iter().any(|x| x == aid)
+    }
+
     pub fn has_permission(&self, perm: &str) -> bool {
         if self.is_master_token {
             return true;
@@ -1683,6 +1718,12 @@ pub struct DeskMessage {
     pub client_request_id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub can_quote: bool,
+    #[serde(default)]
+    pub can_forward_text: bool,
+    #[serde(default)]
+    pub can_react: bool,
+    #[serde(default)]
+    pub reaction_action: Option<ReactionReceipt>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub sender_origin: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -2237,8 +2278,103 @@ pub struct DeskSalesAppointment {
     pub version: i64,
 }
 
+impl DeskSalesAppointment {
+    pub fn parse_input(raw: &str) -> Option<String> {
+        let raw = raw.trim();
+        if chrono::DateTime::parse_from_rfc3339(raw).is_ok() {
+            return Some(raw.to_owned());
+        }
+        let local = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M")
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S"))
+            .ok()?;
+        Some(format!("{}+07:00", local.format("%Y-%m-%dT%H:%M:%S")))
+    }
+
+    pub fn local_reminder(&self, now: i64) -> Option<String> {
+        if !self.internal_only || self.status != "SCHEDULED" {
+            return None;
+        }
+        let due = chrono::DateTime::parse_from_rfc3339(&self.scheduled_at).ok()?.timestamp();
+        match due.saturating_sub(now) {
+            1..=1800 => Some(format!("Còn {} phút", (due - now + 59) / 60)),
+            -59..=0 => Some("Đến giờ hẹn".into()),
+            -86400..=-60 => Some(format!("Quá hẹn {} phút", (now - due) / 60)),
+            _ => None,
+        }
+    }
+
+    pub fn vietnam_time(&self) -> String {
+        chrono::DateTime::parse_from_rfc3339(&self.scheduled_at)
+            .map(|t| t.with_timezone(&chrono::FixedOffset::east_opt(7 * 3600).unwrap())
+                .format("%d/%m/%Y %H:%M (VN)").to_string())
+            .unwrap_or_else(|_| "Giờ hẹn không hợp lệ".into())
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskAiBlockedReason {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub code: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeskAiAutonomyVisibility {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub visible: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub read_only: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub approval_route_exposed: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub conversation_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub account_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub effective_status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub effective_status_label: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub autonomy_level: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub account_messenger_mode: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub account_status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub account_stop_flag: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub handoff_state: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub handoff_version: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stop_all: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub source_identity_verified: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub source_writable: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub provider_config_status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub provider_operational_verified: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub provider_available: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub pending_decisions_count: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub pending_conversation_decisions_count: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub blocked_reasons: Vec<DeskAiBlockedReason>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub unsupported_note: String,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct DeskSalesContextResponse {
+    #[serde(default)]
+    pub can_manage_appointments: Option<bool>,
+    #[serde(default)]
+    pub ai_autonomy: Option<DeskAiAutonomyVisibility>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ok: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -3843,6 +3979,9 @@ fn upsert_desk_message_inner(
         fill_str_if_empty(&mut slot.cli_msg_id, &incoming.cli_msg_id);
         fill_str_if_empty(&mut slot.client_request_id, &incoming.client_request_id);
         slot.can_quote |= incoming.can_quote;
+        slot.can_forward_text = incoming.can_forward_text;
+        slot.can_react = incoming.can_react;
+        slot.reaction_action = incoming.reaction_action.clone();
         fill_str_if_empty(&mut slot.sender_origin, &incoming.sender_origin);
         fill_str_if_empty(&mut slot.sender_id, &incoming.sender_id);
         if !incoming.sender_id.is_empty() && slot.sender_id == incoming.sender_id
@@ -4147,9 +4286,19 @@ impl DeskSafetyState {
         self.bootstrap_loaded = false;
     }
 
+    /// Clear cached sales context (including read-only AI visibility) and bump request
+    /// sequence so any late in-flight `SalesContextLoaded` response is rejected.
+    pub fn invalidate_sales_context(&mut self) {
+        self.active_sales_context = None;
+        self.sales_context_req_seq = self.sales_context_req_seq.saturating_add(1);
+    }
+
     pub fn on_connected(&mut self, ok: bool) {
-        if !ok && (self.connected || self.bootstrap_loaded || self.last_seen_seq.is_some()) {
-            self.sse_disconnected_since_resync = true;
+        if !ok {
+            if self.connected || self.bootstrap_loaded || self.last_seen_seq.is_some() {
+                self.sse_disconnected_since_resync = true;
+            }
+            self.invalidate_sales_context();
         }
         self.connected = ok;
     }
@@ -4558,9 +4707,12 @@ impl DeskSafetyState {
                     if let Some(row) = threads.iter_mut().find(|t| t.id == conv_id) {
                         row.presence = entries;
                     }
+                    if selected_matches {
+                        self.invalidate_sales_context();
+                    }
                 }
             }
-            "thread.updated" => {
+            "thread.updated" | "conversation.updated" => {
                 let handoff_state = ev.data.get("handoff_state").and_then(|v| v.as_str());
                 let handoff_ver = ev.data.get("handoff_version").and_then(|v| v.as_i64());
                 let lead_outcome = ev.data.get("lead_outcome").and_then(|v| v.as_str());
@@ -4664,7 +4816,9 @@ impl DeskSafetyState {
                     );
                 if selected_matches && is_identity_link_ev {
                     self.active_customer_360 = None;
-                    self.active_sales_context = None;
+                    self.invalidate_sales_context();
+                } else if selected_matches {
+                    self.invalidate_sales_context();
                 }
                 if !touched_known
                     || ev.data.get("note_id").is_some()
@@ -4679,11 +4833,12 @@ impl DeskSafetyState {
             }
             "sales_draft_updated" | "sales_appointment_updated" => {
                 if selected_matches {
-                    self.active_sales_context = None;
+                    self.invalidate_sales_context();
                     effect.refresh_active_messages = true;
                 }
             }
             "system.updated" => {
+                self.invalidate_sales_context();
                 effect.refresh_bootstrap = true;
                 effect.refresh_threads = true;
             }
@@ -5368,6 +5523,13 @@ impl DeskSafetyState {
         Ok(conv)
     }
 
+    pub fn quote_target(&self, id: &str) -> Option<&DeskMessage> {
+        let mut rows = self.active_messages.iter().filter(|m| m.id == id);
+        let msg = rows.next()?;
+        (rows.next().is_none() && msg.can_quote && !msg.is_recalled && !id.trim().is_empty())
+            .then_some(msg)
+    }
+
     pub fn set_draft_reply_to(
         &mut self,
         conv_id: &str,
@@ -5381,11 +5543,7 @@ impl DeskSafetyState {
         if !conv.capabilities.quote {
             return Err(DeskSendBlockReason::CapabilityDisabled("quote"));
         }
-        if !self
-            .active_messages
-            .iter()
-            .any(|m| m.id == clean && m.can_quote)
-        {
+        if self.quote_target(clean).is_none() {
             return Err(DeskSendBlockReason::InvalidQuoteTarget);
         }
         self.draft_mut(conv_id).reply_to_id = clean.to_string();
@@ -5441,11 +5599,7 @@ impl DeskSafetyState {
             if !has_text {
                 return Err(DeskSendBlockReason::EmptyPayload);
             }
-            if !self
-                .active_messages
-                .iter()
-                .any(|m| m.id == reply_id && m.can_quote)
-            {
+            if self.quote_target(reply_id).is_none() {
                 return Err(DeskSendBlockReason::InvalidQuoteTarget);
             }
         }
@@ -6454,6 +6608,9 @@ fn desk_message_from_sync_payload(ev: &DeskSyncEvent) -> Option<DeskMessage> {
         external_msg_id,
         cli_msg_id,
         client_request_id,
+        can_forward_text: data.get("can_forward_text").and_then(|v| v.as_bool()).unwrap_or(false),
+        can_react: data.get("can_react").and_then(|v| v.as_bool()).unwrap_or(false),
+        reaction_action: data.get("reaction_action").and_then(|v| serde_json::from_value(v.clone()).ok()),
         can_quote: data
             .get("can_quote")
             .and_then(|v| v.as_bool())
@@ -9433,6 +9590,7 @@ pub struct DeskZaloCallTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeskZaloCallBlockReason {
+    CallPermissionDenied,
     BridgeNotReady,
     NotLoggedIn,
     AccountSwitchInFlight,
@@ -9450,6 +9608,7 @@ pub enum DeskZaloCallBlockReason {
 impl DeskZaloCallBlockReason {
     pub fn vietnamese_message(&self) -> &'static str {
         match self {
+            Self::CallPermissionDenied => "Chưa có quyền gọi trên tài khoản Zalo đang chọn.",
             Self::BridgeNotReady => {
                 "Bridge chưa kết nối hoặc chưa đồng bộ trạng thái an toàn (STOP_ALL) — tạm khóa gọi Zalo."
             }
@@ -9952,6 +10111,9 @@ pub fn build_native_zalo_thread_and_messages(
                 cli_msg_id: String::new(),
                 client_request_id: String::new(),
                 can_quote: false,
+                can_forward_text: false,
+                can_react: false,
+                reaction_action: None,
                 sender_origin: if m.is_outgoing {
                     "HUMAN_CHATWOOT".to_string()
                 } else {
@@ -11094,8 +11256,12 @@ async fn phone_request(cfg: &BridgeConfig, action: PhoneAction) -> Result<PhoneR
     }
 }
 
+mod message_actions;
+pub use message_actions::{message_copy_allowed, ChatAction, ChatReply, ForwardPreview, ReactionReceipt};
+
 #[derive(Debug, Clone)]
 pub enum DeskCmd {
+    ChatAction(u64, u64, ChatAction),
     Phone(u64, PhoneAction),
     Configure {
         cfg: BridgeConfig,
@@ -11327,6 +11493,7 @@ pub struct DeskEventEnvelope {
 
 #[derive(Clone)]
 pub enum DeskEvent {
+    ChatReply(u64, ChatReply),
     Phone(u64, PhoneReply),
     Connected(bool),
     SseConnected {
@@ -12547,6 +12714,20 @@ async fn bridge_worker_loop(
 
         match cmd {
             DeskCmd::Configure { .. } => {}
+            DeskCmd::ChatAction(generation, seq, action) => {
+                if generation == req_gen {
+                    let reply = action.execute(&cfg).await.unwrap_or_else(ChatReply::Notice);
+                    if let ChatReply::Denied(status) = reply {
+                        if status == 401 {
+                            *active_cache_scope.write().await = None;
+                            emit_ev(DeskEvent::Connected(false));
+                        }
+                        emit_ev(DeskEvent::AuthDenied {status, revoked:status == 401, detail:String::new()});
+                    } else {
+                        emit_ev(DeskEvent::ChatReply(seq, reply));
+                    }
+                }
+            }
             DeskCmd::Phone(seq, action) => {
                 let reply = phone_request(&cfg, action).await.unwrap_or_else(PhoneReply::Notice);
                 emit_ev(DeskEvent::Phone(seq, reply));

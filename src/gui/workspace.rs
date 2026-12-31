@@ -923,6 +923,8 @@ impl ZaloGuiApp {
         self.load_selected_local_history();
         self.maybe_refresh_board_pins(false);
         self.process_pending_group_jump(ctx);
+        let allow_translation = !embedded && self.citilap_desk.translation_session().is_some()
+            && self.is_logged_in && !self.app_locked && !self.account_switch_in_flight;
         let lang = self.ui_lang();
         // Responsive breakpoints based on live viewport width
         let screen_rect = if embedded { ui.max_rect() } else { ctx.content_rect() };
@@ -9938,9 +9940,9 @@ impl ZaloGuiApp {
                                                             let ts_ms = crate::clock::normalize_ts_ms(msg.ts);
                                                             v.remaining_ms(ts_ms, vanish_now_ms)
                                                         }),
-                                                        self.translate_pending.contains(
-                                                            &crate::chat::translate_request_key(&thread_id, &msg.id),
-                                                        ),
+                                                        allow_translation && !is_group && thread.vanish.is_none()
+                                                            && !thread.presentation.hidden
+                                                            && !self.settings.hidden_threads.contains(&thread_id),
                                                         self.doc_previews.get_text(&msg.id).as_deref(),
                                                         self.doc_preview_thumbs
                                                             .get(&msg.id)
@@ -10709,47 +10711,9 @@ impl ZaloGuiApp {
                                         player.cycle_speed();
                                     }
                                 }
-                                BubbleAction::Translate => {
-                                    // Đã dịch rồi → ẩn bản dịch.
-                                    if m.translation.is_some() {
-                                        if let Some(t) = self
-                                            .threads
-                                            .get_mut(self.selected_thread_index)
-                                        {
-                                            if let Some(mm) = t.messages.get_mut(idx) {
-                                                mm.translation = None;
-                                            }
-                                        }
-                                    }
-                                }
                                 BubbleAction::TranslateFrom(source) => {
-                                    let key = crate::chat::translate_request_key(&thread_id, &m.id);
-                                    // Guard: đang pending → không gửi trùng.
-                                    if self.translate_pending.contains(&key) {
-                                        self.show_toast("⏳ Đang dịch tin này…");
-                                    } else {
-                                        let generation = self
-                                            .translate_generation
-                                            .get(&key)
-                                            .copied()
-                                            .unwrap_or(0)
-                                            .wrapping_add(1);
-                                        self.translate_generation.insert(key.clone(), generation);
-                                        self.translate_pending.insert(key);
-                                        self.show_toast("🌐 Đang dịch…");
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            let _ = tx.send(WorkerCmd::TranslateMessage {
-                                                thread_id: thread_id.clone(),
-                                                msg_id: m.id.clone(),
-                                                text: m.text.clone(),
-                                                target_lang: self
-                                                    .settings
-                                                    .translate_target
-                                                    .clone(),
-                                                source_lang: source.to_string(),
-                                                generation,
-                                            });
-                                        }
+                                    if !embedded {
+                                        self.open_translation_preview(&thread_id, &m.id, source);
                                     }
                                 }
                             }

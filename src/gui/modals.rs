@@ -1874,6 +1874,7 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn trigger_phone_sync(&mut self, ctx: &egui::Context) {
+        if !self.citilap_desk.can_use_native_workspace() { return; }
         if crate::history_sync::PHONE_SYNC_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
             self.show_toast("⚠️ Tiến trình đồng bộ điện thoại đang chạy");
             ctx.request_repaint();
@@ -1894,6 +1895,7 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn trigger_resend_phone_sync(&mut self, ctx: &egui::Context) {
+        if !self.citilap_desk.can_use_native_workspace() { return; }
         let threads = self.threads.clone();
         if WORKER_TX
             .get()
@@ -1913,6 +1915,7 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn trigger_group_cloud_sync(&mut self, ctx: &egui::Context) {
+        if !self.citilap_desk.can_use_native_workspace() { return; }
         if crate::history_sync::RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
             self.show_toast("⚠️ Tiến trình đồng bộ Nhóm & Cloud đang chạy");
             ctx.request_repaint();
@@ -10717,6 +10720,7 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_call_overlay(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if !self.citilap_desk.can_use_native_workspace() { return; }
         let Some(mut call) = self.active_call.clone() else {
             return;
         };

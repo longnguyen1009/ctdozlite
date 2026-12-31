@@ -6199,46 +6199,6 @@ pub fn parse_mymemory_response(resp: &Value, sent: &str) -> Result<String, Trans
     Ok(out)
 }
 
-/// Dịch text qua MyMemory API miễn phí (không key, ~5000 từ/ngày/IP).
-/// Trả Err thân thiện khi quota hết/mạng lỗi để GUI toast.
-pub async fn translate_via_mymemory(
-    http: &reqwest::Client,
-    text: &str,
-    source: &str,
-    target: &str,
-) -> Result<String> {
-    let text = text.trim();
-    if text.is_empty() {
-        anyhow::bail!("Tin nhắn trống, không có gì để dịch");
-    }
-    // MyMemory giới hạn ~500 ký tự/query (q>500 hay 413) → chỉ dịch 450 ký tự
-    // đầu và đánh dấu "[dịch 1 phần]" để user biết phần còn lại bị bỏ.
-    let truncated = text.chars().count() > 450;
-    let short: String = text.chars().take(450).collect();
-    let http_resp = http
-        .get("https://api.mymemory.translated.net/get")
-        .query(&[
-            ("q", short.as_str()),
-            ("langpair", &format!("{source}|{target}")),
-        ])
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("Không gọi được dịch vụ dịch ({e})"))?
-        .error_for_status()
-        .map_err(|e| anyhow::anyhow!("Dịch vụ dịch lỗi HTTP ({e})"))?;
-    let resp: Value = http_resp
-        .json()
-        .await
-        .map_err(|e| anyhow::anyhow!("Dịch vụ dịch trả về không hợp lệ ({e})"))?;
-    let out = parse_mymemory_response(&resp, &short).map_err(|e| anyhow::anyhow!("{e}"))?;
-    if truncated {
-        Ok(format!("{out}\n[dịch 1 phần]"))
-    } else {
-        Ok(out)
-    }
-}
-
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct LinkMetadata {
     pub url: String,
