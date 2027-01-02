@@ -127,6 +127,8 @@ pub(super) struct CitiLapDeskState {
     health_loading: bool,
     health_error: String,
     who_counts: DeskWhoCounts,
+    unfiltered_who_counts: Option<DeskWhoCounts>,
+    pending_search_debounce_at: Option<f64>,
     filter_counts: DeskFilterCounts,
     channel_counts: HashMap<String, usize>,
     account_counts: HashMap<String, usize>,
@@ -244,6 +246,10 @@ pub(super) struct CitiLapDeskState {
     status_banner_is_zalo_push: bool,
     messages_initial_load_failed: bool,
     snap_chat_bottom_conv: Option<String>,
+    snap_chat_bottom_frames: u8,
+    chat_scroll_anchor: Option<(String, String, f32)>,
+    chat_prev_scroll_metrics: Option<(String, f32, f32)>,
+    pending_chat_scroll_offset: Option<(String, f32)>,
     older_scroll_anchor: Option<(String, String)>,
     first_visible_msg_id: Option<(String, String)>,
     chat_at_bottom: HashMap<String, bool>,
@@ -1200,6 +1206,73 @@ impl DeskNativeZaloTestHarness {
         self.state.who_counts = counts;
     }
 
+    pub fn set_unfiltered_who_counts_for_test(&mut self, counts: DeskWhoCounts) {
+        self.state.unfiltered_who_counts = Some(counts);
+    }
+
+    pub fn set_channel_filter_for_test(&mut self, channel: &str) {
+        self.state.channel_filter = channel.to_string();
+        self.state.rebuild_unified_threads();
+    }
+
+    pub fn set_search_query_for_test(&mut self, query: &str) {
+        self.state.search_query = query.to_string();
+        self.state.rebuild_unified_threads();
+    }
+
+    pub fn begin_filter_fetch_for_test(&mut self) -> u64 {
+        self.state.bridge_total = None;
+        self.state.bridge_threads_match_current_query = false;
+        self.state.rebuild_unified_threads();
+        self.state.safety.begin_fetch_threads(true)
+    }
+
+    pub fn apply_threads_response_for_test(
+        &mut self,
+        request_seq: u64,
+        response: crate::citilap_bridge::DeskThreadsResponse,
+    ) -> bool {
+        if self.state.safety.apply_threads_loaded(request_seq, false, &response) {
+            if !self.state.has_active_filters() {
+                self.state.unfiltered_who_counts = Some(response.who_counts.clone());
+            }
+            self.state.bridge_threads_match_current_query = true;
+            self.state.bridge_total = Some(response.total);
+            self.state.who_counts = response.who_counts;
+            self.state.filter_counts = response.filter_counts;
+            self.state.channel_counts = response.channel_counts;
+            self.state.account_counts = response.account_counts;
+            self.state.bridge_threads = response.threads;
+            self.state.rebuild_unified_threads();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn trigger_search_jump_for_test(&mut self, conv_id: &str, msg_id: &str) {
+        self.state.quote_jump = Some(DeskQuoteJump {
+            conv_id: conv_id.to_string(),
+            target_msg_id: Some(msg_id.to_string()),
+            target_ref: None,
+            highlight_until_secs: 999_999.0,
+            scroll_pending: true,
+            pages_loaded: 0,
+        });
+    }
+
+    pub fn chat_scroll_metrics_for_test(&self) -> Option<(String, f32, f32)> {
+        self.state.chat_prev_scroll_metrics.clone()
+    }
+
+    pub fn is_chat_at_bottom_for_test(&self, conv_id: &str) -> bool {
+        self.state.chat_at_bottom.get(conv_id).copied().unwrap_or(true)
+    }
+
+    pub fn selected_conv_id_for_test(&self) -> Option<&str> {
+        self.state.safety.selected_conv_id.as_deref()
+    }
+
     pub fn seed_catalog_for_test(&mut self, items: Vec<DeskCatalogItem>) {
         self.state.catalog_items = items;
     }
@@ -1723,6 +1796,8 @@ impl CitiLapDeskState {
             chat_seq: 0,
             health_error: String::new(),
             who_counts: DeskWhoCounts::default(),
+            unfiltered_who_counts: None,
+            pending_search_debounce_at: None,
             filter_counts: DeskFilterCounts::default(),
             channel_counts: HashMap::new(),
             account_counts: HashMap::new(),
@@ -1838,6 +1913,10 @@ impl CitiLapDeskState {
             status_banner_is_zalo_push: false,
             messages_initial_load_failed: false,
             snap_chat_bottom_conv: None,
+            snap_chat_bottom_frames: 0,
+            chat_scroll_anchor: None,
+            chat_prev_scroll_metrics: None,
+            pending_chat_scroll_offset: None,
             older_scroll_anchor: None,
             first_visible_msg_id: None,
             chat_at_bottom: HashMap::new(),
@@ -2058,6 +2137,12 @@ impl CitiLapDeskState {
         self.narrow_list = false;
         self.bridge_total = None;
         self.who_counts = DeskWhoCounts::default();
+        self.unfiltered_who_counts = None;
+        self.pending_search_debounce_at = None;
+        self.chat_scroll_anchor = None;
+        self.chat_prev_scroll_metrics = None;
+        self.pending_chat_scroll_offset = None;
+        self.snap_chat_bottom_frames = 0;
         self.rebuild_unified_threads();
     }
 
@@ -2830,6 +2915,10 @@ impl CitiLapDeskState {
         self.first_visible_msg_id = None;
         self.composer_ime_composing = false;
         self.snap_chat_bottom_conv = None;
+        self.snap_chat_bottom_frames = 0;
+        self.chat_scroll_anchor = None;
+        self.chat_prev_scroll_metrics = None;
+        self.pending_chat_scroll_offset = None;
         self.last_visible_mark_read_key = None;
         self.emoji_popover_open = false;
         self.attach_menu_open = false;
@@ -2897,6 +2986,10 @@ impl CitiLapDeskState {
             self.first_visible_msg_id = None;
             self.composer_ime_composing = false;
             self.snap_chat_bottom_conv = Some(cid.clone());
+            self.snap_chat_bottom_frames = 2;
+            self.chat_scroll_anchor = None;
+            self.chat_prev_scroll_metrics = None;
+            self.pending_chat_scroll_offset = None;
             self.chat_at_bottom.insert(cid.clone(), true);
             self.unseen_while_scrolled_up.remove(&cid);
             self.last_visible_mark_read_key = None;
@@ -3078,6 +3171,12 @@ impl CitiLapDeskState {
         self.ensure_zalo_push_queue_for_active_scope();
         self.messages_initial_load_failed = false;
         self.snap_chat_bottom_conv = None;
+        self.snap_chat_bottom_frames = 0;
+        self.chat_scroll_anchor = None;
+        self.chat_prev_scroll_metrics = None;
+        self.pending_chat_scroll_offset = None;
+        self.unfiltered_who_counts = None;
+        self.pending_search_debounce_at = None;
         self.older_scroll_anchor = None;
         self.bridge_threads_match_current_query = false;
         self.note_input.clear();
@@ -4539,6 +4638,9 @@ impl CitiLapDeskState {
                         {
                             self.new_unread = true;
                         }
+                        if !append && !self.has_active_filters() {
+                            self.unfiltered_who_counts = Some(response.who_counts.clone());
+                        }
                         self.bridge_threads_match_current_query = true;
                         self.bridge_total = Some(response.total);
                         self.who_counts = response.who_counts;
@@ -5537,28 +5639,83 @@ impl CitiLapDeskState {
                             }
                         }
 
-                        if self.who_counts.unread > 0
+                        let filtered_scope = self.has_active_filters();
+                        let global_unread = self
+                            .unfiltered_who_counts
+                            .as_ref()
+                            .map(|c| c.unread)
+                            .unwrap_or(0);
+                        let global_you = self
+                            .unfiltered_who_counts
+                            .as_ref()
+                            .map(|c| c.you)
+                            .unwrap_or(0);
+                        let show_unread_pill = if filtered_scope {
+                            self.who_counts.unread > 0 || global_unread > 0
+                        } else {
+                            self.who_counts.unread > 0
+                        };
+                        if show_unread_pill
                             && (width >= 1360.0
                                 || (!zalo_logged_in && width >= 1040.0)
                                 || (zalo_logged_in && (1060.0..1240.0).contains(&width)))
                         {
-                            paint_status_pill(
-                                ui,
-                                &format!("Chưa đọc: {}", self.who_counts.unread),
-                                pal.primary_hover,
-                                pal,
-                            );
+                            let unread_lbl = if filtered_scope {
+                                format!("Chưa đọc (lọc): {}", self.who_counts.unread)
+                            } else {
+                                format!("Chưa đọc: {}", self.who_counts.unread)
+                            };
+                            let unread_col = if self.who_counts.unread > 0 {
+                                pal.primary_hover
+                            } else {
+                                pal.text_muted
+                            };
+                            let pill_resp = ui.scope(|ui| {
+                                paint_status_pill(ui, &unread_lbl, unread_col, pal);
+                            }).response;
+                            if filtered_scope {
+                                let tip = if self.unfiltered_who_counts.is_some() {
+                                    format!(
+                                        "Số chưa đọc trong phạm vi bộ lọc hiện tại. Toàn bộ gần nhất trước khi lọc: {global_unread}. Xóa lọc để xem toàn bộ."
+                                    )
+                                } else {
+                                    "Số chưa đọc trong phạm vi bộ lọc hiện tại. Xóa lọc để xem toàn bộ.".to_string()
+                                };
+                                pill_resp.on_hover_text(tip);
+                            }
                         }
 
-                        if self.who_counts.you > 0
+                        let show_you_pill = if filtered_scope {
+                            self.who_counts.you > 0 || global_you > 0
+                        } else {
+                            self.who_counts.you > 0
+                        };
+                        if show_you_pill
                             && (width >= 1480.0 || (!zalo_logged_in && width >= 1180.0))
                         {
-                            paint_status_pill(
-                                ui,
-                                &format!("Cần bạn: {}", self.who_counts.you),
-                                pal.danger_text,
-                                pal,
-                            );
+                            let you_lbl = if filtered_scope {
+                                format!("Cần bạn (lọc): {}", self.who_counts.you)
+                            } else {
+                                format!("Cần bạn: {}", self.who_counts.you)
+                            };
+                            let you_col = if self.who_counts.you > 0 {
+                                pal.danger_text
+                            } else {
+                                pal.text_muted
+                            };
+                            let pill_resp = ui.scope(|ui| {
+                                paint_status_pill(ui, &you_lbl, you_col, pal);
+                            }).response;
+                            if filtered_scope {
+                                let tip = if self.unfiltered_who_counts.is_some() {
+                                    format!(
+                                        "Số hội thoại Cần bạn trong phạm vi bộ lọc hiện tại. Toàn bộ gần nhất trước khi lọc: {global_you}. Xóa lọc để xem toàn bộ."
+                                    )
+                                } else {
+                                    "Số hội thoại Cần bạn trong phạm vi bộ lọc hiện tại. Xóa lọc để xem toàn bộ.".to_string()
+                                };
+                                pill_resp.on_hover_text(tip);
+                            }
                         }
                         if let Some(user) = self.current_user.clone() {
                             if width >= 1020.0 && !user.display_name.trim().is_empty() {
@@ -7385,7 +7542,7 @@ impl CitiLapDeskState {
                                 ui.add_space(3.0);
                                 ui.label(
                                     RichText::new(format!(
-                                        "SSE: Kết nối {} · Kết nối lại {} · Đồng bộ lại {} · Tràn {}",
+                                        "SSE (từ lúc Bridge chạy): Đang kết nối {} · Kết nối lại {} · Đồng bộ lại {} · Tràn hàng đợi {}",
                                         h.sse.active_subscribers,
                                         h.sse.reconnect_count,
                                         h.sse.resync_count,
@@ -7394,6 +7551,15 @@ impl CitiLapDeskState {
                                     .color(pal.text_secondary)
                                     .size(11.2),
                                 );
+                                if h.sse.overflow_count > 0 {
+                                    ui.label(
+                                        RichText::new(
+                                            "Tràn hàng đợi là bộ đếm cộng dồn từ lúc Bridge khởi động khi có client đọc chậm hoặc đợt sự kiện dồn (Bridge tự gửi resync trong luồng, không đồng nghĩa mất kết nối).",
+                                        )
+                                        .color(pal.text_muted)
+                                        .size(10.3),
+                                    );
+                                }
                             });
 
                         ui.add_space(8.0);
@@ -8191,6 +8357,7 @@ impl CitiLapDeskState {
                                 .on_hover_text("Xóa từ khóa");
                             if clr.clicked() {
                                 self.search_query.clear();
+                                self.pending_search_debounce_at = None;
                                 query_changed = true;
                             }
                         }
@@ -8199,7 +8366,20 @@ impl CitiLapDeskState {
                     .inner
                 })
                 .inner;
+            if search_resp.changed() {
+                let now_t = ui.ctx().input(|i| i.time);
+                self.pending_search_debounce_at = Some(now_t + 0.30);
+                ui.ctx().request_repaint_after(Duration::from_millis(300));
+            }
             if search_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                self.pending_search_debounce_at = None;
+                query_changed = true;
+            }
+            if self
+                .pending_search_debounce_at
+                .is_some_and(|due| ui.ctx().input(|i| i.time) >= due)
+            {
+                self.pending_search_debounce_at = None;
                 query_changed = true;
             }
 
@@ -8275,8 +8455,13 @@ impl CitiLapDeskState {
                 ("ai", "AI", self.who_counts.ai, pal.primary),
             ] {
                 let active = self.who_filter == code;
+                let scope_hint = if self.has_active_filters() {
+                    "Số hội thoại theo bộ lọc hiện tại trên Bridge. Bấm lại để bỏ lọc."
+                } else {
+                    "Số hội thoại theo phân công trên Bridge. Bấm lại để bỏ lọc."
+                };
                 if filter_pill_button(ui, &format!("{label} {count}"), active, color, pal, None)
-                    .on_hover_text("Số hội thoại theo phân công trên Bridge. Bấm lại để bỏ lọc.")
+                    .on_hover_text(scope_hint)
                     .clicked()
                 {
                     self.who_filter = if active { String::new() } else { code.to_string() };
@@ -8484,7 +8669,17 @@ impl CitiLapDeskState {
         let selected_id = self.safety.selected_conv_id.clone();
         let can_load_more_threads =
             self.safety.threads_has_more && self.safety.threads_next_cursor.is_some();
+        let threads_loading = self.safety.threads_loading;
         let threads_loading_more = self.safety.threads_loading_more;
+
+        if threads_loading && is_connected && !self.threads.is_empty() {
+            ui.label(
+                RichText::new("Đang tải danh sách theo bộ lọc mới...")
+                    .color(pal.primary_hover)
+                    .size(10.8),
+            );
+            ui.add_space(2.0);
+        }
 
         egui::ScrollArea::vertical()
             .id_salt("citilap_desk_threads_scroll")
@@ -8534,6 +8729,21 @@ impl CitiLapDeskState {
                                     {
                                         open_settings = true;
                                     }
+                                } else if threads_loading {
+                                    ui.label(
+                                        RichText::new("Đang tải danh sách hội thoại...")
+                                            .strong()
+                                            .color(pal.text_primary)
+                                            .size(12.2),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Đang đồng bộ theo bộ lọc vừa chọn từ Bridge.",
+                                        )
+                                        .color(pal.text_secondary)
+                                        .size(11.3),
+                                    );
                                 } else if !self.bucket_filter.is_empty() && !self.bridge_threads_match_current_query {
                                     ui.label(RichText::new("Chưa có dữ liệu hàng đợi từ Bridge")
                                         .color(pal.text_secondary).size(11.5));
@@ -10341,7 +10551,14 @@ impl CitiLapDeskState {
             .map(|r| r.height() + 8.0)
             .unwrap_or(0.0_f32)
             .clamp(0.0_f32, 340.0_f32);
-        let composer_reserve = base_composer_reserve.max(measured_composer_h);
+        let outside_account_filter = !self.account_filter.is_empty()
+            && !conv.account_id.is_empty()
+            && conv.account_id != self.account_filter;
+        let outside_channel_filter = !self.channel_filter.is_empty()
+            && !conv.channel_type.is_empty()
+            && !conv.channel_type.eq_ignore_ascii_case(&self.channel_filter);
+        let filter_banner_h = if outside_account_filter || outside_channel_filter { 76.0 } else { 0.0 };
+        let composer_reserve = base_composer_reserve.max(measured_composer_h) + filter_banner_h;
         let stream_h = (ui.available_height() - composer_reserve - 10.0).max(1.0);
 
         let now_secs = ui.ctx().input(|i| i.time);
@@ -10353,6 +10570,18 @@ impl CitiLapDeskState {
         }) {
             self.quote_jump = None;
         }
+        let user_scroll_delta_y = ui
+            .ctx()
+            .input(|i| i.smooth_scroll_delta.y);
+        if user_scroll_delta_y > 0.5 {
+            self.snap_chat_bottom_conv = None;
+            self.snap_chat_bottom_frames = 0;
+            self.pending_chat_scroll_offset = None;
+        }
+        let scroll_offset_override_y = self
+            .pending_chat_scroll_offset
+            .take()
+            .and_then(|(cid, y)| (cid == conv.id).then_some(y));
         let force_snap = self.snap_chat_bottom_conv.as_deref() == Some(conv.id.as_str());
         let was_at_bottom = self.chat_at_bottom.get(&conv.id).copied().unwrap_or(true);
         let preserve_scroll = !force_snap && !was_at_bottom;
@@ -10376,6 +10605,17 @@ impl CitiLapDeskState {
                     .as_ref()
                     .map(|tid| (tid.clone(), j.highlight_until_secs, j.scroll_pending))
             });
+        let tracked_anchor_id: Option<String> = active_jump_target
+            .as_ref()
+            .map(|(tid, _, _)| tid.clone())
+            .or_else(|| {
+                self.chat_scroll_anchor
+                    .as_ref()
+                    .filter(|(cid, _, _)| cid == &conv.id)
+                    .map(|(_, mid, _)| mid.clone())
+            });
+        let mut tracked_anchor_rel_top: Option<f32> = None;
+        let mut visible_anchor_rel_top: Option<f32> = None;
 
         let mut load_older_clicked = false;
         let scope = (conv.account_id.clone(), conv.id.clone());
@@ -10409,7 +10649,7 @@ impl CitiLapDeskState {
                     _ => false,
                 })
         });
-        let (_, _, chat_scroll_out) = workspace::render_chat_stream_frame(
+        let (_, _, chat_scroll_out) = workspace::render_chat_stream_frame_with_offset(
             ui,
             workspace::ChatStreamFrameOpts {
                 central_rect: ui.available_rect_before_wrap(),
@@ -10418,6 +10658,7 @@ impl CitiLapDeskState {
                 force_snap,
                 jump_active,
             },
+            scroll_offset_override_y,
             |_, _| {},
             |ui| {
                 if self.safety.messages_has_more_older
@@ -11641,9 +11882,21 @@ impl CitiLapDeskState {
                         && bubble_response.rect.bottom() >= ui.clip_rect().top()
                     {
                         visible_anchor_candidate = Some(m.id.clone());
+                        visible_anchor_rel_top =
+                            Some(bubble_response.rect.top() - ui.clip_rect().top());
+                    }
+                    if tracked_anchor_rel_top.is_none()
+                        && tracked_anchor_id
+                            .as_deref()
+                            .is_some_and(|aid| run_slice.iter().any(|item| item.id == aid))
+                    {
+                        tracked_anchor_rel_top =
+                            Some(bubble_response.rect.top() - ui.clip_rect().top());
                     }
                     if scroll_here {
-                        bubble_response.scroll_to_me(Some(egui::Align::Center));
+                        bubble_response.scroll_to_me_animation(
+                            Some(egui::Align::Center), egui::style::ScrollAnimation::none(),
+                        );
                         scrolled_jump_target = true;
                     } else if row_anchor_hit {
                         bubble_response.scroll_to_me(Some(egui::Align::TOP));
@@ -11655,14 +11908,31 @@ impl CitiLapDeskState {
             },
         );
 
+        let offset_y = chat_scroll_out.state.offset().y;
         let max_scroll_y =
             (chat_scroll_out.content_size.y - chat_scroll_out.inner_rect.height()).max(0.0);
-        let now_at_bottom = force_snap
-            || max_scroll_y <= 8.0
-            || chat_scroll_out.state.offset().y >= max_scroll_y - 48.0;
+        let prev_metrics = self
+            .chat_prev_scroll_metrics
+            .as_ref()
+            .filter(|(cid, _, _)| cid == &conv.id)
+            .map(|(_, prev_oy, prev_my)| (*prev_oy, *prev_my));
+        let actually_at_bottom = max_scroll_y <= 8.0 || offset_y >= max_scroll_y - 48.0;
+        let content_grew_without_user_scroll = prev_metrics.is_some_and(|(prev_oy, prev_my)| {
+            max_scroll_y > prev_my + 1.0
+                && (offset_y - prev_oy).abs() <= 4.0
+                && user_scroll_delta_y.abs() <= 0.5
+        });
+        let async_growth_while_at_bottom =
+            was_at_bottom && !force_snap && !actually_at_bottom && content_grew_without_user_scroll;
+        if async_growth_while_at_bottom {
+            self.pending_chat_scroll_offset = Some((conv.id.clone(), max_scroll_y));
+            ui.ctx().request_repaint();
+        }
+        let now_at_bottom = force_snap || actually_at_bottom || async_growth_while_at_bottom;
         self.chat_at_bottom.insert(conv.id.clone(), now_at_bottom);
         if now_at_bottom {
             self.first_visible_msg_id = None;
+            self.chat_scroll_anchor = None;
             self.unseen_while_scrolled_up.remove(&conv.id);
             let window_focused = ui.ctx().input(|i| i.focused);
             if self.safety.connected && self.safety.bootstrap_loaded {
@@ -11681,9 +11951,53 @@ impl CitiLapDeskState {
                     }
                 }
             }
-        } else if let Some(anchor_mid) = visible_anchor_candidate {
-            self.first_visible_msg_id = Some((conv.id.clone(), anchor_mid));
+        } else {
+            let content_changed_without_user_scroll =
+                prev_metrics.is_some_and(|(prev_oy, prev_my)| {
+                    (max_scroll_y - prev_my).abs() > 0.5
+                        && (offset_y - prev_oy).abs() <= 4.0
+                        && user_scroll_delta_y.abs() <= 0.5
+                });
+            let mut compensated_anchor = false;
+            if !scrolled_jump_target
+                && !scrolled_older_anchor
+                && content_changed_without_user_scroll
+            {
+                if let (Some((prev_cid, prev_mid, prev_rel)), Some(cur_rel)) =
+                    (self.chat_scroll_anchor.clone(), tracked_anchor_rel_top)
+                {
+                    if prev_cid == conv.id
+                        && tracked_anchor_id.as_deref() == Some(prev_mid.as_str())
+                    {
+                        let drift = cur_rel - prev_rel;
+                        if drift.abs() > 0.5 {
+                            self.pending_chat_scroll_offset =
+                                Some((conv.id.clone(), (offset_y + drift).clamp(0.0, max_scroll_y)));
+                            ui.ctx().request_repaint();
+                            compensated_anchor = true;
+                        }
+                    }
+                }
+            }
+            if !compensated_anchor {
+                if let (Some((tid, _, pending)), Some(cur_rel)) =
+                    (&active_jump_target, tracked_anchor_rel_top)
+                {
+                    if !pending {
+                        self.chat_scroll_anchor = Some((conv.id.clone(), tid.clone(), cur_rel));
+                    }
+                } else if let (Some(anchor_mid), Some(rel_top)) =
+                    (visible_anchor_candidate.as_ref(), visible_anchor_rel_top)
+                {
+                    self.chat_scroll_anchor =
+                        Some((conv.id.clone(), anchor_mid.clone(), rel_top));
+                }
+            }
+            if let Some(anchor_mid) = visible_anchor_candidate {
+                self.first_visible_msg_id = Some((conv.id.clone(), anchor_mid));
+            }
         }
+        self.chat_prev_scroll_metrics = Some((conv.id.clone(), offset_y, max_scroll_y));
 
         let unseen_cnt = self
             .unseen_while_scrolled_up
@@ -11743,7 +12057,12 @@ impl CitiLapDeskState {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
+                        self.quote_jump = None;
+                        self.older_scroll_anchor = None;
+                        self.chat_scroll_anchor = None;
                         self.snap_chat_bottom_conv = Some(conv.id.clone());
+                        self.snap_chat_bottom_frames = 2;
+                        self.pending_chat_scroll_offset = Some((conv.id.clone(), max_scroll_y));
                         self.chat_at_bottom.insert(conv.id.clone(), true);
                         self.unseen_while_scrolled_up.remove(&conv.id);
                         self.quote_jump_return = None;
@@ -11754,7 +12073,16 @@ impl CitiLapDeskState {
         }
 
         if force_snap && !self.safety.active_messages.is_empty() {
-            self.snap_chat_bottom_conv = None;
+            if actually_at_bottom {
+                self.snap_chat_bottom_conv = None;
+                self.snap_chat_bottom_frames = 0;
+            } else if self.snap_chat_bottom_frames > 0 {
+                self.snap_chat_bottom_frames -= 1;
+                self.pending_chat_scroll_offset = Some((conv.id.clone(), max_scroll_y));
+                ui.ctx().request_repaint();
+            } else {
+                self.snap_chat_bottom_conv = None;
+            }
         }
         if scrolled_older_anchor {
             self.older_scroll_anchor = None;
@@ -11879,6 +12207,67 @@ impl CitiLapDeskState {
                 self.queue_picked_attachments(&conv.id, paths);
             }
         }
+        let mut close_outside_filter_conv = false;
+        if outside_account_filter || outside_channel_filter {
+            let filter_scope_lbl = if outside_account_filter {
+                let target_acc = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == self.account_filter)
+                    .map(|a| a.name.as_str())
+                    .unwrap_or(self.account_filter.as_str());
+                format!("tài khoản {target_acc}")
+            } else {
+                format!("kênh {}", self.channel_filter)
+            };
+            let active_acc_lbl = if !conv.account_name.trim().is_empty() {
+                conv.account_name.trim()
+            } else if !conv.account_id.trim().is_empty() {
+                conv.account_id.trim()
+            } else {
+                "không rõ tài khoản"
+            };
+            let recipient_lbl = if !conv.customer_name.trim().is_empty() {
+                conv.customer_name.trim()
+            } else {
+                conv.id.as_str()
+            };
+            egui::Frame::NONE
+                .fill(pal.soft_tint(pal.warning))
+                .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.warning)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "⚠ Hội thoại đang mở ({recipient_lbl} · {active_acc_lbl}) nằm ngoài bộ lọc {filter_scope_lbl}. Kiểm tra nguồn/người nhận trước khi gửi."
+                            ))
+                            .color(pal.warning)
+                            .strong()
+                            .size(10.8),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Đóng hội thoại")
+                                        .color(pal.text_primary)
+                                        .size(10.5),
+                                )
+                                .fill(pal.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(5)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            close_outside_filter_conv = true;
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
+
         let media_snapshot = self.safety.draft(&conv.id).media_asset_ids;
         let local_pending_snapshot = self
             .pending_local_attachments
@@ -12631,9 +13020,23 @@ impl CitiLapDeskState {
                 } else {
                     let (source_badge_text, source_verified) =
                         crate::citilap_bridge::format_verified_source_badge(&conv);
+                    let recipient_name = if !conv.customer_name.trim().is_empty() {
+                        conv.customer_name.trim()
+                    } else if !conv.external_thread_id.trim().is_empty() {
+                        conv.external_thread_id.trim()
+                    } else {
+                        conv.id.as_str()
+                    };
+                    let target_kind = if conv.peer_kind == "GROUP" {
+                        "Nhóm"
+                    } else {
+                        "Người nhận"
+                    };
+                    let full_source_target_text =
+                        format!("{source_badge_text} → {target_kind}: {recipient_name}");
                     let badge_resp = ui.add(
                         egui::Label::new(
-                            RichText::new(source_badge_text)
+                            RichText::new(full_source_target_text)
                                 .color(if source_verified {
                                     pal.text_secondary
                                 } else {
@@ -12663,6 +13066,10 @@ impl CitiLapDeskState {
             measured_action_rect,
             measured_badge_rect,
         );
+        if close_outside_filter_conv {
+            self.deselect_active_thread();
+            return;
+        }
 
         if self.attach_menu_open && !is_sending {
             let ctx = ui.ctx().clone();

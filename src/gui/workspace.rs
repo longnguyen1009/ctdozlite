@@ -80,6 +80,16 @@ pub fn render_chat_stream_frame(
     render_banners: impl FnOnce(&mut eframe::egui::Ui, f32),
     render_rows: impl FnOnce(&mut eframe::egui::Ui),
 ) -> (Rect, f32, eframe::egui::scroll_area::ScrollAreaOutput<f32>) {
+    render_chat_stream_frame_with_offset(ui, opts, None, render_banners, render_rows)
+}
+
+pub fn render_chat_stream_frame_with_offset(
+    ui: &mut eframe::egui::Ui,
+    opts: ChatStreamFrameOpts<'_>,
+    scroll_offset_override_y: Option<f32>,
+    render_banners: impl FnOnce(&mut eframe::egui::Ui, f32),
+    render_rows: impl FnOnce(&mut eframe::egui::Ui),
+) -> (Rect, f32, eframe::egui::scroll_area::ScrollAreaOutput<f32>) {
     let chat_host_w = opts.central_rect.width().max(1.0);
     let (chat_host_rect, _) = ui.allocate_exact_size(
         Vec2::new(chat_host_w, opts.msg_area_height),
@@ -93,7 +103,7 @@ pub fn render_chat_stream_frame(
     );
     chat_host_ui.set_clip_rect(chat_host_rect.intersect(opts.central_rect));
     let mut stream_min_x = f32::NAN;
-    let chat_scroll_out = egui::ScrollArea::vertical()
+    let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt(("chat_scroll", opts.thread_id))
         .max_width(chat_host_w)
         .max_height(opts.msg_area_height)
@@ -101,9 +111,12 @@ pub fn render_chat_stream_frame(
         .scroll_bar_visibility(
             egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
         )
-        .animated(!opts.force_snap)
-        .stick_to_bottom(!opts.jump_active)
-        .show(&mut chat_host_ui, |ui| {
+        .animated(!opts.force_snap && scroll_offset_override_y.is_none())
+        .stick_to_bottom(!opts.jump_active);
+    if let Some(offset_y) = scroll_offset_override_y {
+        scroll_area = scroll_area.vertical_scroll_offset(offset_y.max(0.0));
+    }
+    let chat_scroll_out = scroll_area.show(&mut chat_host_ui, |ui| {
             let stream_inner_w = ui.available_width();
             let stream_content_w = (stream_inner_w - 36.0).max(0.0);
             let frame_out = egui::Frame::NONE
@@ -113,6 +126,11 @@ pub fn render_chat_stream_frame(
                     ui.spacing_mut().item_spacing.y = 0.0;
                     render_banners(ui, stream_content_w);
                     render_rows(ui);
+                    if opts.force_snap {
+                        let (_, bottom_sentinel) =
+                            ui.allocate_exact_size(Vec2::new(1.0, 1.0), Sense::hover());
+                        bottom_sentinel.scroll_to_me(Some(egui::Align::BOTTOM));
+                    }
                     ui.min_rect().min.x
                 });
             stream_min_x = frame_out.inner;

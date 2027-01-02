@@ -4189,6 +4189,7 @@ pub struct DeskSafetyState {
     pub loading_older_messages: bool,
     pub threads_has_more: bool,
     pub threads_next_cursor: Option<String>,
+    pub threads_loading: bool,
     pub threads_loading_more: bool,
     threads_loading_more_seq: Option<u64>,
     loading_older_seq: Option<u64>,
@@ -4238,6 +4239,7 @@ impl DeskSafetyState {
         self.loading_older_messages = false;
         self.threads_has_more = false;
         self.threads_next_cursor = None;
+        self.threads_loading = false;
         self.threads_loading_more = false;
         self.threads_loading_more_seq = None;
         self.loading_older_seq = None;
@@ -4960,6 +4962,7 @@ impl DeskSafetyState {
             self.threads_filter_seq = self.threads_req_seq;
             self.threads_has_more = false;
             self.threads_next_cursor = None;
+            self.threads_loading = true;
             self.threads_loading_more = false;
             self.threads_loading_more_seq = None;
         }
@@ -5006,6 +5009,7 @@ impl DeskSafetyState {
         if !self.accept_threads_response(request_seq) {
             return false;
         }
+        self.threads_loading = false;
         self.threads_loading_more = false;
         self.threads_loading_more_seq = None;
         self.threads_has_more = response.has_more;
@@ -5035,6 +5039,9 @@ impl DeskSafetyState {
     }
 
     pub fn on_threads_fetch_failed(&mut self, request_seq: u64, append: bool) {
+        if !append && request_seq >= self.threads_filter_seq {
+            self.threads_loading = false;
+        }
         if append && self.threads_loading_more_seq == Some(request_seq) {
             self.threads_loading_more = false;
             self.threads_loading_more_seq = None;
@@ -9510,10 +9517,20 @@ pub fn build_host_status_overview(input: &HostStatusInput<'_>) -> HostStatusOver
             is_active_native: true,
         });
     } else {
+        let has_connected_bridge_zalo = zalo_conns.iter().any(|c| {
+            c.enabled
+                && (c.status.eq_ignore_ascii_case("CONNECTED")
+                    || c.status.eq_ignore_ascii_case("OK")
+                    || c.status.eq_ignore_ascii_case("ACTIVE"))
+        });
         nicks.push(HostNickStatusRow {
             uin: String::new(),
             label: "Phiên Zalo cục bộ".to_string(),
-            status: "NEEDS_QR".to_string(),
+            status: if has_connected_bridge_zalo {
+                "STANDBY (Các nick đang kết nối qua Bridge)".to_string()
+            } else {
+                "NEEDS_QR".to_string()
+            },
             is_active_native: true,
         });
     }
