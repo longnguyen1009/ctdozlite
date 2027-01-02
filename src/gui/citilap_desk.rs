@@ -11144,6 +11144,14 @@ impl CitiLapDeskState {
                                             conv.channel_type == "ZALO",
                                         );
                                     }
+                                    let single_edge = if let Some(slot) = m.media_metadata.as_ref()
+                                        .and_then(|mm| mm.album_layout.as_ref())
+                                        .filter(|slot| slot.total > 1 && slot.index < slot.total
+                                            && kind_upper == "IMAGE" && resolved_urls.len() == 1)
+                                    {
+                                        ui.small(format!("Ảnh {} / {}", slot.index + 1, slot.total));
+                                        176.0
+                                    } else { 280.0 };
                                     if kind_upper == "VIDEO" {
                                         let thumb_url = m
                                             .media_metadata
@@ -11283,7 +11291,7 @@ impl CitiLapDeskState {
                                                 let pic_edge = if pic_is_sticker {
                                                     132.0
                                                 } else {
-                                                    inner_max_w.min(280.0)
+                                                    inner_max_w.min(single_edge)
                                                 };
                                                 let thumb_url = att.preferred_thumb_url();
                                                 match desk_picture_with_menu(
@@ -11345,7 +11353,7 @@ impl CitiLapDeskState {
                                                 let pic_edge = if pic_is_sticker {
                                                     132.0
                                                 } else {
-                                                    inner_max_w.min(280.0)
+                                                    inner_max_w.min(single_edge)
                                                 };
                                                 match desk_picture_with_menu(
                                                     ui,
@@ -15809,7 +15817,8 @@ fn message_toolbar(
                 if online && item.can_forward_text && ui.button("Chuyển tiếp…").clicked() {
                     picked = Some(MessageIntent::Forward);
                 }
-                if online && item.can_react {
+                if item.can_react && online {
+                    ui.small("Thả cảm xúc");
                     let blocked = item.reaction_action.as_ref().is_some_and(|r| matches!(r.status.as_str(),
                         "PENDING" | "LEASED" | "SENDING" | "UNCERTAIN" | "QUARANTINED_RESTORE"));
                     if let Some(r) = &item.reaction_action {
@@ -15830,6 +15839,10 @@ fn message_toolbar(
                             }
                         });
                     }
+                }
+                if !item.can_react && matches!(item.content_kind.as_str(), "TEXT" | "IMAGE") {
+                    ui.add_enabled(false, egui::Button::new("♡ Thả cảm xúc"))
+                        .on_disabled_hover_text("Cần Host hỗ trợ cảm xúc, quyền gửi và tin có đủ mã nguồn Zalo.");
                 }
                 if copy_allowed && ui.button("Sao chép nội dung").clicked() {
                     picked = Some(MessageIntent::Copy);

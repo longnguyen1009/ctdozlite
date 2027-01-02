@@ -1413,6 +1413,49 @@ pub async fn run_mcp_stdio_server_bound(
 }
 
 const MANAGED_PHONE_LOOKUP_PATH: &str = "/api/v1/lookup/phone";
+const MANAGED_REACTION_PATH: &str = "/api/v1/managed/reaction";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedReaction {
+    uin: String,
+    thread: String,
+    is_group: bool,
+    reaction: crate::citilap_bridge::RelayReaction,
+}
+
+async fn managed_reaction(
+    session: &Arc<Mutex<Session>>, body: &str, db_path: &str, managed: Option<&ManagedStatusContext>,
+) -> (u16, Value) {
+    let Some(ctx) = managed else { return (403, json!({"status":"OFFLINE"})) };
+    let Ok(req) = serde_json::from_str::<ManagedReaction>(body) else {
+        return (400, json!({"status":"INVALID_REQUEST"}));
+    };
+    if req.uin != ctx.expected_uin() || !req.reaction.valid() || req.thread.starts_with('0')
+        || !req.thread.bytes().all(|b| b.is_ascii_digit()) || req.thread.parse::<u64>().is_err()
+    {
+        return (400, json!({"status":"INVALID_REQUEST"}));
+    }
+    let guard = session.lock().await;
+    if effective_managed_state(&guard, ctx) != ManagedState::Connected
+        || crate::background_accounts::validate_managed_session(&guard, ctx.expected_uin(), db_path)
+            != ManagedState::Starting
+    {
+        return (403, json!({"status":"OFFLINE"}));
+    }
+    let action = req.reaction;
+    let mut target = crate::chat::ChatMessage {
+        id: action.message_id.clone(), client_message_id: action.client_id.clone(), ..Default::default()
+    };
+    target.wire_ref.server_id = Some(json!(action.message_id));
+    target.wire_ref.client_id = Some(json!(action.client_id));
+    match tokio::time::timeout(std::time::Duration::from_secs(20),
+        chat::send_reaction(&guard, &req.thread, req.is_group, &target, &action.icon)).await {
+        Ok(Ok(value)) if crate::citilap_bridge::RelayReaction::acknowledged(&value) =>
+            (200, json!({"reaction_ack":true,"uin":req.uin,"reaction":action,"thread":req.thread,"is_group":req.is_group})),
+        _ => (503, json!({"status":"UNCERTAIN"})),
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1520,6 +1563,9 @@ pub async fn handle_rest_request_with_managed(
         .collect();
 
     match (method, path) {
+        ("POST", MANAGED_REACTION_PATH) if query_str.is_empty() => {
+            managed_reaction(session, body, db_path, managed).await
+        }
         ("POST", MANAGED_PHONE_LOOKUP_PATH) => {
             if !query_str.is_empty() {
                 return (400, json!({"status": "INVALID_REQUEST"}));
@@ -1905,6 +1951,12 @@ pub async fn run_local_http_server_managed(
         .filter(|value| managed.is_some() && value.len() >= 32
             && !crate::app_lock::constant_time_eq(value.as_bytes(), expected_token.as_bytes()))
         .map(|value| Arc::new(zeroize::Zeroizing::new(value)));
+    let reaction_token = std::env::var("CTDOZLITE_REACTION_TOKEN").ok()
+        .filter(|value| managed.is_some() && value.len() >= 32
+            && !crate::app_lock::constant_time_eq(value.as_bytes(), expected_token.as_bytes())
+            && !lookup_token.as_ref().is_some_and(|other|
+                crate::app_lock::constant_time_eq(value.as_bytes(), other.as_bytes())))
+        .map(|value| Arc::new(zeroize::Zeroizing::new(value)));
     let bind_addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&bind_addr).await?;
 
@@ -1915,6 +1967,7 @@ pub async fn run_local_http_server_managed(
         let tok = expected_token.clone();
         let managed_ctx = managed.clone();
         let lookup_tok = lookup_token.clone();
+        let reaction_tok = reaction_token.clone();
         tokio::spawn(async move {
             let (head, body_part) = match read_http_request(&mut stream).await {
                 Ok(parsed) => parsed,
@@ -1941,7 +1994,9 @@ pub async fn run_local_http_server_managed(
             let path = parts.next().unwrap_or("/");
 
             let bare_path = path.split('?').next().unwrap_or("");
-            let authorized = if bare_path == MANAGED_PHONE_LOOKUP_PATH {
+            let authorized = if bare_path == MANAGED_REACTION_PATH {
+                reaction_tok.as_ref().is_some_and(|token| lookup_token_matches(&head, token.as_str()))
+            } else if bare_path == MANAGED_PHONE_LOOKUP_PATH {
                 lookup_tok.as_ref().is_some_and(|token| lookup_token_matches(&head, token.as_str()))
             } else { head.lines().any(|line| {
                 line.split_once(':').is_some_and(|(name, value)| {
@@ -1971,6 +2026,7 @@ pub async fn run_local_http_server_managed(
             .await;
             if method == "GET" && path == "/api/v1/status" && status == 200 && managed_ctx.is_some() {
                 json_val["phone_lookup_v1"] = json!(lookup_tok.is_some());
+                json_val["managed_reaction_v1"] = json!(reaction_tok.is_some());
             }
             let status_text = match status {
                 200 => "200 OK",

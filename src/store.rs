@@ -3235,6 +3235,17 @@ impl MessageStore {
             ],
         )?;
         if rows == 0 {
+            // Only enrich the same incoming server message, never an alias or inferred name.
+            if !is_tombstone && !msg.is_outgoing && target_msg_id == msg.msg_id
+                && !msg.sender_id.is_empty() && !msg.sender_id.starts_with('0')
+                && msg.sender_id.bytes().all(|b| b.is_ascii_digit())
+            {
+                conn.execute(
+                    "UPDATE messages SET sender_id = ?1 WHERE msg_id = ?2 AND thread_id = ?3
+                     AND is_outgoing = 0 AND COALESCE(sender_id, '') = '' AND ts = ?4",
+                    params![msg.sender_id, &target_msg_id, thread_id, msg.ts],
+                )?;
+            }
             if !incoming_cli.is_empty() {
                 conn.execute(
                     "UPDATE messages SET cli_msg_id = ?1
@@ -5589,6 +5600,8 @@ impl From<&ChatMessage> for StoredMessage {
         };
         let sender_id = if m.is_outgoing {
             "0".into()
+        } else if let Some(uid) = crate::chat::sidebar_sender_id(m) {
+            uid
         } else if !sender_trimmed.is_empty() && sender_trimmed.bytes().all(|b| b.is_ascii_digit()) {
             sender_trimmed.to_string()
         } else {

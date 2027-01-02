@@ -11240,9 +11240,26 @@ async fn phone_request(cfg: &BridgeConfig, action: PhoneAction) -> Result<PhoneR
     let data = response.json::<serde_json::Value>().await.map_err(|_| ERROR)?;
     let field = |key: &str| data[key].as_str().filter(|v| !v.is_empty()).map(str::to_owned).ok_or(ERROR);
     match action {
-        PhoneAction::Accounts => Ok(PhoneReply::Accounts(data["accounts"].as_array().ok_or(ERROR)?
-            .iter().filter(|a| a["lookup_available"] == true)
-            .filter_map(|a| Some((a["id"].as_str()?.into(), a["name"].as_str()?.into()))).collect())),
+        PhoneAction::Accounts => {
+            let accounts = data["accounts"].as_array().ok_or(ERROR)?;
+            let ready: Vec<_> = accounts.iter().filter(|a| a["lookup_available"] == true)
+                .filter_map(|a| Some((a["id"].as_str()?.into(), a["name"].as_str()?.into()))).collect();
+            if ready.is_empty() {
+                if data["permissions"]["lookup_phone"] == false {
+                    return Err("Cần quyền xem SĐT và tra Zalo. Hãy liên hệ quản trị viên.");
+                }
+                if accounts.iter().any(|a| a["lookup_reason"] == "REBOOT_RECOVERY_NOT_ENABLED") {
+                    return Err("Host Zalo đã dừng sau khi khởi động lại máy. Nhờ quản trị viên kiểm tra Kết nối → Zalo và bật lại giám sát nền.");
+                }
+                if accounts.iter().any(|a| a["lookup_reason"] == "NEEDS_QR") {
+                    return Err("Host Zalo cần đăng nhập lại bằng QR trên máy chủ.");
+                }
+                if accounts.iter().any(|a| a["channel_type"] == "ZALO") {
+                    return Err("Bạn có quyền tra SĐT. Chưa có Host Zalo được Bridge xác minh trực tuyến.");
+                }
+            }
+            Ok(PhoneReply::Accounts(ready))
+        }
         PhoneAction::Lookup { account_id, .. } if data["account_id"] == account_id => {
             match data["status"].as_str() {
                 Some("FOUND") => Ok(PhoneReply::Found(field("lookup_id")?, field("display_name").unwrap_or_else(|_| "Người dùng Zalo".into()))),
